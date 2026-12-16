@@ -1,4 +1,5 @@
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -32,11 +33,7 @@ __device__ __forceinline__ float2 dev_fp4x2_to_f32x2(uint32_t byte_val) {
     return __half22float2(__half2(hr));
 }
 
-__device__ __forceinline__ float dev_decode_ue8m0(uint8_t exp_byte) {
-    if (exp_byte == 255u) return 0.0f;
-    if (exp_byte == 0u)   return __uint_as_float(0x00400000u); // exact 2^-127 subnormal!
-    return __uint_as_float(static_cast<uint32_t>(exp_byte) << 23);
-}
+__device__ __forceinline__ float dev_decode_ue8m0(uint8_t exp_byte) { return ds41::prim::ue8m0_to_float(exp_byte); }
 
 // Hybrid 1-bit (22B) / 2-bit (42B) / raw (161B) UE8M0 row scale LUT (100% lossless)
 __device__ __forceinline__ float dev_read_scale_hybrid(const uint8_t* row_ptr, int blk_idx) {

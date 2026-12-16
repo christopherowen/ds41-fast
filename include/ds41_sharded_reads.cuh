@@ -22,6 +22,7 @@
 #include <cstdlib>
 
 #ifdef __CUDACC__
+#include "ds41_cuda_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #endif
@@ -138,28 +139,8 @@ inline constexpr int dense_vector_col(int row, int col16, bool wide) noexcept {
 
 namespace detail {
 
-__device__ __forceinline__ uint64_t sh_evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint4 sh_ld_u4_pol(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ uint64_t sh_evict_first_pol() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint4 sh_ld_u4_pol(const uint4* ptr, uint64_t pol) { return ds41::prim::ld_u4_pol(ptr, pol); }
 
 // Only called for full 32-byte blocks with an aligned base and stride.
 // Note: SM121a (Blackwell consumer GB10) executes 128-bit ld.global.v4.u32;

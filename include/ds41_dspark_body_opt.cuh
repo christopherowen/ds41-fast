@@ -23,6 +23,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pass37d.hpp"
 #include "ds41_pack.h"
 #include "ds41_decode_fused.cuh"
@@ -71,11 +72,7 @@ using ds41::decode_moe_opt::detail::st_f4_cg_pol;
 using ds41::decode_moe_opt::detail::st_f4_pol;
 using ds41::decode_moe_opt::detail::st_release_gpu_u32;
 
-__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t raw) {
-    __nv_fp8_e4m3 f8;
-    *reinterpret_cast<uint8_t*>(&f8) = raw;
-    return static_cast<float>(f8);
-}
+using ds41::prim::fp8_e4m3_to_float;
 
 __device__ __forceinline__ float4 ld_cg_f32x4(const float4* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)

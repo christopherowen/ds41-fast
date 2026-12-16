@@ -27,6 +27,7 @@
 //        Coalesced L2-resident fast-weight recall (< 0.015 ms on GB10!).
 // ============================================================================
 
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_hfd_fastweights.hpp"
 #include "ds41_block_verify.hpp"
 
@@ -41,38 +42,9 @@ namespace ds41::hfd {
 // GB10 sm_121a L2 Cache-Hint & Vectorized BF16 Helpers
 // ============================================================================
 
-__device__ __forceinline__ uint64_t hfd_evict_last_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol = 0;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ULL;
-#endif
-}
-
-__device__ __forceinline__ uint64_t hfd_evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol = 0;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ULL;
-#endif
-}
-
-__device__ __forceinline__ uint4 hfd_ld_u4_hint(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ uint64_t hfd_evict_last_pol() { return ds41::prim::evict_last_pol(); }
+__device__ __forceinline__ uint64_t hfd_evict_first_pol() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint4 hfd_ld_u4_hint(const uint4* ptr, uint64_t pol) { return ds41::prim::ld_u4_pol(ptr, pol); }
 
 __device__ __forceinline__ uint16_t hfd_ld_u16_hint(const uint16_t* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -86,17 +58,7 @@ __device__ __forceinline__ uint16_t hfd_ld_u16_hint(const uint16_t* ptr, uint64_
 #endif
 }
 
-__device__ __forceinline__ float hfd_ld_f32_hint(const float* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    float v;
-    asm volatile("ld.global.L2::cache_hint.f32 %0, [%1], %2;"
-                 : "=f"(v) : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ float hfd_ld_f32_hint(const float* ptr, uint64_t pol) { return ds41::prim::ld_f32_pol(ptr, pol); }
 
 __device__ __forceinline__ void hfd_unpack_u4_bf16_safe(
     uint4 raw,

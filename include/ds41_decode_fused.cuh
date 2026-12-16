@@ -32,6 +32,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_sharded_reads.cuh"
 #include "ds41_pass36a.hpp"
 #include "ds41_pack.h"
@@ -240,65 +241,11 @@ inline cudaError_t launch_pdl_kernel(
     }
 }
 
-__device__ __forceinline__ uint64_t evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint64_t evict_last_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint4 ld_u4_pol(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-// Pass 15I: L1::no_allocate + L2::evict_first for cold streaming weights (saves L1/L2 pollution on GB10).
-__device__ __forceinline__ uint4 ld_u4_l1na_pol(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint2 ld_u2_pol(const uint2* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint2 v;
-    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-                 : "=r"(v.x), "=r"(v.y)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+using ds41::prim::evict_first_pol;
+using ds41::prim::evict_last_pol;
+using ds41::prim::ld_u4_pol;
+using ds41::prim::ld_u4_l1na_pol;
+using ds41::prim::ld_u2_pol;
 
 __device__ __forceinline__ void cp_async_16b_ef(void* smem_ptr, const void* gmem_ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -310,6 +257,7 @@ __device__ __forceinline__ void cp_async_16b_ef(void* smem_ptr, const void* gmem
 #endif
 }
 
+// Local variant: intentionally omits L2::cache_hint (discards pol) for decode cp.async SASS parity.
 __device__ __forceinline__ void cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     (void)pol;
@@ -440,48 +388,12 @@ __device__ __forceinline__ float load_dense_elem(const void* data, uint32_t dtyp
     return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(data) + idx));
 }
 
-__device__ __forceinline__ float ue8m0_to_float(uint8_t s) {
-    if (s == 255u) return 0.0f;
-    if (s == 0u)   return __uint_as_float(0x00400000u);
-    return __uint_as_float(static_cast<uint32_t>(s) << 23);
-}
-
-__device__ __forceinline__ float ue8m0_to_inv_float(uint8_t s) {
-    uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
-
-__device__ __forceinline__ uint8_t ue8m0_from_amax_fp8(float amax) {
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ uint8_t ue8m0_from_amax_fp4(float amax) {
-    const float min_val = 6.0f * __uint_as_float(1u << 23);
-    float raw = fmaxf(amax, min_val) * (1.0f / 6.0f);
-    uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ uint8_t float_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 f8(v);
-    return *reinterpret_cast<uint8_t*>(&f8);
-}
-
-__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t b) {
-    __nv_fp8_e4m3 f8;
-    *reinterpret_cast<uint8_t*>(&f8) = b;
-    return float(f8);
-}
+using ds41::prim::ue8m0_to_float;
+using ds41::prim::ue8m0_to_inv_float;
+using ds41::prim::ue8m0_from_amax_fp8;
+using ds41::prim::ue8m0_from_amax_fp4;
+using ds41::prim::float_to_fp8_e4m3;
+using ds41::prim::fp8_e4m3_to_float;
 
 __device__ __forceinline__ float quant_fp4_e2m1_scalar(float scaled) {
     float s = fmaxf(-6.0f, fminf(6.0f, scaled));

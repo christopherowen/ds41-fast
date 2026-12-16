@@ -20,6 +20,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>
@@ -100,63 +101,11 @@ inline cudaError_t launch_pdl_kernel(
     }
 }
 
-__device__ __forceinline__ uint64_t evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint64_t evict_last_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint4 ld_u4_pol(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint4 ld_u4_l1na_pol(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    return ld_u4_pol(ptr, pol);
-#endif
-}
-
-__device__ __forceinline__ float4 ld_f4_cg_pol(const float4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    float4 v;
-    asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(ptr), "l"(pol) : "memory");
-    return v;
-#else
-    (void)pol;
-    return *ptr;
-#endif
-}
+using ds41::prim::evict_first_pol;
+using ds41::prim::evict_last_pol;
+using ds41::prim::ld_u4_pol;
+using ds41::prim::ld_u4_l1na_pol;
+using ds41::prim::ld_f4_cg_pol;
 
 __device__ __forceinline__ void st_f4_pol(float4* ptr, float4 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -168,26 +117,8 @@ __device__ __forceinline__ void st_f4_pol(float4* ptr, float4 v, uint64_t pol) {
 #endif
 }
 
-__device__ __forceinline__ void st_f4_cg_pol(float4* ptr, float4 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.cg.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
-#else
-    (void)pol;
-    *ptr = v;
-#endif
-}
-
-__device__ __forceinline__ void st_u8_pol(uint8_t* ptr, uint8_t v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint16_t v16 = v;
-    asm volatile("st.global.L2::cache_hint.u8 [%0], %1, %2;"
-                 :: "l"(ptr), "h"(v16), "l"(pol));
-#else
-    (void)pol;
-    *ptr = v;
-#endif
-}
+using ds41::prim::st_f4_cg_pol;
+using ds41::prim::st_u8_pol;
 
 __device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -252,25 +183,9 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3_e2m1_bid(
 #endif
 }
 
-__device__ __forceinline__ uint8_t ue8m0_from_amax_fp8(float amax) {
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ float ue8m0_to_inv_float(uint8_t s) {
-    uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
-
-__device__ __forceinline__ uint8_t float_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 f8(v);
-    return *reinterpret_cast<uint8_t*>(&f8);
-}
+using ds41::prim::ue8m0_from_amax_fp8;
+using ds41::prim::ue8m0_to_inv_float;
+using ds41::prim::float_to_fp8_e4m3;
 
 __device__ __forceinline__ float exact1214_swiglu_rw(float ga, float ua, float rw) {
     float g_bf = __bfloat162float(__float2bfloat16(ga));

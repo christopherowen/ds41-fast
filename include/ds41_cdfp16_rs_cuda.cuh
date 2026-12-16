@@ -27,6 +27,7 @@
 //                                        adversarial >25% uncertified CTAs!)
 // ============================================================================
 
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_cdfp16_rs.hpp"
 
 #include <cuda_bf16.h>
@@ -65,61 +66,11 @@ __host__ __device__ __forceinline__ size_t stash_total_entries(size_t n) {
 // Blackwell L2 Streaming Policy Helpers
 // ============================================================================
 
-__device__ __forceinline__ uint64_t evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ float4 ld_f4_ef(const float4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    float4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint2 ld_u2_ef(const uint2* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint2 v;
-    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-                 : "=r"(v.x), "=r"(v.y)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ void st_u2_ef(uint2* ptr, uint2 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "l"(pol));
-#else
-    (void)pol;
-    *ptr = v;
-#endif
-}
-
-__device__ __forceinline__ void st_u4_ef(uint4* ptr, uint4 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
-#else
-    (void)pol;
-    *ptr = v;
-#endif
-}
+using ds41::prim::evict_first_pol;
+__device__ __forceinline__ float4 ld_f4_ef(const float4* ptr, uint64_t pol) { return ds41::prim::ld_f4_pol(ptr, pol); }
+__device__ __forceinline__ uint2 ld_u2_ef(const uint2* ptr, uint64_t pol) { return ds41::prim::ld_u2_pol(ptr, pol); }
+__device__ __forceinline__ void st_u2_ef(uint2* ptr, uint2 v, uint64_t pol) { ds41::prim::st_u2_pol(ptr, v, pol); }
+__device__ __forceinline__ void st_u4_ef(uint4* ptr, uint4 v, uint64_t pol) { ds41::prim::st_u4_pol(ptr, v, pol); }
 
 // ============================================================================
 // 1. Round-1 Encode Kernel (float[N] -> uint16_t codes[N] + uint8_t emax[N/32])

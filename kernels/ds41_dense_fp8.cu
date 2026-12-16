@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -16,11 +17,7 @@
 
 namespace ds41::cuda {
 
-__device__ __forceinline__ float dev_fp8_ue8m0(uint8_t exp_byte) {
-    if (exp_byte == 255u) return 0.0f;
-    if (exp_byte == 0u)   return __uint_as_float(0x00400000u);
-    return __uint_as_float(static_cast<uint32_t>(exp_byte) << 23);
-}
+__device__ __forceinline__ float dev_fp8_ue8m0(uint8_t exp_byte) { return ds41::prim::ue8m0_to_float(exp_byte); }
 
 // Exact RMSNorm with BF16 weights and FP32 accumulation
 __global__ void ds41_rmsnorm_bf16_kernel(

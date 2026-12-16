@@ -18,6 +18,7 @@
 // 100% NATIVE LOSSLESS TO DeepSeek-V4.1-Flash-1214 `inference/model.py::linear()`.
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>
@@ -33,27 +34,9 @@ namespace ds41::cuda {
 // -----------------------------------------------------------------------------
 // 1. Official 1214 Dynamic Block-32 UE8M0 FP8 (e4m3) Activation Quantizer
 // -----------------------------------------------------------------------------
-__device__ __forceinline__ uint8_t dev_ue8m0_from_amax_fp8(float amax) {
-    // Official 1214 `findings.md` / `kernel.py`: amax clamped at >= 1e-4 before /448.0
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ float dev_ue8m0_to_inv_float(uint8_t s) {
-    uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
-
-__device__ __forceinline__ float dev_ue8m0_to_float(uint8_t s) {
-    if (s == 255u) return 0.0f;
-    if (s == 0u)   return __uint_as_float(0x00400000u); // exact 2^-127 subnormal
-    return __uint_as_float(static_cast<uint32_t>(s) << 23);
-}
+__device__ __forceinline__ uint8_t dev_ue8m0_from_amax_fp8(float amax) { return ds41::prim::ue8m0_from_amax_fp8(amax); }
+__device__ __forceinline__ float dev_ue8m0_to_inv_float(uint8_t s) { return ds41::prim::ue8m0_to_inv_float(s); }
+__device__ __forceinline__ float dev_ue8m0_to_float(uint8_t s) { return ds41::prim::ue8m0_to_float(s); }
 
 __global__ void ds41_act_quant_mxfp8_kernel(
     const float* __restrict__ x_in,
@@ -87,28 +70,8 @@ __global__ void ds41_act_quant_mxfp8_kernel(
 // -----------------------------------------------------------------------------
 // 2. Blackwell sm_121a PTX Helpers: L2::evict_first 16B Loads + Bit-Permute + MMA
 // -----------------------------------------------------------------------------
-__device__ __forceinline__ uint64_t dev_make_evict_first_policy() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint4 dev_ld_u4_pol(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ uint64_t dev_make_evict_first_policy() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint4 dev_ld_u4_pol(const uint4* ptr, uint64_t pol) { return ds41::prim::ld_u4_pol(ptr, pol); }
 
 __device__ __forceinline__ uint4 dev_ld_u4_evict_first(const uint4* ptr) {
     return dev_ld_u4_pol(ptr, dev_make_evict_first_policy());

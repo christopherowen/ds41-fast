@@ -34,6 +34,7 @@
 //   2. Contiguous `[M_sp, 4*K_slice]` : a_row_stride = 4*K_slice, a_rank_stride = K_slice
 // ============================================================================
 
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_prefill_tma.cuh"
 
 #include <cuda_bf16.h>
@@ -54,40 +55,9 @@ static constexpr size_t kPersistScratchBytes  = kPersistScratchFloats * sizeof(f
 // Self-contained Blackwell sm_121a PTX Primitives
 // ============================================================================
 
-__device__ __forceinline__ uint64_t wc4_evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint64_t wc4_evict_last_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ void wc4_cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-                 :: "r"(smem_addr), "l"(gmem_ptr), "l"(pol) : "memory");
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    (void)pol;
-    uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
-#else
-    (void)pol;
-    *reinterpret_cast<uint4*>(smem_ptr) = *reinterpret_cast<const uint4*>(gmem_ptr);
-#endif
-}
+__device__ __forceinline__ uint64_t wc4_evict_first_pol() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint64_t wc4_evict_last_pol() { return ds41::prim::evict_last_pol(); }
+__device__ __forceinline__ void wc4_cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) { ds41::prim::cp_async_16b_hint(smem_ptr, gmem_ptr, pol); }
 
 __device__ __forceinline__ void wc4_cp_async_commit() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -108,26 +78,10 @@ __device__ __forceinline__ void wc4_cp_async_wait_n() {
 #endif
 }
 
-__device__ __forceinline__ void wc4_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
-#else
-    (void)pol;
-    *ptr = v;
-#endif
-}
+__device__ __forceinline__ void wc4_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol) { ds41::prim::st_u4_pol(ptr, v, pol); }
+__device__ __forceinline__ void wc4_st_f2_el(float2* ptr, float2 v, uint64_t pol) { ds41::prim::st_f2_wb_pol(ptr, v, pol); }
 
-__device__ __forceinline__ void wc4_st_f2_el(float2* ptr, float2 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.wb.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;"
-                 :: "l"(ptr), "f"(v.x), "f"(v.y), "l"(pol) : "memory");
-#else
-    (void)pol;
-    *ptr = v;
-#endif
-}
-
+// Local variant: omits "memory" clobber (unlike tma_ld_f2_el) for wo_b canon4 SASS parity.
 __device__ __forceinline__ float2 wc4_ld_f2_el(const float2* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     float2 v;

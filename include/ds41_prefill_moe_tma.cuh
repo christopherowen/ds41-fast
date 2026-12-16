@@ -45,6 +45,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_prefill_tma.cuh"
 
 #include <cstddef>
@@ -190,15 +191,7 @@ __device__ __forceinline__ void p18c_tma_load_2d(
 #endif
 }
 
-__device__ __forceinline__ void p18c_cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
-                 :: "r"(saddr), "l"(gmem_ptr), "l"(pol) : "memory");
-#else
-    (void)smem_ptr; (void)gmem_ptr; (void)pol;
-#endif
-}
+__device__ __forceinline__ void p18c_cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) { ds41::prim::cp_async_16b_hint(smem_ptr, gmem_ptr, pol); }
 
 __device__ __forceinline__ void p18c_cp_async_commit() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
@@ -220,35 +213,11 @@ __device__ __forceinline__ void p18c_st_u16_pol(uint16_t* ptr, uint16_t v, uint6
 #endif
 }
 
-__device__ __forceinline__ void p18c_st_u8_pol(uint8_t* ptr, uint8_t v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint16_t v16 = v;
-    asm volatile("st.global.L2::cache_hint.u8 [%0], %1, %2;" :: "l"(ptr), "h"(v16), "l"(pol));
-#else
-    *ptr = v; (void)pol;
-#endif
-}
+__device__ __forceinline__ void p18c_st_u8_pol(uint8_t* ptr, uint8_t v, uint64_t pol) { ds41::prim::st_u8_pol(ptr, v, pol); }
+__device__ __forceinline__ float4 p18c_ld_f4_cg_pol(const float4* ptr, uint64_t pol) { return ds41::prim::ld_f4_cg_pol(ptr, pol); }
+__device__ __forceinline__ void p18c_st_f4_cg_pol(float4* ptr, float4 v, uint64_t pol) { ds41::prim::st_f4_cg_pol(ptr, v, pol); }
 
-__device__ __forceinline__ float4 p18c_ld_f4_cg_pol(const float4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    float4 v;
-    asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(ptr), "l"(pol) : "memory");
-    return v;
-#else
-    (void)pol; return *ptr;
-#endif
-}
-
-__device__ __forceinline__ void p18c_st_f4_cg_pol(float4* ptr, float4 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("st.global.cg.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
-#else
-    (void)pol; *ptr = v;
-#endif
-}
-
+// Local variant: omits "memory" clobber (unlike p16b st_u2_cg_pol) for MoE TMA SASS parity.
 __device__ __forceinline__ void p18c_st_u2_cg_pol(uint2* ptr, uint2 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("st.global.cg.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"

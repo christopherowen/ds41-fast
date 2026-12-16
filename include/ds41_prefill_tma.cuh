@@ -44,6 +44,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 
 #include <algorithm>
 #include <array>
@@ -296,46 +297,13 @@ inline void ensure_dyn_smem_attr(KernelFn fn, size_t bytes) noexcept {
 // ============================================================================
 // 3. Self-Contained Blackwell sm_121a Device Primitives
 // ============================================================================
-__device__ __forceinline__ float tma_ue8m0_to_inv_float(uint8_t s) {
-    uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
+__device__ __forceinline__ float tma_ue8m0_to_inv_float(uint8_t s) { return ds41::prim::ue8m0_to_inv_float(s); }
+__device__ __forceinline__ uint8_t tma_ue8m0_from_amax_fp8(float amax) { return ds41::prim::ue8m0_from_amax_fp8(amax); }
+__device__ __forceinline__ uint8_t tma_float_to_fp8_e4m3(float v) { return ds41::prim::float_to_fp8_e4m3(v); }
+__device__ __forceinline__ uint64_t tma_evict_first_pol() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint64_t tma_evict_last_pol() { return ds41::prim::evict_last_pol(); }
 
-__device__ __forceinline__ uint8_t tma_ue8m0_from_amax_fp8(float amax) {
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ uint8_t tma_float_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 f8(v);
-    return *reinterpret_cast<uint8_t*>(&f8);
-}
-
-__device__ __forceinline__ uint64_t tma_evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint64_t tma_evict_last_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
-}
-
+// Local variant: keeps "memory" clobber for TMA epilogue ordering parity.
 __device__ __forceinline__ void tma_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
@@ -345,24 +313,10 @@ __device__ __forceinline__ void tma_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol)
 #endif
 }
 
-__device__ __forceinline__ void tma_st_f4_cg_pol(float4* ptr, float4 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.cg.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(pol) : "memory");
-#else
-    (void)pol; *ptr = v;
-#endif
-}
+__device__ __forceinline__ void tma_st_f4_cg_pol(float4* ptr, float4 v, uint64_t pol) { ds41::prim::st_f4_cg_pol(ptr, v, pol); }
+__device__ __forceinline__ void tma_st_f2_el(float2* ptr, float2 v, uint64_t pol) { ds41::prim::st_f2_wb_pol(ptr, v, pol); }
 
-__device__ __forceinline__ void tma_st_f2_el(float2* ptr, float2 v, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    asm volatile("st.global.wb.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;"
-                 :: "l"(ptr), "f"(v.x), "f"(v.y), "l"(pol) : "memory");
-#else
-    (void)pol; *ptr = v;
-#endif
-}
-
+// Local variant: keeps "memory" clobber for TMA L2::evict_last float2 load ordering parity.
 __device__ __forceinline__ float2 tma_ld_f2_el(const float2* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     float2 v;

@@ -37,6 +37,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pass37b.hpp"
 #include "ds41_pass41h.hpp"
 #include "ds41_prefill_moe_tma.cuh"
@@ -273,22 +274,9 @@ inline bool can_use_w1w3_p24d(
 
 namespace detail {
 
-__device__ __forceinline__ uint64_t p24d_evict_first_pol() {
-    uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-    return p;
-}
-
-__device__ __forceinline__ uint64_t p24d_evict_last_pol() {
-    uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
-    return p;
-}
-
-__device__ __forceinline__ void p24d_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol) {
-    asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(pol));
-}
+__device__ __forceinline__ uint64_t p24d_evict_first_pol() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint64_t p24d_evict_last_pol() { return ds41::prim::evict_last_pol(); }
+__device__ __forceinline__ void p24d_st_u4_pol(uint4* ptr, uint4 v, uint64_t pol) { ds41::prim::st_u4_pol(ptr, v, pol); }
 
 __device__ __forceinline__ void p24d_ldmatrix_x4(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
@@ -322,20 +310,8 @@ __device__ __forceinline__ void p24d_setmaxnreg_dec() {
 #endif
 }
 
-__device__ __forceinline__ uint8_t p24d_ue8m0_from_amax_fp8(float amax) {
-    const float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    const uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    const uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ float p24d_ue8m0_to_inv_float(uint8_t s) {
-    const uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
+__device__ __forceinline__ uint8_t p24d_ue8m0_from_amax_fp8(float amax) { return ds41::prim::ue8m0_from_amax_fp8(amax); }
+__device__ __forceinline__ float p24d_ue8m0_to_inv_float(uint8_t s) { return ds41::prim::ue8m0_to_inv_float(s); }
 
 // cvt.rn.satfinite.e4m3x2.f32 packs PTX operands (hi, lo). The CUDA
 // intrinsic takes (lo, hi) and handles that reversal. No fmin/fmax here:

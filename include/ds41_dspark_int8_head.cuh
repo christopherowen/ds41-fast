@@ -44,6 +44,7 @@
 #include <type_traits>
 #include <new>
 
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pass37d.hpp"
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
@@ -60,51 +61,10 @@ struct DsparkStepOut {
 };
 static_assert(sizeof(DsparkStepOut) == 16, "DsparkStepOut must be 16 bytes");
 
-__device__ __forceinline__ uint64_t evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol = 0;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ULL;
-#endif
-}
-
-__device__ __forceinline__ uint64_t evict_last_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol = 0;
-    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ULL;
-#endif
-}
-
-__device__ __forceinline__ uint4 ld_u4_evict(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
-
-__device__ __forceinline__ uint2 ld_u2_evict(const uint2* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint2 v;
-    asm volatile("ld.global.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-                 : "=r"(v.x), "=r"(v.y)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+using ds41::prim::evict_first_pol;
+using ds41::prim::evict_last_pol;
+__device__ __forceinline__ uint4 ld_u4_evict(const uint4* ptr, uint64_t pol) { return ds41::prim::ld_u4_pol(ptr, pol); }
+__device__ __forceinline__ uint2 ld_u2_evict(const uint2* ptr, uint64_t pol) { return ds41::prim::ld_u2_pol(ptr, pol); }
 
 __device__ __forceinline__ void unpack_i8x8_to_float2x4(
     uint2 v, float2& p0, float2& p1, float2& p2, float2& p3
@@ -119,17 +79,7 @@ __device__ __forceinline__ void unpack_i8x8_to_float2x4(
     p3.y = static_cast<float>(static_cast<int8_t>((v.y >> 24) & 0xFFu));
 }
 
-__device__ __forceinline__ float ld_f32_evict(const float* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    float v;
-    asm volatile("ld.global.L2::cache_hint.f32 %0, [%1], %2;"
-                 : "=f"(v) : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ float ld_f32_evict(const float* ptr, uint64_t pol) { return ds41::prim::ld_f32_pol(ptr, pol); }
 
 __device__ __forceinline__ uint8_t ld_u8_evict(const uint8_t* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)

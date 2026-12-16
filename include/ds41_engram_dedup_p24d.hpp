@@ -19,6 +19,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -184,25 +185,9 @@ inline void build_exact_4gram_dedup_plan(
 
 namespace dev {
 
-__device__ __forceinline__ uint8_t engram_ue8m0_from_amax_fp8(float amax) {
-    const float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    const uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    const uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ float engram_ue8m0_to_inv_float(uint8_t s) {
-    const uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
-
-__device__ __forceinline__ uint8_t engram_float_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 f8(v);
-    return *reinterpret_cast<uint8_t*>(&f8);
-}
+__device__ __forceinline__ uint8_t engram_ue8m0_from_amax_fp8(float amax) { return ds41::prim::ue8m0_from_amax_fp8(amax); }
+__device__ __forceinline__ float engram_ue8m0_to_inv_float(uint8_t s) { return ds41::prim::ue8m0_to_inv_float(s); }
+__device__ __forceinline__ uint8_t engram_float_to_fp8_e4m3(float v) { return ds41::prim::float_to_fp8_e4m3(v); }
 
 } // namespace dev
 

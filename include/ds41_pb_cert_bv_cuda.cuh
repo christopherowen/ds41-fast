@@ -39,6 +39,7 @@
 //        guaranteeing strictly 0 / N bit diffs!
 // ============================================================================
 
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_block_verify_cuda.cuh"
 
@@ -57,28 +58,8 @@ static constexpr int kPbCertSplitParts = 16;
 // Device PTX & Ordered-Atomic Helpers
 // ============================================================================
 
-__device__ __forceinline__ uint64_t pbc_evict_first_pol() {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint64_t pol = 0;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ULL;
-#endif
-}
-
-__device__ __forceinline__ uint4 pbc_ld_u4_evict(const uint4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    uint4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ uint64_t pbc_evict_first_pol() { return ds41::prim::evict_first_pol(); }
+__device__ __forceinline__ uint4 pbc_ld_u4_evict(const uint4* ptr, uint64_t pol) { return ds41::prim::ld_u4_pol(ptr, pol); }
 
 __device__ __forceinline__ uint32_t pbc_ld_u32_evict(const uint32_t* ptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)

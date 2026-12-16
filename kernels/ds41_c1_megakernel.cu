@@ -22,6 +22,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -35,22 +36,8 @@ inline constexpr int kC1MaxM = 16;
 
 namespace c1_detail {
 
-// Identical bit-for-bit to ds41::cuda::dev_ue8m0_from_amax_fp8 in ds41_mxfp4_blackwell_mma.cu
-__device__ __forceinline__ uint8_t ue8m0_from_amax_fp8(float amax) {
-    float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-// Identical bit-for-bit to ds41::cuda::dev_ue8m0_to_inv_float in ds41_mxfp4_blackwell_mma.cu
-__device__ __forceinline__ float ue8m0_to_inv_float(uint8_t s) {
-    uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
+using ds41::prim::ue8m0_from_amax_fp8;
+using ds41::prim::ue8m0_to_inv_float;
 
 } // namespace c1_detail
 

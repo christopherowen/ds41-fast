@@ -37,6 +37,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_dspark_b2_adapter.hpp"
 #include "ds41_pass37d.hpp"
 #include "ds41_pack.h"
@@ -200,37 +201,11 @@ __device__ __forceinline__ float load_dense_elem(const void* data, uint32_t dtyp
     return __bfloat162float(__ldg(static_cast<const __nv_bfloat16*>(data) + idx));
 }
 
-__device__ __forceinline__ float ue8m0_to_float(uint8_t s) {
-    if (s == 255u) return 0.0f;
-    if (s == 0u)   return __uint_as_float(0x00400000u);
-    return __uint_as_float(static_cast<uint32_t>(s) << 23);
-}
-
-__device__ __forceinline__ float ue8m0_to_inv_float(uint8_t s) {
-    const uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
-
-__device__ __forceinline__ uint8_t ue8m0_from_amax_fp8(float amax) {
-    const float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    const uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    const uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ uint8_t float_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 f8(v);
-    return *reinterpret_cast<uint8_t*>(&f8);
-}
-
-__device__ __forceinline__ float fp8_e4m3_to_float(uint8_t raw) {
-    __nv_fp8_e4m3 f8;
-    *reinterpret_cast<uint8_t*>(&f8) = raw;
-    return static_cast<float>(f8);
-}
+using ds41::prim::ue8m0_to_float;
+using ds41::prim::ue8m0_to_inv_float;
+using ds41::prim::ue8m0_from_amax_fp8;
+using ds41::prim::float_to_fp8_e4m3;
+using ds41::prim::fp8_e4m3_to_float;
 
 __device__ __forceinline__ int dedup_src_row(int m, int B, int blk) {
     const int b = m / blk;

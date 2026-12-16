@@ -24,6 +24,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 #include "ds41_prefill_attn_opt.cuh"
 
@@ -57,18 +58,7 @@ using ds41::prefill_attn_opt::pa_ue8m0_to_inv_float;
 static constexpr int kSpWoA2aRowBytes = 2112; // 2048 FP8 + 64 UE8M0 = 132 x uint4
 static constexpr int kSpWoA2aRowU4    = 132;
 
-__device__ __forceinline__ float4 p15k_ld_f4_pol(const float4* ptr, uint64_t pol) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-    float4 v;
-    asm volatile("ld.global.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-                 : "l"(ptr), "l"(pol));
-    return v;
-#else
-    (void)pol;
-    return __ldg(ptr);
-#endif
-}
+__device__ __forceinline__ float4 p15k_ld_f4_pol(const float4* ptr, uint64_t pol) { return ds41::prim::ld_f4_pol(ptr, pol); }
 
 __device__ __forceinline__ void p15k_st_f4_wb_pol(float4* ptr, float4 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -1483,10 +1473,12 @@ inline cudaError_t launch_p15k_csa2_flash_attn_opt(
 static constexpr int kSpQkvAgMxfp8RowBytes = 1856; // 116 x uint4 (-21.1% vs 2352 B!)
 static constexpr int kSpQkvAgMxfp8RowU4    = 116;
 
+// Local variant: omits s==0/255 guards for branchless QKV-AG unpack (only valid finite scales [1..254]).
 __device__ __forceinline__ float p15k_ue8m0_to_float(uint8_t s) {
     return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
+// Local variant: direct reinterpret_cast form preserved for QKV-AG unpack SASS parity.
 __device__ __forceinline__ float p15k_fp8_e4m3_to_float(uint8_t b) {
     return static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&b));
 }

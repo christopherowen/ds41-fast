@@ -38,6 +38,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_gpu_direct_ring.hpp"
 
 #include <cstddef>
@@ -159,26 +160,10 @@ inline cudaError_t launch_pdl_kernel(
 
 namespace detail {
 
-// Exact MXFP8/UE8M0 primitives (bit-identical to src/ds41_tp4_runtime.cu)
-__device__ __forceinline__ float ue8m0_to_inv_float(uint8_t s) {
-    const uint32_t inv_exp = (s >= 254u) ? 1u : (254u - static_cast<uint32_t>(s));
-    return __uint_as_float(inv_exp << 23);
-}
-
-__device__ __forceinline__ uint8_t ue8m0_from_amax_fp8(float amax) {
-    const float raw = fmaxf(amax, 1e-4f) * (1.0f / 448.0f);
-    const uint32_t bits = __float_as_uint(raw);
-    uint32_t exp = (bits >> 23) & 0xFFu;
-    const uint32_t mant = bits & 0x7FFFFFu;
-    if (mant != 0u && exp < 254u) exp += 1u;
-    if (exp == 0u) exp = 1u;
-    return static_cast<uint8_t>(exp);
-}
-
-__device__ __forceinline__ uint8_t float_to_fp8_e4m3(float v) {
-    __nv_fp8_e4m3 f8(v);
-    return *reinterpret_cast<uint8_t*>(&f8);
-}
+// Shared MXFP8/UE8M0 primitives (bit-identical to src/ds41_tp4_runtime.cu)
+using ds41::prim::ue8m0_to_inv_float;
+using ds41::prim::ue8m0_from_amax_fp8;
+using ds41::prim::float_to_fp8_e4m3;
 
 __device__ __forceinline__ uint32_t ld_acquire_gpu_u32(const uint32_t* ptr) {
     uint32_t v;
