@@ -303,6 +303,57 @@ __global__ void ds41_glp_project_rows_f32_bf16canon_devm_kernel(
     ds41_glp_project_row_f32_bf16canon_impl(x, dir, active_m, H, alpha);
 }
 
+// Small batches have too few rows to hide dependent loads. Each thread keeps its
+// strided slice across the reduction, preserving the original 256-lane order.
+template<int H>
+__global__ void ds41_glp_fold_cached(__nv_bfloat16* __restrict__ h4, const float* __restrict__ dir,
+                                float alpha) {
+    if (alpha == 0.0f) return;
+    constexpr int stride = 256;
+    static_assert(H % stride == 0);
+    constexpr int n = H / stride;
+    auto* row = h4 + static_cast<size_t>(blockIdx.x) * (4 * H) + threadIdx.x;
+    float x[4][n], d[n], sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < n; ++i) {
+        d[i] = dir[threadIdx.x + i * stride];
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) x[s][i] = __bfloat162float(row[s * H + i * stride]);
+        const float mean = 0.25f * (x[0][i] + x[1][i] + x[2][i] + x[3][i]);
+        sum = __fmaf_rn(mean, d[i], sum);
+    }
+    const float scale = -alpha * ds41_glp_block_reduce_f32(sum);
+    if (scale == 0.0f) return;
+    #pragma unroll
+    for (int i = 0; i < n; ++i) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s)
+            row[s * H + i * stride] = __float2bfloat16_rn(__fmaf_rn(scale, d[i], x[s][i]));
+    }
+}
+
+template<int H>
+__global__ void ds41_glp_oproj_cached(float* __restrict__ x, const float* __restrict__ dir, float alpha) {
+    if (alpha == 0.0f) return;
+    constexpr int stride = 256;
+    static_assert(H % stride == 0);
+    constexpr int n = H / stride;
+    float* row = x + static_cast<size_t>(blockIdx.x) * H + threadIdx.x;
+    float val[n], d[n], sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < n; ++i) {
+        val[i] = __bfloat162float(__float2bfloat16_rn(row[i * stride]));
+        d[i] = dir[threadIdx.x + i * stride];
+        sum = __fmaf_rn(val[i], d[i], sum);
+    }
+    const float scale = -alpha * ds41_glp_block_reduce_f32(sum);
+    #pragma unroll
+    for (int i = 0; i < n; ++i) {
+        row[i * stride] = scale == 0.0f ? val[i] :
+            __bfloat162float(__float2bfloat16_rn(__fmaf_rn(scale, d[i], val[i])));
+    }
+}
+
 inline cudaError_t launch_ds41_glp_project_rows_f32_bf16canon(
     float* x,
     const float* dir,
@@ -314,6 +365,10 @@ inline cudaError_t launch_ds41_glp_project_rows_f32_bf16canon(
     if (alpha == 0.0f || active_m <= 0 || H <= 0) return cudaSuccess;
     if (!x || !dir) return cudaErrorInvalidValue;
     constexpr int kBlockThreads = 256;
+    if (H == ds41::kHiddenSize && active_m <= 256) {
+        ds41_glp_oproj_cached<ds41::kHiddenSize><<<active_m, kBlockThreads, 0, stream>>>(x, dir, alpha);
+        return cudaGetLastError();
+    }
     ds41_glp_project_rows_f32_bf16canon_kernel<<<static_cast<unsigned int>(active_m), kBlockThreads, 0, stream>>>(
         x, dir, active_m, H, alpha);
     return cudaGetLastError();
@@ -472,6 +527,10 @@ inline cudaError_t launch_ds41_glp_project_mhc4_mean_bf16(
     if (alpha == 0.0f || active_tokens <= 0 || H <= 0) return cudaSuccess;
     if (!h4 || !dir) return cudaErrorInvalidValue;
     constexpr int kBlockThreads = 256;
+    if (H == ds41::kHiddenSize && active_tokens <= 256) {
+        ds41_glp_fold_cached<ds41::kHiddenSize><<<active_tokens, kBlockThreads, 0, stream>>>(h4, dir, alpha);
+        return cudaGetLastError();
+    }
     ds41_glp_project_mhc4_mean_bf16_kernel<<<static_cast<unsigned int>(active_tokens), kBlockThreads, 0, stream>>>(
         h4, dir, active_tokens, H, alpha);
     return cudaGetLastError();
