@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_p24a.cuh — Pass 24A 0-ULP Blackwell sm_121a W2 Kernel
+// include/ds41_prefill_w2_p24a.cuh — Pass 24A 0-ULP Blackwell sm_121a Prefill W2 Kernel
 //   1. __maxnreg__(128) (same 1 CTA/SM @ 512T -> 0 bytes stack frame, 0 spills!)
 //   2. Compile-time unrolled 5-step K-loop (4x128 + 1x64) + unrolled cp.async
 //      with hoisted per-tile act_fp8/W2 base pointers.

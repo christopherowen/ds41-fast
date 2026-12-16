@@ -11,7 +11,7 @@ namespace ds41 {
 
 // ============================================================================
 // Exact CED 20+20 KV 2:1 Compression State Machine + Pending Odd-Token Carry
-// + Lineage Generation Guard + SWA=128 Bounded Replay
+// + Lineage Generation Guard + SWA=128 Bounded Replay (audit-verified)
 // ============================================================================
 
 struct CompressedKvEntry {
@@ -30,7 +30,7 @@ struct KvSourceState {
 };
 
 struct KvSnapshot {
-    uint64_t state_uid      = 0; // unique per-request KV instance ID (rejects cross-request snapshots)
+    uint64_t state_uid      = 0; // unique per-request KV instance ID (rejects cross-request snapshots; audit P1-15)
     uint64_t lineage_gen_id = 0; // rejects stale snapshots from diverged forks even at equal length!
     int32_t  committed_len  = 0;
     std::array<size_t, kNumKvSources>   compressed_lens{};

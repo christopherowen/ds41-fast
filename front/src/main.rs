@@ -1401,6 +1401,7 @@ fn default_driver_burst_cap_us() -> u64 {
 /// Returns the byte length (`0..7`) of the longest suffix of `text` that matches a
 /// strict prefix of `"</think>"`. Used during SSE streaming so 99.9% of tokens flush
 /// with 0 holdback while preserving 100% exact tag splitting across chunk boundaries.
+#[cfg(test)]
 fn think_close_holdback_bytes(text: &str) -> usize {
     const TAG: &[u8] = b"</think>";
     let bytes = text.as_bytes();
@@ -1441,6 +1442,7 @@ fn split_streaming_thinking<'a>(
 /// Pass 16J Target 3: O(1)-per-step incremental UTF-8 + `</think>` SSE decoder.
 /// Replaces per-step `O(N^2)` full-history `tokenizer.decode(&rendered_tokens)` + `find("</think>")`
 /// while preserving 100% byte-identical reasoning/content output!
+#[cfg(test)]
 struct IncrementalSseDecoder {
     thinking_on: bool,
     in_thinking: bool,
@@ -1452,6 +1454,7 @@ struct IncrementalSseDecoder {
     content_delta: String,
 }
 
+#[cfg(test)]
 impl IncrementalSseDecoder {
     fn new(thinking_on: bool) -> Self {
         Self {
@@ -1919,6 +1922,11 @@ enum StepRecv<'a> {
         req_id: u64,
         finished: bool,
     },
+    #[cfg(test)]
+    Scripted {
+        rx: Receiver<StepResult>,
+        finished: bool,
+    },
 }
 
 impl StepRecv<'_> {
@@ -1927,6 +1935,8 @@ impl StepRecv<'_> {
             StepRecv::Driver { finished, .. } => *finished,
             #[cfg(test)]
             StepRecv::Direct { finished, .. } => *finished,
+            #[cfg(test)]
+            StepRecv::Scripted { finished, .. } => *finished,
         }
     }
 
@@ -1943,6 +1953,10 @@ impl StepRecv<'_> {
             StepRecv::Direct { engine, req_id, finished } => {
                 *finished = true;
                 cancel_and_drain_req(engine, *req_id);
+            }
+            #[cfg(test)]
+            StepRecv::Scripted { finished, .. } => {
+                *finished = true;
             }
         }
     }
@@ -1967,6 +1981,18 @@ impl StepRecv<'_> {
                 StepRecv::Direct { engine, req_id, .. } => {
                     step_and_drain_for_req(engine, *req_id).map(StepBatch::Wide)
                 }
+                #[cfg(test)]
+                StepRecv::Scripted { rx, finished } => {
+                    let result = match rx.recv_timeout(slice) {
+                        Ok(result) => result,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => Err(-6),
+                    };
+                    if result.is_err() {
+                        *finished = true;
+                    }
+                    result
+                }
             };
             let toks = result.map_err(GenerationError::EngineError)?;
             if let Some(last) = toks.iter().find(|t| t.is_finished != 0) {
@@ -1974,6 +2000,8 @@ impl StepRecv<'_> {
                     StepRecv::Driver { finished, .. } => *finished = true,
                     #[cfg(test)]
                     StepRecv::Direct { finished, .. } => *finished = true,
+                    #[cfg(test)]
+                    StepRecv::Scripted { finished, .. } => *finished = true,
                 }
                 if last.finish_reason == 3 {
                     return Err(GenerationError::Cancelled);
@@ -2328,6 +2356,14 @@ fn run_request_to_completion_with_limits(
     )
 }
 
+fn format_non_string_param_json(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match parse_json(trimmed) {
+        Ok(val) => val.to_json_string(),
+        Err(_) => format!("\"{}\"", json_escape(raw)),
+    }
+}
+
 fn tool_call_args_json(tc: &dsml_parser::ToolCall) -> String {
     let mut out = String::from("{");
     for (idx, p) in tc.params.iter().enumerate() {
@@ -2342,15 +2378,7 @@ fn tool_call_args_json(tc: &dsml_parser::ToolCall) -> String {
             out.push_str(&json_escape(&p.value));
             out.push('"');
         } else {
-            let trimmed = p.value.trim();
-            match parse_json(trimmed) {
-                Ok(val) => out.push_str(&val.to_json_string()),
-                Err(_) => {
-                    out.push('"');
-                    out.push_str(&json_escape(&p.value));
-                    out.push('"');
-                }
-            }
+            out.push_str(&format_non_string_param_json(&p.value));
         }
     }
     out.push('}');
@@ -3013,9 +3041,20 @@ fn write_sse_error(tcp: &mut impl Write, error: GenerationError) {
         GenerationError::EngineError(_) => "engine_error",
         GenerationError::Cancelled => "cancelled",
     };
-    let message = error.message();
+    let message = json_escape(&error.message());
     let frame = format!(
         "event: error\ndata: {{\"error\":{{\"type\":\"server_error\",\"code\":\"{code}\",\"message\":\"{message}\"}}}}\n\n"
+    );
+    let _ = write_sse_frame(tcp, &frame);
+}
+
+fn write_anthropic_sse_error(tcp: &mut impl Write, error: GenerationError) {
+    if matches!(error, GenerationError::Disconnected) {
+        return;
+    }
+    let message = json_escape(&error.message());
+    let frame = format!(
+        "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"api_error\",\"message\":\"{message}\"}}}}\n\n"
     );
     let _ = write_sse_frame(tcp, &frame);
 }
@@ -3060,23 +3099,22 @@ fn request_target(req: &str, allow_remote_bind: bool) -> Result<(&str, &str), St
     Ok((method, path))
 }
 
-fn serve_parsed_openai_chat_live(
-    driver: &EngineDriver,
+fn serve_parsed_openai_chat_live<B: EngineBackend>(
+    backend: &B,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     root: JsonVal,
     trace_start: Option<Instant>,
     tcp: &mut impl Write,
     disconnected: &dyn Fn() -> bool,
 ) {
-    // The live text decoder would expose raw DSML. Use the tool-aware SSE formatter.
     let has_tools = request_has_tools_enabled(&root);
-    if !json_bool_or(&root, "stream", false) || has_tools {
-        let response = handle_parsed_chat(driver, tokenizer, root, disconnected);
+    if !json_bool_or(&root, "stream", false) {
+        let response = handle_parsed_chat(backend, tokenizer, root, disconnected);
         let _ = tcp.write_all(response.as_bytes());
         return;
     }
 
-    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, driver.vision_enabled) {
+    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
         Ok(chat) => chat,
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
@@ -3109,7 +3147,7 @@ fn serve_parsed_openai_chat_live(
     let prompt_len = prompt_ids.len();
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let mut stream = match submit_chat(driver, &root, &mut params, prompt_ids, images) {
+    let mut stream = match submit_chat(backend, &root, &mut params, prompt_ids, images) {
         Ok(s) => s,
         Err(resp) => {
             let _ = tcp.write_all(resp.as_bytes());
@@ -3132,7 +3170,10 @@ fn serve_parsed_openai_chat_live(
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
     let mut wait = GenerationWait::new(generation_timeout(true), disconnected);
     let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
-    let mut sse_decoder = IncrementalSseDecoder::new(thinking_on);
+    let mut pending_bytes: Vec<u8> = Vec::with_capacity(16);
+    let mut raw_delta = String::with_capacity(64);
+    let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, has_tools);
+    let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
     let mut progress_steps: usize = 0;
     let mut sent_role = false;
@@ -3162,49 +3203,93 @@ fn serve_parsed_openai_chat_live(
         progress_steps += 1;
         step_tok_ids.clear();
         let done_opt = accumulate_step_tokens(&toks, &mut step_tok_ids, &mut completion_tokens);
-        // The 1214 prompt ends with `<think>` when thinking_on, so everything before `</think>`
-        // is `reasoning_content` and everything after `</think>` is `content`!
-        let (reasoning_delta, content_delta) =
-            sse_decoder.push_step(tokenizer, &step_tok_ids, done_opt.is_some());
+        raw_delta.clear();
+        tokenizer.decode_incremental_step(
+            &step_tok_ids,
+            &mut pending_bytes,
+            done_opt.is_some(),
+            &mut raw_delta,
+        );
+        events.clear();
+        sse_state.push_str(
+            &raw_delta,
+            done_opt.is_some(),
+            &format_non_string_param_json,
+            &mut events,
+        );
 
-        let has_reasoning_delta = !reasoning_delta.is_empty();
-        let has_content_delta = !content_delta.is_empty();
-        if has_reasoning_delta || has_content_delta {
+        let mut emitted_frame = false;
+        for ev in &events {
             sse_buf.clear();
-            let _ = write!(
-                sse_buf,
-                "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"delta\":{{"
-            );
-            let mut need_comma = false;
-            if !sent_role {
-                sent_role = true;
-                sse_buf.push_str("\"role\":\"assistant\"");
-                need_comma = true;
-            }
-            if has_reasoning_delta {
-                if need_comma {
-                    sse_buf.push(',');
+            match ev {
+                dsml_parser::StreamEvent::ReasoningDelta(delta) => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    let _ = write!(
+                        sse_buf,
+                        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"delta\":{{"
+                    );
+                    if !sent_role {
+                        sent_role = true;
+                        sse_buf.push_str("\"role\":\"assistant\",");
+                    }
+                    sse_buf.push_str("\"reasoning_content\":\"");
+                    push_json_escaped(&mut sse_buf, delta);
+                    sse_buf.push_str("\"},\"finish_reason\":null}]}\n\n");
                 }
-                sse_buf.push_str("\"reasoning_content\":\"");
-                push_json_escaped(&mut sse_buf, reasoning_delta);
-                sse_buf.push('"');
-                need_comma = true;
-            }
-            if has_content_delta {
-                if need_comma {
-                    sse_buf.push(',');
+                dsml_parser::StreamEvent::TextDelta(delta) => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    let _ = write!(
+                        sse_buf,
+                        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"delta\":{{"
+                    );
+                    if !sent_role {
+                        sent_role = true;
+                        sse_buf.push_str("\"role\":\"assistant\",");
+                    }
+                    sse_buf.push_str("\"content\":\"");
+                    push_json_escaped(&mut sse_buf, delta);
+                    sse_buf.push_str("\"},\"finish_reason\":null}]}\n\n");
                 }
-                sse_buf.push_str("\"content\":\"");
-                push_json_escaped(&mut sse_buf, content_delta);
-                sse_buf.push('"');
+                dsml_parser::StreamEvent::ToolStart { index, name } => {
+                    let _ = write!(
+                        sse_buf,
+                        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"delta\":{{"
+                    );
+                    if !sent_role {
+                        sent_role = true;
+                        sse_buf.push_str("\"role\":\"assistant\",");
+                    }
+                    let _ = write!(
+                        sse_buf,
+                        "\"tool_calls\":[{{\"index\":{index},\"id\":\"call_{req_id}_{index}\",\"type\":\"function\",\"function\":{{\"name\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, name);
+                    sse_buf.push_str("\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n");
+                }
+                dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } => {
+                    if json_delta.is_empty() {
+                        continue;
+                    }
+                    let _ = write!(
+                        sse_buf,
+                        "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{index},\"function\":{{\"arguments\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, json_delta);
+                    sse_buf.push_str("\"}}]},\"finish_reason\":null}]}\n\n");
+                }
+                dsml_parser::StreamEvent::ToolEnd { .. } => continue,
             }
-            sse_buf.push_str("},\"finish_reason\":null}]}\n\n");
             if write_sse_frame(tcp, &sse_buf).is_err() {
                 stream.cancel();
                 return;
             }
-            // Match bench_c1_fixed_seed's first nonempty SSE delta. Some
-            // model tokens have to wait for UTF-8 or a closing think tag.
+            emitted_frame = true;
+        }
+        if emitted_frame {
             if let (Some(start), Some(enc), Some(submit), Some(step)) =
                 (trace_start, tokenize_start, submitted, first_step.take())
             {
@@ -3223,7 +3308,25 @@ fn serve_parsed_openai_chat_live(
         }
     }
 
-    let finish_reason = if finish_reason_code == 1 { "stop" } else { "length" };
+    if !sent_role {
+        let role_chunk = format!(
+            "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
+             \"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\"}},\"finish_reason\":null}}]}}\n\n"
+        );
+        if write_sse_frame(tcp, &role_chunk).is_err() {
+            return;
+        }
+    }
+
+    let finish_reason = if sse_state.had_truncated_tool_call() {
+        "length"
+    } else if sse_state.completed_tool_calls() > 0 {
+        "tool_calls"
+    } else if finish_reason_code == 1 {
+        "stop"
+    } else {
+        "length"
+    };
     let tail = format!(
         "data: {{\"id\":\"{cid}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"deepseek-v4.1-flash-1214\",\
          \"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n\
@@ -3237,9 +3340,391 @@ fn serve_parsed_openai_chat_live(
     let _ = write_sse_frame(tcp, &tail);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnthropicOpenBlock {
+    None,
+    Thinking { block_idx: usize },
+    Text { block_idx: usize },
+    ToolUse { block_idx: usize, tool_idx: usize },
+}
+
+fn close_anthropic_block(
+    open_block: &mut AnthropicOpenBlock,
+    sse_buf: &mut String,
+    tcp: &mut impl Write,
+) -> std::io::Result<()> {
+    let idx = match *open_block {
+        AnthropicOpenBlock::None => return Ok(()),
+        AnthropicOpenBlock::Thinking { block_idx }
+        | AnthropicOpenBlock::Text { block_idx }
+        | AnthropicOpenBlock::ToolUse { block_idx, .. } => block_idx,
+    };
+    *open_block = AnthropicOpenBlock::None;
+    sse_buf.clear();
+    let _ = write!(
+        sse_buf,
+        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
+    );
+    write_sse_frame(tcp, sse_buf)
+}
+
+fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    root: JsonVal,
+    trace_start: Option<Instant>,
+    tcp: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+) {
+    if !json_bool_or(&root, "stream", false) {
+        let response = handle_parsed_anthropic_messages(backend, tokenizer, root, disconnected);
+        let _ = tcp.write_all(response.as_bytes());
+        return;
+    }
+
+    let tools_enabled = request_has_tools_enabled(&root);
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let mut params = match parse_anthropic_req_params(&root, req_id) {
+        Ok(p) => p,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    let thinking_on = params.thinking_mode != 0;
+    let effort = params.reasoning_effort as u32;
+
+    let (msgs, mut images) = match parse_chat_messages_with_images(&root, backend.vision_enabled()) {
+        Ok(m) => m,
+        Err(err) => {
+            let resp = if err.contains("vision host memory budget exceeded") {
+                let msg = format!(
+                    r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
+                    json_escape(&err)
+                );
+                http_json_error("529 Overloaded", &msg)
+            } else {
+                anthropic_invalid_error(&err)
+            };
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    drop(root);
+    let encoded = match encoding1214::encode_messages_1214(&msgs, thinking_on, effort) {
+        Ok(e) => e,
+        Err(err) => {
+            let resp = anthropic_invalid_error(&err);
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+    drop(msgs);
+    let tokenize_start = trace_start.map(|_| Instant::now());
+    let prompt_ids = if images.is_empty() {
+        tokenizer.encode_prompt(&encoded)
+    } else {
+        let span_lens: Vec<u32> = images.iter().map(|img| img.span_tokens).collect();
+        match tokenizer.encode_prompt_vl(&encoded, &span_lens) {
+            Ok((ids, starts)) => {
+                for (img, st) in images.iter_mut().zip(starts) {
+                    img.span_start = st;
+                }
+                ids
+            }
+            Err(err) => {
+                let resp = anthropic_invalid_error(&err);
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        }
+    };
+    drop(encoded);
+    let prompt_len = prompt_ids.len();
+    let remaining = backend.max_model_len().saturating_sub(prompt_len);
+    if remaining == 0 {
+        let resp = anthropic_invalid_error("prompt exceeds max_model_len");
+        let _ = tcp.write_all(resp.as_bytes());
+        return;
+    }
+    if (params.max_tokens as usize) > remaining {
+        params.max_tokens = remaining.min(32768) as i32;
+    }
+
+    let submitted = trace_start.map(|_| Instant::now());
+    let mut first_step = None;
+    let submit_res = if images.is_empty() {
+        backend.submit_request(&params, prompt_ids)
+    } else {
+        backend.submit_request_vl(&params, prompt_ids, images)
+    };
+    let mut stream = match submit_res {
+        Ok(s) => s,
+        Err(submit_rc) => {
+            let resp = submit_error_anthropic(submit_rc);
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
+
+    let msg_id = format!("msg_ds41_{req_id}");
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n\
+         event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\"content\":[],\"usage\":{{\"input_tokens\":{prompt_len},\"output_tokens\":0}}}}}}\n\n"
+    );
+    if write_sse_frame(tcp, &hdr).is_err() {
+        stream.cancel();
+        return;
+    }
+
+    let max_steps = compute_max_steps(prompt_len, params.max_tokens);
+    let mut wait = GenerationWait::new(generation_timeout(true), disconnected);
+    let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
+    let mut pending_bytes: Vec<u8> = Vec::with_capacity(16);
+    let mut raw_delta = String::with_capacity(64);
+    let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
+    let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
+    let mut completion_tokens: usize = 0;
+    let mut progress_steps: usize = 0;
+    let mut open_block = AnthropicOpenBlock::None;
+    let mut next_block_idx: usize = 0;
+    let mut emitted_any_block = false;
+    let mut sse_buf = String::with_capacity(512);
+    let finish_reason_code: u8;
+
+    loop {
+        let next = if progress_steps >= max_steps {
+            Err(GenerationError::TimedOut)
+        } else {
+            stream.recv_next(&mut wait)
+        };
+        let toks = match next {
+            Ok(v) => v,
+            Err(error) => {
+                stream.cancel();
+                write_anthropic_sse_error(tcp, error);
+                return;
+            }
+        };
+        if toks.is_empty() {
+            continue;
+        }
+        if progress_steps == 0 && trace_start.is_some() {
+            first_step = Some(Instant::now());
+        }
+        progress_steps += 1;
+        step_tok_ids.clear();
+        let done_opt = accumulate_step_tokens(&toks, &mut step_tok_ids, &mut completion_tokens);
+        raw_delta.clear();
+        tokenizer.decode_incremental_step(
+            &step_tok_ids,
+            &mut pending_bytes,
+            done_opt.is_some(),
+            &mut raw_delta,
+        );
+        events.clear();
+        sse_state.push_str(
+            &raw_delta,
+            done_opt.is_some(),
+            &format_non_string_param_json,
+            &mut events,
+        );
+
+        let mut emitted_frame = false;
+        for ev in &events {
+            match ev {
+                dsml_parser::StreamEvent::ReasoningDelta(delta) => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    let block_idx = match open_block {
+                        AnthropicOpenBlock::Thinking { block_idx } => block_idx,
+                        _ => {
+                            if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            let idx = next_block_idx;
+                            next_block_idx += 1;
+                            emitted_any_block = true;
+                            open_block = AnthropicOpenBlock::Thinking { block_idx: idx };
+                            sse_buf.clear();
+                            let _ = write!(
+                                sse_buf,
+                                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n"
+                            );
+                            if write_sse_frame(tcp, &sse_buf).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            idx
+                        }
+                    };
+                    sse_buf.clear();
+                    let _ = write!(
+                        sse_buf,
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, delta);
+                    sse_buf.push_str("\"}}\n\n");
+                    if write_sse_frame(tcp, &sse_buf).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                    emitted_frame = true;
+                }
+                dsml_parser::StreamEvent::TextDelta(delta) => {
+                    if delta.is_empty() {
+                        continue;
+                    }
+                    let block_idx = match open_block {
+                        AnthropicOpenBlock::Text { block_idx } => block_idx,
+                        _ => {
+                            if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            let idx = next_block_idx;
+                            next_block_idx += 1;
+                            emitted_any_block = true;
+                            open_block = AnthropicOpenBlock::Text { block_idx: idx };
+                            sse_buf.clear();
+                            let _ = write!(
+                                sse_buf,
+                                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+                            );
+                            if write_sse_frame(tcp, &sse_buf).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            idx
+                        }
+                    };
+                    sse_buf.clear();
+                    let _ = write!(
+                        sse_buf,
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, delta);
+                    sse_buf.push_str("\"}}\n\n");
+                    if write_sse_frame(tcp, &sse_buf).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                    emitted_frame = true;
+                }
+                dsml_parser::StreamEvent::ToolStart { index, name } => {
+                    if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                    let block_idx = next_block_idx;
+                    next_block_idx += 1;
+                    emitted_any_block = true;
+                    open_block = AnthropicOpenBlock::ToolUse {
+                        block_idx,
+                        tool_idx: *index,
+                    };
+                    sse_buf.clear();
+                    let _ = write!(
+                        sse_buf,
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_{req_id}_{index}\",\"name\":\""
+                    );
+                    push_json_escaped(&mut sse_buf, name);
+                    sse_buf.push_str("\",\"input\":{}}}\n\n");
+                    if write_sse_frame(tcp, &sse_buf).is_err() {
+                        stream.cancel();
+                        return;
+                    }
+                    emitted_frame = true;
+                }
+                dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } => {
+                    if json_delta.is_empty() {
+                        continue;
+                    }
+                    if let AnthropicOpenBlock::ToolUse { block_idx, tool_idx } = open_block {
+                        if tool_idx == *index {
+                            sse_buf.clear();
+                            let _ = write!(
+                                sse_buf,
+                                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\""
+                            );
+                            push_json_escaped(&mut sse_buf, json_delta);
+                            sse_buf.push_str("\"}}\n\n");
+                            if write_sse_frame(tcp, &sse_buf).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            emitted_frame = true;
+                        }
+                    }
+                }
+                dsml_parser::StreamEvent::ToolEnd { index } => {
+                    if let AnthropicOpenBlock::ToolUse { tool_idx, .. } = open_block {
+                        if tool_idx == *index {
+                            if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
+                                stream.cancel();
+                                return;
+                            }
+                            emitted_frame = true;
+                        }
+                    }
+                }
+            }
+        }
+        if emitted_frame {
+            if let (Some(start), Some(enc), Some(submit), Some(step)) =
+                (trace_start, tokenize_start, submitted, first_step.take())
+            {
+                let sent = Instant::now();
+                let ms = |t: Instant, from: Instant| t.duration_since(from).as_secs_f64() * 1e3;
+                eprintln!(
+                    "[ds41_prof] Anthropic SSE req={req_id} prompt={} parse_ms={:.3} tokenize_ms={:.3} submit_to_step_ms={:.3} step_to_text_ms={:.3} total_ms={:.3} steps={progress_steps}",
+                    prompt_len, ms(enc, start), ms(submit, enc), ms(step, submit),
+                    ms(sent, step), ms(sent, start)
+                );
+            }
+        }
+        if let Some(fc) = done_opt {
+            finish_reason_code = fc;
+            break;
+        }
+    }
+
+    if close_anthropic_block(&mut open_block, &mut sse_buf, tcp).is_err() {
+        return;
+    }
+    if !emitted_any_block {
+        let idx = next_block_idx;
+        let empty_text = format!(
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+             event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"\"}}}}\n\n\
+             event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{idx}}}\n\n"
+        );
+        if write_sse_frame(tcp, &empty_text).is_err() {
+            return;
+        }
+    }
+
+    let stop_reason = if sse_state.had_truncated_tool_call() {
+        "max_tokens"
+    } else if sse_state.completed_tool_calls() > 0 && finish_reason_code != 3 {
+        "tool_use"
+    } else if finish_reason_code == 1 {
+        "end_turn"
+    } else {
+        "max_tokens"
+    };
+    let tail = format!(
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n\
+         event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    );
+    let _ = write_sse_frame(tcp, &tail);
+}
+
 #[cfg(test)]
-fn try_serve_openai_chat_live(
-    driver: &EngineDriver,
+fn try_serve_openai_chat_live<B: EngineBackend>(
+    backend: &B,
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     req: &str,
     tcp: &mut impl Write,
@@ -3255,7 +3740,6 @@ fn try_serve_openai_chat_live(
     if method != "POST" || path != "/v1/chat/completions" {
         return false;
     }
-    let trace_start = driver.profile.then(Instant::now);
     let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     let root = match parse_json(body) {
         Ok(v) => v,
@@ -3265,7 +3749,38 @@ fn try_serve_openai_chat_live(
             return true;
         }
     };
-    serve_parsed_openai_chat_live(driver, tokenizer, root, trace_start, tcp, disconnected);
+    serve_parsed_openai_chat_live(backend, tokenizer, root, None, tcp, disconnected);
+    true
+}
+
+#[cfg(test)]
+fn try_serve_anthropic_messages_live<B: EngineBackend>(
+    backend: &B,
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    req: &str,
+    tcp: &mut impl Write,
+    disconnected: &dyn Fn() -> bool,
+) -> bool {
+    let (method, path) = match request_target(req, false) {
+        Ok(target) => target,
+        Err(response) => {
+            let _ = tcp.write_all(response.as_bytes());
+            return true;
+        }
+    };
+    if method != "POST" || path != "/v1/messages" {
+        return false;
+    }
+    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    let root = match parse_json(body) {
+        Ok(v) => v,
+        Err(err) => {
+            let resp = anthropic_invalid_error(&format!("invalid JSON: {err}"));
+            let _ = tcp.write_all(resp.as_bytes());
+            return true;
+        }
+    };
+    serve_parsed_anthropic_messages_live(backend, tokenizer, root, None, tcp, disconnected);
     true
 }
 
@@ -3314,17 +3829,23 @@ fn serve_owned_http_request(
             }
         }
         2 => {
+            let trace_start = driver.profile.then(Instant::now);
             let parsed = {
                 let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                 parse_json(body)
             };
             drop(req);
-            let resp = match parsed {
-                Ok(root) => handle_parsed_anthropic_messages(driver, tokenizer, root, disconnected),
-                Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
-            };
-            let _ = writer.write_all(resp.as_bytes());
-            let _ = writer.flush();
+            match parsed {
+                Ok(root) => {
+                    serve_parsed_anthropic_messages_live(driver, tokenizer, root, trace_start, writer, disconnected);
+                    let _ = writer.flush();
+                }
+                Err(err) => {
+                    let resp = anthropic_invalid_error(&format!("invalid JSON: {err}"));
+                    let _ = writer.write_all(resp.as_bytes());
+                    let _ = writer.flush();
+                }
+            }
         }
         3 => {
             let parsed = {
@@ -5382,7 +5903,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let t = Arc::clone(&tok);
             srv_workers.push(std::thread::spawn(move || {
                 let req = read_full_http_request(&mut tcp).expect("read req");
-                assert!(try_serve_openai_chat_live(&d, &t, &req, &mut tcp, &|| false));
+                assert!(try_serve_openai_chat_live(d.as_ref(), &t, &req, &mut tcp, &|| false));
             }));
             clients.push(std::thread::spawn(move || {
                 let body = format!(
@@ -5513,7 +6034,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let srv = std::thread::spawn(move || {
             if let Some(s) = tcp.tcp() { assert!(s.nodelay().unwrap()); }
             let req = read_full_http_request(&mut tcp).expect("read req");
-            assert!(try_serve_openai_chat_live(&drv_srv, &tok_srv, &req, &mut tcp, &|| false));
+            assert!(try_serve_openai_chat_live(drv_srv.as_ref(), &tok_srv, &req, &mut tcp, &|| false));
             if let Some(s) = tcp.tcp() { assert!(s.nodelay().unwrap()); }
         });
 
@@ -6595,5 +7116,586 @@ sys.stdout.buffer.write(out.tobytes())
                 }
             }
         }
+    }
+
+    struct ScriptedBackend {
+        max_model_len: usize,
+        steps: Mutex<Vec<Vec<StepResult>>>,
+    }
+
+    impl ScriptedBackend {
+        fn new(streams: Vec<Vec<StepResult>>) -> Self {
+            Self {
+                max_model_len: 4096,
+                steps: Mutex::new(streams),
+            }
+        }
+
+        fn from_token_chunks(chunks: Vec<(Vec<i32>, Option<u8>)>) -> Self {
+            let mut batch_list: Vec<StepResult> = Vec::new();
+            for (toks, finish_opt) in chunks {
+                let mut recs = Vec::new();
+                if toks.is_empty() {
+                    if let Some(fc) = finish_opt {
+                        recs.push(ffi::Ds41StepToken {
+                            request_id: 1,
+                            token_id: EOS_TOKEN_ID,
+                            is_finished: 1,
+                            finish_reason: fc,
+                            from_sam: 0,
+                            reserved: 0,
+                        });
+                    }
+                } else {
+                    let last_i = toks.len() - 1;
+                    for (i, &tid) in toks.iter().enumerate() {
+                        let is_last_finished = finish_opt.is_some() && i == last_i;
+                        recs.push(ffi::Ds41StepToken {
+                            request_id: 1,
+                            token_id: tid,
+                            is_finished: u8::from(is_last_finished),
+                            finish_reason: if is_last_finished { finish_opt.unwrap() } else { 0 },
+                            from_sam: 0,
+                            reserved: 0,
+                        });
+                    }
+                }
+                batch_list.push(Ok(StepBatch::from_slice(&recs)));
+            }
+            Self::new(vec![batch_list])
+        }
+    }
+
+    impl EngineBackend for ScriptedBackend {
+        fn max_model_len(&self) -> usize {
+            self.max_model_len
+        }
+
+        fn submit_request<'a>(
+            &'a self,
+            _params: &ffi::Ds41ReqParams,
+            _prompt_ids: Vec<i32>,
+        ) -> Result<StepRecv<'a>, i32> {
+            let batches = {
+                let mut guard = self.steps.lock().unwrap();
+                assert!(!guard.is_empty(), "ScriptedBackend exhausted");
+                guard.remove(0)
+            };
+            let (tx, rx) = mpsc::sync_channel(batches.len().max(1) + 1);
+            for b in batches {
+                let _ = tx.send(b);
+            }
+            Ok(StepRecv::Scripted {
+                rx,
+                finished: false,
+            })
+        }
+
+        fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
+            ffi::Ds41Metrics::default()
+        }
+    }
+
+    #[test]
+    fn test_v071_streaming_dsml_sse_state_exact_parity_across_splits() {
+        let cases: &[(&str, bool, bool)] = &[
+            (
+                "\nPlan: inspect file and run tests.</think>\nLet me check `a.rs`.\n\n\
+                 <｜DSML｜ calls>\n\
+                 <｜DSML｜ invoke name=\"write_file\">\n\
+                 <｜DSML｜ parameter name=\"path\" string=\"true\">src/zażółć.rs</｜DSML｜ parameter>\n\
+                 <｜DSML｜ parameter name=\"content\" string=\"true\">fn hi() {\n    println!(\"hello \\\"world\\\" 🚀\");\n}</｜DSML｜ parameter>\n\
+                 <｜DSML｜ parameter name=\"line\" string=\"false\">42</｜DSML｜ parameter>\n\
+                 <｜DSML｜ parameter name=\"meta\" string=\"false\">{\"ok\": true, \"tags\": [1, 2]}</｜DSML｜ parameter>\n\
+                 <｜DSML｜ parameter name=\"fallback\" string=\"false\">not_json</｜DSML｜ parameter>\n\
+                 </｜DSML｜ invoke>\n\
+                 <｜DSML｜ invoke name=\"done\">\n\
+                 </｜DSML｜ invoke>\n\
+                 </｜DSML｜ calls>\n",
+                true,
+                true,
+            ),
+            (
+                "Only thinking then direct tool.</think>\n\n\
+                 <｜DSML｜ calls>\n\
+                 <｜DSML｜ invoke name=\"bash\">\n\
+                 <｜DSML｜ parameter name=\"cmd\" string=\"true\">ls -la</｜DSML｜ parameter>\n\
+                 </｜DSML｜ invoke>\n\
+                 </｜DSML｜ calls>",
+                true,
+                true,
+            ),
+            (
+                "Before tool\n<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\"></｜DSML｜ invoke></｜DSML｜ calls>\nAfter tool",
+                false,
+                true,
+            ),
+            (
+                "Literal DSML when tools disabled: <｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
+                false,
+                false,
+            ),
+            (
+                "Partial lookalike </thi and <｜DS in text</think>\nValue <｜DSML｜ not_calls",
+                true,
+                true,
+            ),
+        ];
+
+        for &(raw, thinking_on, parse_tools) in cases {
+            let expected = dsml_parser::parse_completion_with_think(raw, thinking_on, parse_tools);
+            let char_offsets: Vec<usize> = raw
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(raw.len()))
+                .collect();
+
+            for step_chars in [1usize, 2, 5, 13] {
+                let mut state = dsml_parser::StreamingDsmlSseState::new(thinking_on, parse_tools);
+                let mut reasoning = String::new();
+                let mut content = String::new();
+                let mut tools: Vec<(String, String, bool)> = Vec::new();
+                let mut events = Vec::new();
+                let mut total_arg_chunks = 0usize;
+
+                let mut ci = 0usize;
+                while ci + 1 < char_offsets.len() {
+                    let next_ci = (ci + step_chars).min(char_offsets.len() - 1);
+                    let chunk = &raw[char_offsets[ci]..char_offsets[next_ci]];
+                    let is_done = next_ci == char_offsets.len() - 1;
+                    events.clear();
+                    state.push_str(chunk, is_done, &format_non_string_param_json, &mut events);
+                    for ev in &events {
+                        match ev {
+                            dsml_parser::StreamEvent::ReasoningDelta(s) => reasoning.push_str(s),
+                            dsml_parser::StreamEvent::TextDelta(s) => content.push_str(s),
+                            dsml_parser::StreamEvent::ToolStart { index, name } => {
+                                assert_eq!(*index, tools.len());
+                                tools.push((name.clone(), String::new(), false));
+                            }
+                            dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } => {
+                                tools[*index].1.push_str(json_delta);
+                                total_arg_chunks += 1;
+                            }
+                            dsml_parser::StreamEvent::ToolEnd { index } => {
+                                assert!(!tools[*index].2);
+                                tools[*index].2 = true;
+                            }
+                        }
+                    }
+                    ci = next_ci;
+                }
+
+                assert_eq!(reasoning, expected.reasoning, "reasoning mismatch step={step_chars} raw={raw:?}");
+                assert_eq!(content, expected.content, "content mismatch step={step_chars} raw={raw:?}");
+                assert_eq!(tools.len(), expected.tool_calls.len(), "tool count mismatch");
+                assert_eq!(state.completed_tool_calls(), expected.tool_calls.len());
+                assert!(!state.had_truncated_tool_call());
+                for (idx, (got, exp)) in tools.iter().zip(&expected.tool_calls).enumerate() {
+                    assert!(got.2, "tool {idx} was not closed");
+                    assert_eq!(got.0, exp.name);
+                    assert_eq!(got.1, tool_call_args_json(exp), "tool {idx} args JSON mismatch");
+                }
+                if step_chars == 1 && !expected.tool_calls.is_empty() && !expected.tool_calls[0].params.is_empty() {
+                    assert!(total_arg_chunks > 4, "expected live incremental tool arg chunks, got {total_arg_chunks}");
+                }
+            }
+        }
+
+        // Truncation mid-string-parameter leaves JSON deliberately unclosed/unparseable
+        // so clients never execute partial tool arguments (e.g. truncated bash commands).
+        let mut trunc = dsml_parser::StreamingDsmlSseState::new(false, true);
+        let mut evs = Vec::new();
+        trunc.push_str(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">rm -rf /",
+            false,
+            &format_non_string_param_json,
+            &mut evs,
+        );
+        trunc.push_str("", true, &format_non_string_param_json, &mut evs);
+        assert!(trunc.had_truncated_tool_call());
+        assert_eq!(trunc.completed_tool_calls(), 0);
+        let mut args = String::new();
+        let mut ended = false;
+        for ev in evs {
+            match ev {
+                dsml_parser::StreamEvent::ToolArgsDelta { json_delta, .. } => args.push_str(&json_delta),
+                dsml_parser::StreamEvent::ToolEnd { .. } => ended = true,
+                _ => {}
+            }
+        }
+        assert!(ended, "ToolEnd must still fire so Anthropic content_block_stop closes cleanly");
+        assert!(parse_json(&args).is_err(), "truncated tool arguments must NEVER parse as valid JSON: {args}");
+
+        // Truncated raw (string="false") parameter also stays unparseable and does not flush partial number.
+        let mut trunc_raw = dsml_parser::StreamingDsmlSseState::new(false, true);
+        let mut raw_evs = Vec::new();
+        trunc_raw.push_str(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"seek\"><｜DSML｜ parameter name=\"line\" string=\"false\">12",
+            true,
+            &format_non_string_param_json,
+            &mut raw_evs,
+        );
+        assert!(trunc_raw.had_truncated_tool_call());
+        let mut raw_args = String::new();
+        for ev in raw_evs {
+            if let dsml_parser::StreamEvent::ToolArgsDelta { json_delta, .. } = ev {
+                raw_args.push_str(&json_delta);
+            }
+        }
+        assert_eq!(raw_args, "{");
+        assert!(parse_json(&raw_args).is_err());
+
+        // Missing </｜DSML｜ invoke> before </｜DSML｜ calls> is also treated as truncated.
+        let mut missing_close = dsml_parser::StreamingDsmlSseState::new(false, true);
+        let mut mc_evs = Vec::new();
+        missing_close.push_str(
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter></｜DSML｜ calls>",
+            true,
+            &format_non_string_param_json,
+            &mut mc_evs,
+        );
+        assert!(missing_close.had_truncated_tool_call());
+        assert_eq!(missing_close.completed_tool_calls(), 0);
+        let mut mc_args = String::new();
+        for ev in mc_evs {
+            if let dsml_parser::StreamEvent::ToolArgsDelta { json_delta, .. } = ev {
+                mc_args.push_str(&json_delta);
+            }
+        }
+        assert!(parse_json(&mc_args).is_err(), "unclosed invoke must stay unparseable: {mc_args}");
+    }
+
+    #[test]
+    fn test_v071_openai_live_sse_tools_empty_eos_and_error_e2e() {
+        let tok = default_fallback_tokenizer();
+        let raw_output = "Step 1: check files.\n</think>\nRunning tool now.\n\n\
+            <｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"read_file\">\n\
+            <｜DSML｜ parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"lines\" string=\"false\">120</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            <｜DSML｜ invoke name=\"status\">\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+        let enc = encoding1214::EncodedPrompt {
+            text: raw_output.to_string(),
+            special_spans: Vec::new(),
+        };
+        let ids = tok.encode_prompt(&enc);
+        assert!(ids.len() > 20);
+
+        let make_chunks = |ids: &[i32]| -> Vec<(Vec<i32>, Option<u8>)> {
+            let mut chunks = Vec::new();
+            for (i, chunk) in ids.chunks(2).enumerate() {
+                let is_last = (i + 1) * 2 >= ids.len();
+                chunks.push((chunk.to_vec(), if is_last { None } else { None }));
+            }
+            chunks.push((Vec::new(), Some(1))); // explicit EOS step
+            chunks
+        };
+
+        let tools_json = r#"[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}},{"type":"function","function":{"name":"status","parameters":{"type":"object"}}}]"#;
+        let stream_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+             {{\"model\":\"deepseek-v4.1-flash-1214\",\"stream\":true,\"temperature\":0,\"max_tokens\":512,\
+             \"tools\":{tools_json},\"messages\":[{{\"role\":\"user\",\"content\":\"check\"}}]}}"
+        );
+        let non_stream_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+             {{\"model\":\"deepseek-v4.1-flash-1214\",\"stream\":false,\"temperature\":0,\"max_tokens\":512,\
+             \"tools\":{tools_json},\"messages\":[{{\"role\":\"user\",\"content\":\"check\"}}]}}"
+        );
+
+        let backend_stream = ScriptedBackend::from_token_chunks(make_chunks(&ids));
+        let mut live_out = Vec::new();
+        assert!(try_serve_openai_chat_live(&backend_stream, tok, &stream_req, &mut live_out, &|| false));
+        let live_str = String::from_utf8(live_out).unwrap();
+        assert!(live_str.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"));
+        assert!(live_str.contains("data: [DONE]\n\n"));
+
+        let backend_non_stream = ScriptedBackend::from_token_chunks(make_chunks(&ids));
+        let mut non_stream_out = Vec::new();
+        assert!(try_serve_openai_chat_live(&backend_non_stream, tok, &non_stream_req, &mut non_stream_out, &|| false));
+        let non_stream_str = String::from_utf8(non_stream_out).unwrap();
+        let ns_root = parse_json(non_stream_str.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let ns_choice = &ns_root.get("choices").unwrap().as_arr().unwrap()[0];
+        let ns_msg = ns_choice.get("message").unwrap();
+
+        let mut data_chunks = 0usize;
+        let mut reasoning_chunks = 0usize;
+        let mut content_chunks = 0usize;
+        let mut tool_header_chunks = 0usize;
+        let mut tool_arg_chunks = 0usize;
+        let mut re_reasoning = String::new();
+        let mut re_content = String::new();
+        let mut re_tools: Vec<(String, String, String)> = Vec::new();
+        let mut saw_role = false;
+        let mut finish_reason = String::new();
+
+        for line in live_str.split_once("\r\n\r\n").unwrap().1.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            data_chunks += 1;
+            let val = parse_json(payload).expect("valid SSE JSON chunk");
+            let choices = val.get("choices").unwrap().as_arr().unwrap();
+            if choices.is_empty() {
+                assert!(val.get("usage").is_some());
+                continue;
+            }
+            let c0 = &choices[0];
+            if let Some(fr) = c0.get("finish_reason").and_then(JsonVal::as_str) {
+                finish_reason = fr.to_string();
+            }
+            let delta = c0.get("delta").unwrap();
+            if delta.get("role").and_then(JsonVal::as_str) == Some("assistant") {
+                assert!(!saw_role, "role must only be emitted once");
+                saw_role = true;
+            }
+            if let Some(r) = delta.get("reasoning_content").and_then(JsonVal::as_str) {
+                reasoning_chunks += 1;
+                re_reasoning.push_str(r);
+            }
+            if let Some(c) = delta.get("content").and_then(JsonVal::as_str) {
+                content_chunks += 1;
+                re_content.push_str(c);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(JsonVal::as_arr) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(JsonVal::as_f64).unwrap() as usize;
+                    let func = tc.get("function").unwrap();
+                    if let Some(id) = tc.get("id").and_then(JsonVal::as_str) {
+                        tool_header_chunks += 1;
+                        assert_eq!(tc.get("type").and_then(JsonVal::as_str), Some("function"));
+                        assert_eq!(func.get("arguments").and_then(JsonVal::as_str), Some(""));
+                        let name = func.get("name").and_then(JsonVal::as_str).unwrap().to_string();
+                        assert_eq!(idx, re_tools.len());
+                        re_tools.push((id.to_string(), name, String::new()));
+                    } else {
+                        tool_arg_chunks += 1;
+                        let frag = func.get("arguments").and_then(JsonVal::as_str).unwrap();
+                        re_tools[idx].2.push_str(frag);
+                    }
+                }
+            }
+        }
+
+        assert!(saw_role);
+        assert!(data_chunks > 15, "expected incremental SSE chunks, got {data_chunks}");
+        assert!(reasoning_chunks >= 3, "expected incremental reasoning chunks, got {reasoning_chunks}");
+        assert!(content_chunks >= 3, "expected incremental content chunks, got {content_chunks}");
+        assert_eq!(tool_header_chunks, 2);
+        assert!(tool_arg_chunks >= 5, "expected incremental tool arg chunks, got {tool_arg_chunks}");
+        assert_eq!(finish_reason, "tool_calls");
+        assert_eq!(re_reasoning, ns_msg.get("reasoning_content").unwrap().as_str().unwrap());
+        assert_eq!(re_content, ns_msg.get("content").unwrap().as_str().unwrap());
+        let ns_tcs = ns_msg.get("tool_calls").unwrap().as_arr().unwrap();
+        assert_eq!(re_tools.len(), ns_tcs.len());
+        for (got, exp) in re_tools.iter().zip(ns_tcs) {
+            let ef = exp.get("function").unwrap();
+            assert_eq!(got.1, ef.get("name").unwrap().as_str().unwrap());
+            assert_eq!(got.2, ef.get("arguments").unwrap().as_str().unwrap());
+        }
+
+        // Empty-EOS emits role: "assistant" chunk cleanly before stop + [DONE].
+        let empty_backend = ScriptedBackend::from_token_chunks(vec![(Vec::new(), Some(1))]);
+        let mut empty_out = Vec::new();
+        assert!(try_serve_openai_chat_live(&empty_backend, tok, &stream_req, &mut empty_out, &|| false));
+        let empty_str = String::from_utf8(empty_out).unwrap();
+        assert!(empty_str.contains(r#""delta":{"role":"assistant"}"#), "{empty_str}");
+        assert!(empty_str.contains(r#""finish_reason":"stop""#), "{empty_str}");
+        assert!(empty_str.contains("data: [DONE]\n\n"), "{empty_str}");
+
+        // Mid-stream engine error emits event: error without [DONE].
+        let err_backend = ScriptedBackend::new(vec![vec![
+            Ok(StepBatch::from_slice(&[ffi::Ds41StepToken {
+                request_id: 1,
+                token_id: ids[0],
+                is_finished: 0,
+                finish_reason: 0,
+                from_sam: 0,
+                reserved: 0,
+            }])),
+            Err(-6),
+        ]]);
+        let mut err_out = Vec::new();
+        assert!(try_serve_openai_chat_live(&err_backend, tok, &stream_req, &mut err_out, &|| false));
+        let err_str = String::from_utf8(err_out).unwrap();
+        assert!(err_str.contains("event: error\ndata: "), "{err_str}");
+        assert!(!err_str.contains("data: [DONE]"), "{err_str}");
+    }
+
+    #[test]
+    fn test_v071_anthropic_live_sse_messages_tools_and_error_e2e() {
+        let tok = default_fallback_tokenizer();
+        let raw_output = "Thinking carefully about grep.\n</think>\nI will search now.\n\n\
+            <｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"grep\">\n\
+            <｜DSML｜ parameter name=\"pattern\" string=\"true\">StreamingDsml</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"max_results\" string=\"false\">10</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+        let enc = encoding1214::EncodedPrompt {
+            text: raw_output.to_string(),
+            special_spans: Vec::new(),
+        };
+        let ids = tok.encode_prompt(&enc);
+        let make_chunks = |ids: &[i32]| -> Vec<(Vec<i32>, Option<u8>)> {
+            let mut chunks: Vec<(Vec<i32>, Option<u8>)> =
+                ids.chunks(2).map(|c| (c.to_vec(), None)).collect();
+            chunks.push((Vec::new(), Some(1)));
+            chunks
+        };
+
+        let tools_json = r#"[{"name":"grep","description":"search","input_schema":{"type":"object"}}]"#;
+        let stream_req = format!(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+             {{\"model\":\"deepseek-v4.1-flash-1214\",\"stream\":true,\"max_tokens\":512,\
+             \"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":256}},\"tools\":{tools_json},\
+             \"messages\":[{{\"role\":\"user\",\"content\":\"find it\"}}]}}"
+        );
+        let non_stream_req = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+             {{\"model\":\"deepseek-v4.1-flash-1214\",\"stream\":false,\"max_tokens\":512,\
+             \"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":256}},\"tools\":{tools_json},\
+             \"messages\":[{{\"role\":\"user\",\"content\":\"find it\"}}]}}"
+        );
+
+        let backend_stream = ScriptedBackend::from_token_chunks(make_chunks(&ids));
+        let mut live_out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&backend_stream, tok, &stream_req, &mut live_out, &|| false));
+        let live_str = String::from_utf8(live_out).unwrap();
+        assert!(live_str.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"));
+
+        let backend_ns = ScriptedBackend::from_token_chunks(make_chunks(&ids));
+        let mut ns_out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&backend_ns, tok, &non_stream_req, &mut ns_out, &|| false));
+        let ns_str = String::from_utf8(ns_out).unwrap();
+        let ns_root = parse_json(ns_str.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let ns_blocks = ns_root.get("content").unwrap().as_arr().unwrap();
+        assert_eq!(ns_blocks.len(), 3);
+
+        let body = live_str.split_once("\r\n\r\n").unwrap().1;
+        let mut event_names = Vec::new();
+        let mut thinking_deltas = 0usize;
+        let mut text_deltas = 0usize;
+        let mut input_json_deltas = 0usize;
+        let mut re_thinking = String::new();
+        let mut re_text = String::new();
+        let mut re_tool_name = String::new();
+        let mut re_tool_json = String::new();
+        let mut starts = Vec::new();
+        let mut stops = Vec::new();
+        let mut stop_reason = String::new();
+
+        for frame in body.split("\n\n").filter(|f| !f.trim().is_empty()) {
+            let mut ev_name = "";
+            let mut data_str = "";
+            for line in frame.lines() {
+                if let Some(e) = line.strip_prefix("event: ") {
+                    ev_name = e;
+                } else if let Some(d) = line.strip_prefix("data: ") {
+                    data_str = d;
+                }
+            }
+            event_names.push(ev_name.to_string());
+            let val = parse_json(data_str).expect("valid Anthropic SSE JSON");
+            assert_eq!(val.get("type").and_then(JsonVal::as_str), Some(ev_name));
+            match ev_name {
+                "content_block_start" => {
+                    let idx = val.get("index").and_then(JsonVal::as_f64).unwrap() as usize;
+                    let cb = val.get("content_block").unwrap();
+                    let kind = cb.get("type").and_then(JsonVal::as_str).unwrap().to_string();
+                    if kind == "tool_use" {
+                        re_tool_name = cb.get("name").and_then(JsonVal::as_str).unwrap().to_string();
+                    }
+                    starts.push((idx, kind));
+                }
+                "content_block_delta" => {
+                    let delta = val.get("delta").unwrap();
+                    match delta.get("type").and_then(JsonVal::as_str).unwrap() {
+                        "thinking_delta" => {
+                            thinking_deltas += 1;
+                            re_thinking.push_str(delta.get("thinking").and_then(JsonVal::as_str).unwrap());
+                        }
+                        "text_delta" => {
+                            text_deltas += 1;
+                            re_text.push_str(delta.get("text").and_then(JsonVal::as_str).unwrap());
+                        }
+                        "input_json_delta" => {
+                            input_json_deltas += 1;
+                            re_tool_json.push_str(delta.get("partial_json").and_then(JsonVal::as_str).unwrap());
+                        }
+                        other => panic!("unexpected delta type: {other}"),
+                    }
+                }
+                "content_block_stop" => {
+                    stops.push(val.get("index").and_then(JsonVal::as_f64).unwrap() as usize);
+                }
+                "message_delta" => {
+                    stop_reason = val
+                        .get("delta")
+                        .unwrap()
+                        .get("stop_reason")
+                        .and_then(JsonVal::as_str)
+                        .unwrap()
+                        .to_string();
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(event_names.first().map(String::as_str), Some("message_start"));
+        assert_eq!(event_names.last().map(String::as_str), Some("message_stop"));
+        assert_eq!(
+            starts,
+            vec![
+                (0, "thinking".to_string()),
+                (1, "text".to_string()),
+                (2, "tool_use".to_string()),
+            ]
+        );
+        assert_eq!(stops, vec![0, 1, 2]);
+        assert!(thinking_deltas >= 3, "got {thinking_deltas}");
+        assert!(text_deltas >= 3, "got {text_deltas}");
+        assert!(input_json_deltas >= 4, "got {input_json_deltas}");
+        assert_eq!(stop_reason, "tool_use");
+
+        assert_eq!(re_thinking, ns_blocks[0].get("thinking").unwrap().as_str().unwrap());
+        assert_eq!(re_text, ns_blocks[1].get("text").unwrap().as_str().unwrap());
+        assert_eq!(re_tool_name, ns_blocks[2].get("name").unwrap().as_str().unwrap());
+        assert_eq!(re_tool_json, ns_blocks[2].get("input").unwrap().to_json_string());
+
+        // Empty-EOS Anthropic stream emits valid empty text block + end_turn + message_stop.
+        let empty_backend = ScriptedBackend::from_token_chunks(vec![(Vec::new(), Some(1))]);
+        let mut empty_out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&empty_backend, tok, &stream_req, &mut empty_out, &|| false));
+        let empty_str = String::from_utf8(empty_out).unwrap();
+        assert!(empty_str.contains("event: message_start\n"));
+        assert!(empty_str.contains(r#""type":"text_delta","text":"""#));
+        assert!(empty_str.contains(r#""stop_reason":"end_turn""#));
+        assert!(empty_str.contains("event: message_stop\n"));
+
+        // Mid-stream error emits Anthropic event: error without message_stop.
+        let err_backend = ScriptedBackend::new(vec![vec![
+            Ok(StepBatch::from_slice(&[ffi::Ds41StepToken {
+                request_id: 1,
+                token_id: ids[0],
+                is_finished: 0,
+                finish_reason: 0,
+                from_sam: 0,
+                reserved: 0,
+            }])),
+            Err(-6),
+        ]]);
+        let mut err_out = Vec::new();
+        assert!(try_serve_anthropic_messages_live(&err_backend, tok, &stream_req, &mut err_out, &|| false));
+        let err_str = String::from_utf8(err_out).unwrap();
+        assert!(err_str.contains("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\""), "{err_str}");
+        assert!(!err_str.contains("event: message_stop"), "{err_str}");
     }
 }

@@ -1,5 +1,5 @@
 // ============================================================================
-// ds41_c1_megakernel.cu — C1 Per-Layer Fused Megakernel (sm_121a)
+// ds41_c1_megakernel.cu — C1 Per-Layer Fused Non-MoE Megakernel (sm_121a)
 //
 // For small decode batches M in {1..16} (especially C1 M=6), launching 4-5
 // separate tiny per-layer kernels (Sinkhorn-20, RMSNorm BF16, MXFP8 quant,

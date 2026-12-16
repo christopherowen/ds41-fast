@@ -305,7 +305,7 @@ struct SuperbatchPlan16K {
 // 2. CED Cyclic-4 SP Indexer & Gather-Free Trim Helpers
 //    `owner(m) = m & 3`, `local_slot(m) = m >> 2`
 //
-// Why this preserves 0-ULP parity:
+// Why this preserves 0-ULP equivalence:
 //   - Under contiguous-block SP (`rank = m / ceil(M/4)`), trimming leading
 //     dead rows `[0, trim_off)` skewed remaining rows onto rank 3 and forced
 //     5x `exit_sp_gather_h4` AllGathers (~319 MiB dead rows on PF_4K!).

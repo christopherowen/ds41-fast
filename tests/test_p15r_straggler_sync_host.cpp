@@ -268,7 +268,7 @@ void test_homogeneous_c4_c8_c16_straggler_sync_mc() {
         REQUIRE(new_s.skew_pct < old_s.skew_pct * 0.50);
         // Budget-contested regimes (C8=32<48, C16=64<96): aggregate throughput rises sharply (+8..+22% vs NoSync)!
         // At C4, Pass 17H.3 budget=24 == 4*(1+5) is uncontested so NoSync already gets full K=5 on all 4 slots,
-        // while New still crushes tail skew (<3% vs 20%+) at ~230+ tok/s!
+        // while New keeps tail skew low (<3% vs 20%+) at ~230+ tok/s.
         const int budget_c = ds41::GlobalScoredPrefixBudget::row_budget(C, ds41::GlobalScoredPrefixBudget::kPolicyScored);
         const int max_k_c  = ds41::GlobalScoredPrefixBudget::max_proposals_per_slot(C, ds41::GlobalScoredPrefixBudget::kPolicyScored);
         if (budget_c < C * (1 + max_k_c)) {

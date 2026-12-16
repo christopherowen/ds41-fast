@@ -10,7 +10,7 @@ namespace ds41 {
 // ============================================================================
 // Draft-Time Engram io_uring Prefetch + 25 ms NVMe APST Keepalive
 //
-// Eliminates synchronous NVMe Engram read stalls:
+// Eliminates the synchronous NVMe Engram stall during decode:
 //   - DeepSeek-V4.1-Flash's 203 GB Engram lookup tables live on layers 1 & 14.
 //   - Layer 1 executes ~0.5 ms after step start — WAY too early to issue NVMe I/O!
 //   - Because Engram n-gram (2/3/4-gram) hash keys depend ONLY on token IDs

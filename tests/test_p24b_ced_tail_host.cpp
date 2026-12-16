@@ -1,10 +1,10 @@
 // ============================================================================
-// tests/test_p24b_ced_crusher_host.cpp — Pass 24B CED L20..L39 & PF_4K/8K
-//   Crusher Host Verification Suite
+// tests/test_p24b_ced_tail_host.cpp — Pass 24B CED L20..L39 & PF_4K/8K
+//   Host Verification Suite
 //
 // Compiled with:
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude \
-//       tests/test_p24b_ced_crusher_host.cpp -o build/test_p24b_ced_crusher_host
+//       tests/test_p24b_ced_tail_host.cpp -o build/test_p24b_ced_tail_host
 //
 // Verifies:
 //   1. Pillar 1 — Decoder Cyclic-4 CQSP-64 (`include/ds41_prefill_cqsp64_enc.cuh`):
@@ -198,6 +198,6 @@ int main() {
     test_2_mhc_carry_state_p21b();
     test_3_ced_w2_p24b_policy_and_bounds();
     test_4_ced_direct_mr_band_plan_and_cyclic4_mapping();
-    std::printf("\n=== ALL PASS 24B CED CRUSHER HOST TESTS PASSED ===\n");
+    std::printf("\n=== ALL PASS 24B CED TAIL HOST TESTS PASSED ===\n");
     return 0;
 }

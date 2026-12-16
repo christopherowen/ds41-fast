@@ -1,0 +1,983 @@
+// src/runtime/20_weights.cuh — Ds41ModelWeights pack binding and auxiliary head loaders
+#ifndef DS41_TP4_RUNTIME_TU
+#error "src/runtime/20_weights.cuh must only be included from src/ds41_tp4_runtime.cu"
+#endif
+
+// ============================================================================
+// Ds41ModelWeights Implementation
+// ============================================================================
+
+Ds41ModelWeights::~Ds41ModelWeights() {
+    release();
+}
+
+void Ds41ModelWeights::release() {
+    if (cert_int8_head_.w_int8) {
+        ds41::cert_p17c::cuda::unregister_decoupled_hi4_plane(cert_int8_head_.w_int8);
+    }
+    for (void* p : owned_gpu_allocs_) {
+        if (p) cudaFree(p);
+    }
+    owned_gpu_allocs_.clear();
+    if (registered_host_slab_) {
+        (void)cudaHostUnregister(registered_host_slab_);
+        registered_host_slab_ = nullptr;
+    }
+    embed_w_ = DenseTensorView{};
+    final_norm_w_ = DenseTensorView{};
+    head_w_ = DenseTensorView{};
+    cert_int8_head_ = CertInt8HeadView{};
+    dspark_svd_head_ = dspark_svd::DsparkSvdHeadView{};
+    for (auto& lw : layers_) lw = LayerWeights{};
+    dspark_ = Ds41DsparkWeights{};
+    num_bound_layers_ = 0;
+    head_vocab_offset_ = 0;
+}
+
+bool Ds41ModelWeights::load_cert_int8_head(const std::string& path, std::string* err_out,
+                                           uint64_t min_free_ram_mib) {
+    struct CertInt8Header {
+        char     magic[8];
+        uint32_t version;
+        uint32_t rank;
+        uint32_t world_size;
+        uint32_t vocab_total;
+        uint32_t vocab_local;
+        uint32_t vocab_offset;
+        uint32_t hidden_size;
+        uint32_t flags;
+        uint64_t w_int8_off;
+        uint64_t scale_off;
+        uint64_t wnorm_off;
+        uint64_t bound_off;
+        uint64_t total_bytes;
+        uint8_t  payload_sha[32];
+        uint8_t  reserved[16];
+    };
+    static_assert(sizeof(CertInt8Header) == 128, "CertInt8Header must be 128 bytes");
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        if (err_out) *err_out = "cert-int8 file not found: " + path;
+        return false;
+    }
+    CertInt8Header hdr{};
+    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!f || std::memcmp(hdr.magic, "DS41CI8H", 8) != 0 || hdr.version != 1u) {
+        if (err_out) *err_out = "Invalid DS41CI8H header in " + path;
+        return false;
+    }
+    if (static_cast<int>(hdr.hidden_size) != kHiddenSize || hdr.vocab_local == 0u) {
+        if (err_out) *err_out = "Unexpected dims in DS41CI8H header: " + path;
+        return false;
+    }
+    if (head_w_.valid() && (static_cast<int>(hdr.vocab_local) != head_w_.rows ||
+                            static_cast<int>(hdr.vocab_offset) != head_vocab_offset_)) {
+        if (err_out) *err_out = "DS41CI8H shard dims do not match bound head.weight";
+        return false;
+    }
+
+    const size_t w_bytes = static_cast<size_t>(hdr.vocab_local) * hdr.hidden_size;
+    const size_t v_bytes = static_cast<size_t>(hdr.vocab_local) * sizeof(float);
+    std::vector<uint8_t> h_w(w_bytes);
+    std::vector<float> h_sc(hdr.vocab_local), h_wn(hdr.vocab_local), h_bd(hdr.vocab_local);
+
+    f.seekg(static_cast<std::streamoff>(hdr.w_int8_off), std::ios::beg);
+    f.read(reinterpret_cast<char*>(h_w.data()), static_cast<std::streamsize>(w_bytes));
+    f.seekg(static_cast<std::streamoff>(hdr.scale_off), std::ios::beg);
+    f.read(reinterpret_cast<char*>(h_sc.data()), static_cast<std::streamsize>(v_bytes));
+    f.seekg(static_cast<std::streamoff>(hdr.wnorm_off), std::ios::beg);
+    f.read(reinterpret_cast<char*>(h_wn.data()), static_cast<std::streamsize>(v_bytes));
+    f.seekg(static_cast<std::streamoff>(hdr.bound_off), std::ios::beg);
+    f.read(reinterpret_cast<char*>(h_bd.data()), static_cast<std::streamsize>(v_bytes));
+    if (!f) {
+        if (err_out) *err_out = "Short read in DS41CI8H file: " + path;
+        return false;
+    }
+    {
+        bool has_sha = false;
+        for (int i = 0; i < 32; ++i) {
+            if (hdr.payload_sha[i] != 0u) { has_sha = true; break; }
+        }
+        if (has_sha) {
+            std::vector<uint8_t> sha_buf;
+            sha_buf.reserve(w_bytes + 3u * v_bytes);
+            sha_buf.insert(sha_buf.end(), h_w.begin(), h_w.end());
+            const auto* p_sc = reinterpret_cast<const uint8_t*>(h_sc.data());
+            const auto* p_wn = reinterpret_cast<const uint8_t*>(h_wn.data());
+            const auto* p_bd = reinterpret_cast<const uint8_t*>(h_bd.data());
+            sha_buf.insert(sha_buf.end(), p_sc, p_sc + v_bytes);
+            sha_buf.insert(sha_buf.end(), p_wn, p_wn + v_bytes);
+            sha_buf.insert(sha_buf.end(), p_bd, p_bd + v_bytes);
+            const auto got_sha = ds41::glp::sha256_bytes(sha_buf.data(), sha_buf.size());
+            if (std::memcmp(got_sha.data(), hdr.payload_sha, 32) != 0) {
+                if (err_out) *err_out = "DS41CI8H payload SHA-256 mismatch (corrupted cert-int8 head): " + path;
+                return false;
+            }
+        }
+    }
+
+    int8_t* d_w = nullptr;
+    float* d_sc = nullptr;
+    float* d_wn = nullptr;
+    float* d_bd = nullptr;
+    if (!check_cuda(cudaMalloc(&d_w, w_bytes), "cudaMalloc cert w_int8", err_out) ||
+        !check_cuda(cudaMalloc(&d_sc, v_bytes), "cudaMalloc cert scale", err_out) ||
+        !check_cuda(cudaMalloc(&d_wn, v_bytes), "cudaMalloc cert wnorm", err_out) ||
+        !check_cuda(cudaMalloc(&d_bd, v_bytes), "cudaMalloc cert bound", err_out)) {
+        if (d_w) cudaFree(d_w);
+        if (d_sc) cudaFree(d_sc);
+        if (d_wn) cudaFree(d_wn);
+        if (d_bd) cudaFree(d_bd);
+        return false;
+    }
+    owned_gpu_allocs_.push_back(d_w);
+    owned_gpu_allocs_.push_back(d_sc);
+    owned_gpu_allocs_.push_back(d_wn);
+    owned_gpu_allocs_.push_back(d_bd);
+
+    const bool want_split = env_cert_split_nibble() && ((hdr.hidden_size & 63u) == 0u);
+    if (want_split) {
+        const size_t V_loc = static_cast<size_t>(hdr.vocab_local);
+        const size_t K_dim = static_cast<size_t>(hdr.hidden_size);
+        const size_t K2 = K_dim >> 1;
+        const size_t plane_bytes = V_loc * K2;
+        std::vector<uint8_t> h_planes(w_bytes);
+        for (size_t v = 0; v < V_loc; ++v) {
+            const int8_t* src = reinterpret_cast<const int8_t*>(h_w.data()) + v * K_dim;
+            uint8_t* dst_hi = h_planes.data() + v * K2;
+            uint8_t* dst_lo = h_planes.data() + plane_bytes + v * K2;
+            double lo2 = 0.0, hi2 = 0.0;
+            for (size_t p = 0; p < K2; ++p) {
+                uint8_t h0 = 0, l0 = 0, h1 = 0, l1 = 0;
+                ds41::cert_p17c::split_nibble_encode_i8(src[2 * p],     h0, l0);
+                ds41::cert_p17c::split_nibble_encode_i8(src[2 * p + 1], h1, l1);
+                dst_hi[p] = static_cast<uint8_t>(h0 | (h1 << 4));
+                dst_lo[p] = static_cast<uint8_t>(l0 | (l1 << 4));
+                const double lv0 = static_cast<double>(ds41::cert_p17c::split_nibble_lo4_val(l0));
+                const double lv1 = static_cast<double>(ds41::cert_p17c::split_nibble_lo4_val(l1));
+                const double hv0 = static_cast<double>(ds41::cert_p17c::split_nibble_hi4_val(h0));
+                const double hv1 = static_cast<double>(ds41::cert_p17c::split_nibble_hi4_val(h1));
+                lo2 += lv0 * lv0 + lv1 * lv1;
+                hi2 += hv0 * hv0 + hv1 * hv1;
+            }
+            // Store row_bound_hi4 directly in h_wn (row_wnorm slot -> 0 B extra GPU RAM!)
+            h_wn[v] = ds41::cert_p17c::compute_row_bound_hi4_from_int8(
+                h_bd[v], h_sc[v], std::sqrt(lo2), std::sqrt(hi2));
+        }
+        if (!check_cuda(cudaMemcpy(d_w, h_planes.data(), w_bytes, cudaMemcpyHostToDevice), "H2D cert split_nibble", err_out) ||
+            !check_cuda(cudaMemcpy(d_sc, h_sc.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert scale", err_out) ||
+            !check_cuda(cudaMemcpy(d_wn, h_wn.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert bound_hi4", err_out) ||
+            !check_cuda(cudaMemcpy(d_bd, h_bd.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert bound", err_out)) {
+            return false;
+        }
+    } else {
+        if (!check_cuda(cudaMemcpy(d_w, h_w.data(), w_bytes, cudaMemcpyHostToDevice), "H2D cert w_int8", err_out) ||
+            !check_cuda(cudaMemcpy(d_sc, h_sc.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert scale", err_out) ||
+            !check_cuda(cudaMemcpy(d_wn, h_wn.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert wnorm", err_out) ||
+            !check_cuda(cudaMemcpy(d_bd, h_bd.data(), v_bytes, cudaMemcpyHostToDevice), "H2D cert bound", err_out)) {
+            return false;
+        }
+    }
+
+    cert_int8_head_.w_int8 = d_w;
+    cert_int8_head_.row_scale = d_sc;
+    cert_int8_head_.row_wnorm = d_wn;
+    cert_int8_head_.row_bound = d_bd;
+    cert_int8_head_.vocab_local = static_cast<int>(hdr.vocab_local);
+    cert_int8_head_.vocab_offset = static_cast<int>(hdr.vocab_offset);
+    cert_int8_head_.hidden_size = static_cast<int>(hdr.hidden_size);
+    cert_int8_head_.split_nibble = want_split;
+    if (!want_split && env_cert_hi4_low_m() && ((hdr.hidden_size & 63u) == 0u)) {
+        const size_t hi4_bytes = static_cast<size_t>(hdr.vocab_local) * static_cast<size_t>(hdr.hidden_size >> 1);
+        const uint64_t need_mib = (hi4_bytes + v_bytes + (1ULL << 20) - 1ULL) >> 20;
+        const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
+        if (ds41::z2b::ram_budget_allows(avail_mib, need_mib, env_cert_hi4_min_free_mib(min_free_ram_mib), 256ULL)) {
+            uint8_t* d_hi4 = nullptr;
+            float* d_bd_hi4 = nullptr;
+            if (cudaMalloc(&d_hi4, hi4_bytes) == cudaSuccess &&
+                cudaMalloc(&d_bd_hi4, v_bytes) == cudaSuccess) {
+                if (head_w_.valid() && head_w_.dtype == ds41::pack::DTYPE_BF16 &&
+                    head_w_.rows == static_cast<int>(hdr.vocab_local) &&
+                    head_w_.cols == static_cast<int>(hdr.hidden_size)) {
+                    ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_bf16_kernel<<<hdr.vocab_local, 256>>>(
+                        static_cast<const __nv_bfloat16*>(head_w_.data), d_sc, d_hi4, d_bd_hi4,
+                        static_cast<int>(hdr.vocab_local), static_cast<int>(hdr.hidden_size));
+                } else {
+                    ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_int8_kernel<<<hdr.vocab_local, 256>>>(
+                        d_w, d_sc, d_bd, d_hi4, d_bd_hi4,
+                        static_cast<int>(hdr.vocab_local), static_cast<int>(hdr.hidden_size));
+                }
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    owned_gpu_allocs_.push_back(d_hi4);
+                    owned_gpu_allocs_.push_back(d_bd_hi4);
+                    ds41::cert_p17c::cuda::register_decoupled_hi4_plane(
+                        d_w, {d_hi4, d_bd_hi4, static_cast<int>(hdr.vocab_local), static_cast<int>(hdr.hidden_size)});
+                } else {
+                    (void)cudaGetLastError();
+                    cudaFree(d_hi4);
+                    cudaFree(d_bd_hi4);
+                }
+            } else {
+                (void)cudaGetLastError();
+                if (d_hi4) cudaFree(d_hi4);
+                if (d_bd_hi4) cudaFree(d_bd_hi4);
+            }
+        }
+    }
+    return true;
+}
+
+bool Ds41ModelWeights::build_cert_int8_head_from_bf16(std::string* err_out,
+                                                      uint64_t min_free_ram_mib) {
+    if (!head_w_.valid() || head_w_.dtype != ds41::pack::DTYPE_BF16 || head_w_.cols != kHiddenSize) {
+        if (err_out) *err_out = "build_cert_int8_head_from_bf16 requires bound BF16 head.weight";
+        return false;
+    }
+    const int V_local = head_w_.rows;
+    const size_t w_bytes = static_cast<size_t>(V_local) * kHiddenSize;
+    const size_t v_bytes = static_cast<size_t>(V_local) * sizeof(float);
+
+    int8_t* d_w = nullptr;
+    float* d_sc = nullptr;
+    float* d_wn = nullptr;
+    float* d_bd = nullptr;
+    if (!check_cuda(cudaMalloc(&d_w, w_bytes), "cudaMalloc cert w_int8", err_out) ||
+        !check_cuda(cudaMalloc(&d_sc, v_bytes), "cudaMalloc cert scale", err_out) ||
+        !check_cuda(cudaMalloc(&d_wn, v_bytes), "cudaMalloc cert wnorm", err_out) ||
+        !check_cuda(cudaMalloc(&d_bd, v_bytes), "cudaMalloc cert bound", err_out)) {
+        if (d_w) cudaFree(d_w);
+        if (d_sc) cudaFree(d_sc);
+        if (d_wn) cudaFree(d_wn);
+        if (d_bd) cudaFree(d_bd);
+        return false;
+    }
+    owned_gpu_allocs_.push_back(d_w);
+    owned_gpu_allocs_.push_back(d_sc);
+    owned_gpu_allocs_.push_back(d_wn);
+    owned_gpu_allocs_.push_back(d_bd);
+
+    const bool want_split = env_cert_split_nibble() && ((kHiddenSize & 63) == 0);
+    if (want_split) {
+        ds41::cert_p17c::cuda::p17c_cert_split_nibble_build_from_bf16_kernel<<<V_local, 256>>>(
+            static_cast<const __nv_bfloat16*>(head_w_.data),
+            reinterpret_cast<uint8_t*>(d_w), d_sc, d_wn, d_bd, V_local, kHiddenSize);
+    } else {
+        rt_cert_int8_build_kernel<<<V_local, 256>>>(
+            static_cast<const __nv_bfloat16*>(head_w_.data), d_w, d_sc, d_wn, d_bd, V_local, kHiddenSize);
+    }
+    if (!check_cuda(cudaDeviceSynchronize(), "sync cert_int8_build", err_out)) return false;
+
+    cert_int8_head_.w_int8 = d_w;
+    cert_int8_head_.row_scale = d_sc;
+    cert_int8_head_.row_wnorm = d_wn;
+    cert_int8_head_.row_bound = d_bd;
+    cert_int8_head_.vocab_local = V_local;
+    cert_int8_head_.vocab_offset = head_vocab_offset_;
+    cert_int8_head_.hidden_size = kHiddenSize;
+    cert_int8_head_.split_nibble = want_split;
+    if (!want_split && env_cert_hi4_low_m() && ((kHiddenSize & 63) == 0)) {
+        const size_t hi4_bytes = static_cast<size_t>(V_local) * static_cast<size_t>(kHiddenSize >> 1);
+        const uint64_t need_mib = (hi4_bytes + v_bytes + (1ULL << 20) - 1ULL) >> 20;
+        const uint64_t avail_mib = ds41::z2b::read_mem_available_mib();
+        if (ds41::z2b::ram_budget_allows(avail_mib, need_mib, env_cert_hi4_min_free_mib(min_free_ram_mib), 256ULL)) {
+            uint8_t* d_hi4 = nullptr;
+            float* d_bd_hi4 = nullptr;
+            if (cudaMalloc(&d_hi4, hi4_bytes) == cudaSuccess &&
+                cudaMalloc(&d_bd_hi4, v_bytes) == cudaSuccess) {
+                ds41::cert_p17c::cuda::p17c_cert_build_decoupled_hi4_from_bf16_kernel<<<V_local, 256>>>(
+                    static_cast<const __nv_bfloat16*>(head_w_.data), d_sc, d_hi4, d_bd_hi4, V_local, kHiddenSize);
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    owned_gpu_allocs_.push_back(d_hi4);
+                    owned_gpu_allocs_.push_back(d_bd_hi4);
+                    ds41::cert_p17c::cuda::register_decoupled_hi4_plane(
+                        d_w, {d_hi4, d_bd_hi4, V_local, kHiddenSize});
+                } else {
+                    (void)cudaGetLastError();
+                    cudaFree(d_hi4);
+                    cudaFree(d_bd_hi4);
+                }
+            } else {
+                (void)cudaGetLastError();
+                if (d_hi4) cudaFree(d_hi4);
+                if (d_bd_hi4) cudaFree(d_bd_hi4);
+            }
+        }
+    }
+    return true;
+}
+
+bool Ds41ModelWeights::load_dspark_svd_head(const std::string& path, std::string* err_out) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        if (err_out) *err_out = "dspark-svd file not found: " + path;
+        return false;
+    }
+    const std::streamoff fsize_off = f.tellg();
+    if (fsize_off < static_cast<std::streamoff>(sizeof(dspark_svd::Svd256FileHeader))) {
+        if (err_out) *err_out = "dspark-svd file too small: " + path;
+        return false;
+    }
+    const uint64_t fsize = static_cast<uint64_t>(fsize_off);
+    f.seekg(0, std::ios::beg);
+
+    dspark_svd::Svd256FileHeader hdr{};
+    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!f) {
+        if (err_out) *err_out = "Short read on DS41SVD2 header: " + path;
+        return false;
+    }
+    const int V_local = head_w_.valid()
+        ? head_w_.rows
+        : static_cast<int>(hdr.vocab_size / std::max<uint32_t>(1u, hdr.world_size));
+    const int vocab_off = head_w_.valid() ? head_vocab_offset_ : (rank_ * V_local);
+    if (!dspark_svd::validate_svd256_header(hdr, kHiddenSize, vocab_off, V_local, fsize)) {
+        if (err_out) *err_out = "Invalid DS41SVD2 header or shard dims in " + path;
+        return false;
+    }
+
+    const int R = static_cast<int>(hdr.rank_svd);
+    const int H = static_cast<int>(hdr.hidden_size);
+    const size_t vt_bytes        = static_cast<size_t>(R) * static_cast<size_t>(H) * sizeof(__half);
+    const size_t uq_total_bytes  = static_cast<size_t>(hdr.vocab_size) * static_cast<size_t>(R);
+    const size_t usc_total_bytes = static_cast<size_t>(hdr.vocab_size) * sizeof(float);
+    const size_t uq_local_bytes  = static_cast<size_t>(V_local) * static_cast<size_t>(R);
+    const size_t usc_local_bytes = static_cast<size_t>(V_local) * sizeof(float);
+
+    std::vector<uint8_t> h_vt(vt_bytes);
+    f.seekg(static_cast<std::streamoff>(hdr.vt_offset), std::ios::beg);
+    f.read(reinterpret_cast<char*>(h_vt.data()), static_cast<std::streamsize>(vt_bytes));
+
+    bool has_sha = false;
+    for (int i = 0; i < 32; ++i) {
+        if (hdr.payload_sha[i] != 0u) { has_sha = true; break; }
+    }
+
+    std::vector<int8_t> h_uq_local(uq_local_bytes);
+    std::vector<float>  h_usc_local(V_local);
+    if (has_sha) {
+        std::vector<uint8_t> sha_buf;
+        sha_buf.resize(vt_bytes + uq_total_bytes + usc_total_bytes);
+        std::memcpy(sha_buf.data(), h_vt.data(), vt_bytes);
+        f.seekg(static_cast<std::streamoff>(hdr.uq_offset), std::ios::beg);
+        f.read(reinterpret_cast<char*>(sha_buf.data() + vt_bytes), static_cast<std::streamsize>(uq_total_bytes));
+        f.seekg(static_cast<std::streamoff>(hdr.uscale_offset), std::ios::beg);
+        f.read(reinterpret_cast<char*>(sha_buf.data() + vt_bytes + uq_total_bytes),
+               static_cast<std::streamsize>(usc_total_bytes));
+        if (!f) {
+            if (err_out) *err_out = "Short read in DS41SVD2 payload: " + path;
+            return false;
+        }
+        const auto got_sha = ds41::glp::sha256_bytes(sha_buf.data(), sha_buf.size());
+        if (std::memcmp(got_sha.data(), hdr.payload_sha, 32) != 0) {
+            if (err_out) *err_out = "DS41SVD2 payload SHA-256 mismatch (corrupted SVD head): " + path;
+            return false;
+        }
+        std::memcpy(h_uq_local.data(),
+                    sha_buf.data() + vt_bytes + static_cast<size_t>(vocab_off) * static_cast<size_t>(R),
+                    uq_local_bytes);
+        std::memcpy(h_usc_local.data(),
+                    sha_buf.data() + vt_bytes + uq_total_bytes + static_cast<size_t>(vocab_off) * sizeof(float),
+                    usc_local_bytes);
+    } else {
+        f.seekg(static_cast<std::streamoff>(hdr.uq_offset + static_cast<uint64_t>(vocab_off) * R), std::ios::beg);
+        f.read(reinterpret_cast<char*>(h_uq_local.data()), static_cast<std::streamsize>(uq_local_bytes));
+        f.seekg(static_cast<std::streamoff>(hdr.uscale_offset + static_cast<uint64_t>(vocab_off) * sizeof(float)), std::ios::beg);
+        f.read(reinterpret_cast<char*>(h_usc_local.data()), static_cast<std::streamsize>(usc_local_bytes));
+        if (!f) {
+            if (err_out) *err_out = "Short read in DS41SVD2 local slice: " + path;
+            return false;
+        }
+    }
+
+    __half* d_vt = nullptr;
+    int8_t* d_uq = nullptr;
+    float*  d_usc = nullptr;
+    if (!check_cuda(cudaMalloc(&d_vt, vt_bytes), "cudaMalloc dspark svd vt", err_out) ||
+        !check_cuda(cudaMalloc(&d_uq, uq_local_bytes), "cudaMalloc dspark svd uq", err_out) ||
+        !check_cuda(cudaMalloc(&d_usc, usc_local_bytes), "cudaMalloc dspark svd uscale", err_out)) {
+        if (d_vt)  cudaFree(d_vt);
+        if (d_uq)  cudaFree(d_uq);
+        if (d_usc) cudaFree(d_usc);
+        return false;
+    }
+    owned_gpu_allocs_.push_back(d_vt);
+    owned_gpu_allocs_.push_back(d_uq);
+    owned_gpu_allocs_.push_back(d_usc);
+
+    if (!check_cuda(cudaMemcpy(d_vt, h_vt.data(), vt_bytes, cudaMemcpyHostToDevice), "H2D dspark svd vt", err_out) ||
+        !check_cuda(cudaMemcpy(d_uq, h_uq_local.data(), uq_local_bytes, cudaMemcpyHostToDevice), "H2D dspark svd uq", err_out) ||
+        !check_cuda(cudaMemcpy(d_usc, h_usc_local.data(), usc_local_bytes, cudaMemcpyHostToDevice), "H2D dspark svd uscale", err_out)) {
+        return false;
+    }
+
+    dspark_svd_head_.vt           = d_vt;
+    dspark_svd_head_.u_q          = d_uq;
+    dspark_svd_head_.u_scale      = d_usc;
+    dspark_svd_head_.vocab_local  = V_local;
+    dspark_svd_head_.vocab_offset = vocab_off;
+    dspark_svd_head_.hidden_size  = H;
+    dspark_svd_head_.rank_svd     = R;
+    dspark_svd_head_.digest_u64   = dspark_svd::header_digest_u64(hdr);
+    return true;
+}
+
+void Ds41ModelWeights::set_manual_global(
+    int rank,
+    int world_size,
+    DenseTensorView embed_w,
+    DenseTensorView final_norm_w,
+    DenseTensorView head_w,
+    int head_vocab_offset
+) {
+    rank_ = rank;
+    world_size_ = world_size;
+    embed_w_ = embed_w;
+    final_norm_w_ = final_norm_w;
+    head_w_ = head_w;
+    head_vocab_offset_ = head_vocab_offset;
+}
+
+void Ds41ModelWeights::set_manual_layer(int layer_id, const LayerWeights& lw) {
+    if (layer_id < 0 || layer_id >= kNumLayers) return;
+    bool was_bound = layers_[layer_id].bound;
+    layers_[layer_id] = lw;
+    layers_[layer_id].layer_id = layer_id;
+    layers_[layer_id].bound = true;
+    if (!was_bound) ++num_bound_layers_;
+}
+
+void Ds41ModelWeights::set_manual_dspark(const Ds41DsparkWeights& dw) {
+    dspark_ = dw;
+}
+
+bool Ds41ModelWeights::bind_dense(
+    const ds41::pack::PackVmmLoader& loader,
+    const std::string& name,
+    DenseTensorView& out,
+    bool required,
+    std::string* err_out
+) {
+    const auto* e = loader.find(name);
+    if (!e) {
+        if (required && err_out) *err_out = "Missing required tensor: " + name;
+        return !required;
+    }
+    const uint8_t* ptr = loader.tensor_data(e);
+    if (!ptr) {
+        if (err_out) *err_out = "Null data pointer for tensor: " + name;
+        return false;
+    }
+    out.data   = ptr;
+    out.dtype  = e->dtype;
+    out.rows   = (e->ndim >= 1) ? static_cast<int>(e->shape[0]) : 1;
+    out.cols   = (e->ndim >= 2) ? static_cast<int>(e->shape[1]) : 1;
+    out.nbytes = e->data_nbytes;
+    out.ndim   = e->ndim;
+    return true;
+}
+
+bool Ds41ModelWeights::decode_or_bind_fp8(
+    const ds41::pack::PackVmmLoader& loader,
+    const std::string& w_name,
+    const std::string& s_name,
+    Fp8WeightView& out,
+    bool required,
+    std::string* err_out
+) {
+    const auto* ew = loader.find(w_name);
+    const auto* es = loader.find(s_name);
+    if (!ew || !es) {
+        if (required && err_out) *err_out = "Missing FP8 weight/scale: " + w_name + " / " + s_name;
+        return !required;
+    }
+    const uint8_t* wp = loader.tensor_data(ew);
+    const uint8_t* sp = loader.tensor_data(es);
+    if (!wp || !sp) {
+        if (err_out) *err_out = "Null FP8 data pointer for: " + w_name;
+        return false;
+    }
+    out.weight = wp;
+    out.rows   = static_cast<int>(ew->shape[0]);
+    out.cols   = static_cast<int>(ew->shape[1]);
+
+    if (es->dtype == ds41::pack::DTYPE_F8_E8M0) {
+        out.scale = sp; // Zero-copy directly into unified memory VMM slab!
+        return true;
+    }
+    if (es->dtype == ds41::pack::DTYPE_SCALE_HYB) {
+        std::vector<uint8_t> host_hyb;
+        const uint8_t* sp_host = sp;
+        if (loader.slab_is_device()) {
+            if (!loader.copy_tensor_to_host(es, host_hyb)) {
+                if (err_out) *err_out = "Failed to copy hybrid scale tensor to host: " + s_name;
+                return false;
+            }
+            sp_host = host_hyb.data();
+        }
+        std::vector<uint8_t> decoded;
+        const int s_rows = static_cast<int>(es->shape[0]);
+        const int s_cols = static_cast<int>(es->shape[1]);
+        if (!decode_scale_hybrid_host(sp_host, static_cast<size_t>(es->data_nbytes), s_rows, s_cols, decoded)) {
+            if (err_out) *err_out = "Failed to decode hybrid scale tensor: " + s_name;
+            return false;
+        }
+        uint8_t* d_sc = nullptr;
+        if (!check_cuda(cudaMalloc(&d_sc, decoded.size()), "cudaMalloc dense scale", err_out)) return false;
+        if (!check_cuda(cudaMemcpy(d_sc, decoded.data(), decoded.size(), cudaMemcpyHostToDevice),
+                        "cudaMemcpy dense scale", err_out)) {
+            cudaFree(d_sc);
+            return false;
+        }
+        owned_gpu_allocs_.push_back(d_sc);
+        out.scale = d_sc;
+        return true;
+    }
+    if (err_out) *err_out = "Unsupported scale dtype for: " + s_name;
+    return false;
+}
+
+bool Ds41ModelWeights::bind_experts_with_prefix(
+    const ds41::pack::PackVmmLoader& loader,
+    const std::string& prefix,
+    int num_experts,
+    Mxfp4ExpertTable& out,
+    std::string* err_out
+) {
+    if (num_experts <= 0) {
+        if (err_out) *err_out = "Invalid num_experts for prefix " + prefix;
+        return false;
+    }
+    std::vector<const uint8_t*> h_w1(num_experts), h_w3(num_experts), h_w2(num_experts);
+    std::vector<const uint8_t*> h_s1(num_experts), h_s3(num_experts), h_s2(num_experts);
+    std::vector<const uint32_t*> h_o1(num_experts, nullptr), h_o3(num_experts, nullptr), h_o2(num_experts, nullptr);
+
+    int inter_rank = 0;
+    int hidden_dim = 0;
+    bool any_hyb_1 = false, any_hyb_3 = false, any_hyb_2 = false;
+    std::vector<uint32_t> flat_o1, flat_o3, flat_o2;
+    std::vector<size_t> pos_o1(num_experts, 0), pos_o3(num_experts, 0), pos_o2(num_experts, 0);
+    std::vector<uint8_t> is_hyb_1(num_experts, 0u), is_hyb_3(num_experts, 0u), is_hyb_2(num_experts, 0u);
+
+    for (int e = 0; e < num_experts; ++e) {
+        const std::string ep = prefix + std::to_string(e) + ".";
+        const auto* ew1 = loader.find(ep + "w1.weight");
+        const auto* es1 = loader.find(ep + "w1.scale");
+        const auto* ew3 = loader.find(ep + "w3.weight");
+        const auto* es3 = loader.find(ep + "w3.scale");
+        const auto* ew2 = loader.find(ep + "w2.weight");
+        const auto* es2 = loader.find(ep + "w2.scale");
+        if (!ew1 || !es1 || !ew3 || !es3 || !ew2 || !es2) {
+            if (err_out) *err_out = "Missing routed expert tensors at " + ep;
+            return false;
+        }
+        if (e == 0) {
+            inter_rank = static_cast<int>(ew1->shape[0]);
+            hidden_dim = static_cast<int>(ew1->shape[1]) * 2;
+        }
+        h_w1[e] = loader.tensor_data(ew1);
+        h_w3[e] = loader.tensor_data(ew3);
+        h_w2[e] = loader.tensor_data(ew2);
+        h_s1[e] = loader.tensor_data(es1);
+        h_s3[e] = loader.tensor_data(es3);
+        h_s2[e] = loader.tensor_data(es2);
+
+        auto prep_hyb = [&](const ds41::pack::TensorEntry* es, const uint8_t* sp,
+                            std::vector<uint32_t>& flat, size_t& pos, uint8_t& flag, bool& any_flag) -> bool {
+            if (es->dtype != ds41::pack::DTYPE_SCALE_HYB) return true;
+            std::vector<uint8_t> host_hyb;
+            const uint8_t* sp_host = sp;
+            if (loader.slab_is_device()) {
+                if (!loader.copy_tensor_to_host(es, host_hyb)) return false;
+                sp_host = host_hyb.data();
+            }
+            std::vector<uint32_t> tmp;
+            if (!build_scale_hybrid_row_offsets(sp_host, static_cast<size_t>(es->data_nbytes),
+                                                static_cast<int>(es->shape[0]),
+                                                static_cast<int>(es->shape[1]), tmp)) {
+                return false;
+            }
+            pos = flat.size();
+            flat.insert(flat.end(), tmp.begin(), tmp.end());
+            flag = 1u;
+            any_flag = true;
+            return true;
+        };
+        if (!prep_hyb(es1, h_s1[e], flat_o1, pos_o1[e], is_hyb_1[e], any_hyb_1) ||
+            !prep_hyb(es3, h_s3[e], flat_o3, pos_o3[e], is_hyb_3[e], any_hyb_3) ||
+            !prep_hyb(es2, h_s2[e], flat_o2, pos_o2[e], is_hyb_2[e], any_hyb_2)) {
+            if (err_out) *err_out = "Corrupt hybrid scale blob at " + ep;
+            return false;
+        }
+    }
+
+    auto upload_vec = [&](const auto& vec, auto** d_ptr, const char* tag) -> bool {
+        using T = typename std::decay<decltype(vec)>::type::value_type;
+        if (vec.empty()) { *d_ptr = nullptr; return true; }
+        T* ptr = nullptr;
+        size_t bytes = vec.size() * sizeof(T);
+        if (!check_cuda(cudaMalloc(&ptr, bytes), tag, err_out)) return false;
+        if (!check_cuda(cudaMemcpy(ptr, vec.data(), bytes, cudaMemcpyHostToDevice), tag, err_out)) {
+            cudaFree(ptr);
+            return false;
+        }
+        owned_gpu_allocs_.push_back(ptr);
+        *d_ptr = ptr;
+        return true;
+    };
+
+    uint32_t *d_flat_o1 = nullptr, *d_flat_o3 = nullptr, *d_flat_o2 = nullptr;
+    if (!upload_vec(flat_o1, &d_flat_o1, "flat_o1") ||
+        !upload_vec(flat_o3, &d_flat_o3, "flat_o3") ||
+        !upload_vec(flat_o2, &d_flat_o2, "flat_o2")) {
+        return false;
+    }
+    for (int e = 0; e < num_experts; ++e) {
+        if (is_hyb_1[e]) h_o1[e] = d_flat_o1 + pos_o1[e];
+        if (is_hyb_3[e]) h_o3[e] = d_flat_o3 + pos_o3[e];
+        if (is_hyb_2[e]) h_o2[e] = d_flat_o2 + pos_o2[e];
+    }
+
+    if (!upload_vec(h_w1, &out.d_w1_ptrs, "d_w1_ptrs") ||
+        !upload_vec(h_w3, &out.d_w3_ptrs, "d_w3_ptrs") ||
+        !upload_vec(h_w2, &out.d_w2_ptrs, "d_w2_ptrs") ||
+        !upload_vec(h_s1, &out.d_s1_ptrs, "d_s1_ptrs") ||
+        !upload_vec(h_s3, &out.d_s3_ptrs, "d_s3_ptrs") ||
+        !upload_vec(h_s2, &out.d_s2_ptrs, "d_s2_ptrs")) {
+        return false;
+    }
+    if (any_hyb_1 && !upload_vec(h_o1, &out.d_s1_offs, "d_s1_offs")) return false;
+    if (any_hyb_3 && !upload_vec(h_o3, &out.d_s3_offs, "d_s3_offs")) return false;
+    if (any_hyb_2 && !upload_vec(h_o2, &out.d_s2_offs, "d_s2_offs")) return false;
+
+    out.num_experts = num_experts;
+    out.inter_per_rank = inter_rank;
+    out.is_hybrid_s1 = any_hyb_1;
+    out.is_hybrid_s3 = any_hyb_3;
+    out.is_hybrid_s2 = any_hyb_2;
+
+    // Pass 18C: Pre-encode per-expert Blackwell sm_121a TMA 2D descriptors (zero weight copy!).
+    (void)ds41::prefill_moe_tma::build_expert_tma_tables(
+        h_w1, h_w3, h_w2, hidden_dim, inter_rank, owned_gpu_allocs_,
+        out.d_w1_tmaps, out.d_w3_tmaps, out.d_w2_tmaps,
+        out.w1_stack_tmap, out.w3_stack_tmap, out.w2_stack_tmap,
+        out.tma_w1w3_valid, out.tma_w2_valid, out.w1w3_stack_valid, out.w2_stack_valid);
+    return true;
+}
+
+bool Ds41ModelWeights::bind_layer_experts(
+    const ds41::pack::PackVmmLoader& loader,
+    int layer_id,
+    Mxfp4ExpertTable& out,
+    std::string* err_out
+) {
+    const std::string prefix = "layers." + std::to_string(layer_id) + ".ffn.experts.";
+    return bind_experts_with_prefix(loader, prefix, kNumRoutedExperts, out, err_out);
+}
+
+bool Ds41ModelWeights::bind_dspark_from_pack(
+    const ds41::pack::PackVmmLoader& loader,
+    std::string* err_out
+) {
+    dspark_ = Ds41DsparkWeights{};
+    // Optional: packs without `mtp.0.*` (e.g. legacy 2-layer synthetic tests) leave `dspark_.bound = false`.
+    if (!loader.find("mtp.0.main_proj.weight") || !loader.find("mtp.0.attn_norm.weight")) {
+        return true;
+    }
+
+    if (!decode_or_bind_fp8(loader, "mtp.0.main_proj.weight", "mtp.0.main_proj.scale",
+                            dspark_.main_proj, true, err_out) ||
+        !bind_dense(loader, "mtp.0.main_norm.weight", dspark_.main_norm, true, err_out)) {
+        dspark_ = Ds41DsparkWeights{};
+        return false;
+    }
+    if (dspark_.main_proj.rows != kHiddenSize || (dspark_.main_proj.cols % kHiddenSize) != 0) {
+        if (err_out) *err_out = "Invalid mtp.0.main_proj shape";
+        dspark_ = Ds41DsparkWeights{};
+        return false;
+    }
+    dspark_.num_taps = dspark_.main_proj.cols / kHiddenSize;
+    if (dspark_.num_taps <= 0 || dspark_.num_taps > kDsparkLayers) {
+        if (err_out) *err_out = "Unsupported mtp.0.main_proj num_taps";
+        dspark_ = Ds41DsparkWeights{};
+        return false;
+    }
+
+    bool main_shared_replicated = false;
+    for (int L = 0; L < kNumLayers; ++L) {
+        if (layers_[L].bound) {
+            main_shared_replicated = layers_[L].shared_replicated;
+            break;
+        }
+    }
+
+    int bound_m = 0;
+    for (int m = 0; m < kDsparkLayers; ++m) {
+        const std::string p = "mtp." + std::to_string(m) + ".";
+        if (!loader.find(p + "attn_norm.weight")) break;
+        DsparkLayerWeights& dw = dspark_.layers[m];
+        dw.mtp_idx = m;
+
+        if (!bind_dense(loader, p + "hc_attn_fn", dw.hc_attn_fn, true, err_out) ||
+            !bind_dense(loader, p + "hc_attn_scale", dw.hc_attn_scale, true, err_out) ||
+            !bind_dense(loader, p + "hc_attn_base", dw.hc_attn_base, true, err_out) ||
+            !bind_dense(loader, p + "hc_ffn_fn", dw.hc_ffn_fn, true, err_out) ||
+            !bind_dense(loader, p + "hc_ffn_scale", dw.hc_ffn_scale, true, err_out) ||
+            !bind_dense(loader, p + "hc_ffn_base", dw.hc_ffn_base, true, err_out) ||
+            !bind_dense(loader, p + "attn_norm.weight", dw.attn_norm, true, err_out) ||
+            !bind_dense(loader, p + "ffn_norm.weight", dw.ffn_norm, true, err_out)) {
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+
+        const std::string ap = p + "attn.";
+        if (!decode_or_bind_fp8(loader, ap + "wq_a.weight", ap + "wq_a.scale", dw.wq_a, true, err_out) ||
+            !bind_dense(loader, ap + "q_norm.weight", dw.q_norm, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wq_b.weight", ap + "wq_b.scale", dw.wq_b, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wkv.weight", ap + "wkv.scale", dw.wkv, true, err_out) ||
+            !bind_dense(loader, ap + "kv_norm.weight", dw.kv_norm, true, err_out) ||
+            !bind_dense(loader, ap + "attn_sink", dw.attn_sink, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wo_a.weight", ap + "wo_a.scale", dw.wo_a, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wo_b.weight", ap + "wo_b.scale", dw.wo_b, true, err_out)) {
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+        dw.attn_sharded_in_pack = (world_size_ > 1) && (dw.wq_b.rows < kNumHeads * kHeadDim);
+
+        const std::string fp = p + "ffn.";
+        if (!bind_dense(loader, fp + "gate.weight", dw.ffn_gate_weight, true, err_out) ||
+            !bind_dense(loader, fp + "gate.bias", dw.ffn_gate_bias, true, err_out) ||
+            !decode_or_bind_fp8(loader, fp + "shared_experts.w1.weight", fp + "shared_experts.w1.scale",
+                                dw.shared_w1, true, err_out) ||
+            !decode_or_bind_fp8(loader, fp + "shared_experts.w3.weight", fp + "shared_experts.w3.scale",
+                                dw.shared_w3, true, err_out) ||
+            !decode_or_bind_fp8(loader, fp + "shared_experts.w2.weight", fp + "shared_experts.w2.scale",
+                                dw.shared_w2, true, err_out)) {
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+        dw.shared_replicated = (world_size_ > 1) && main_shared_replicated;
+        const int e_mtp = dw.ffn_gate_weight.rows;
+        if (e_mtp <= 0 || e_mtp > kNumRoutedExperts) {
+            if (err_out) *err_out = "Invalid DSpark gate.weight rows";
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+        if (!bind_experts_with_prefix(loader, fp + "experts.", e_mtp, dw.experts, err_out)) {
+            dspark_ = Ds41DsparkWeights{};
+            return false;
+        }
+        dw.bound = true;
+        dspark_.num_routed_experts = e_mtp;
+        ++bound_m;
+    }
+
+    if (bound_m <= 0) {
+        dspark_ = Ds41DsparkWeights{};
+        return true;
+    }
+
+    const std::string p_last = "mtp." + std::to_string(bound_m - 1) + ".";
+    if (!bind_dense(loader, p_last + "norm.weight", dspark_.final_norm, true, err_out)) {
+        dspark_ = Ds41DsparkWeights{};
+        return false;
+    }
+    (void)bind_dense(loader, p_last + "markov_head.embed.weight", dspark_.markov_embed, false, nullptr);
+    (void)bind_dense(loader, p_last + "markov_head.head.weight", dspark_.markov_head, false, nullptr);
+    (void)bind_dense(loader, p_last + "confidence_head.proj.weight", dspark_.confidence_proj, false, nullptr);
+
+    dspark_.num_layers = bound_m;
+    dspark_.topk = std::min(kDsparkTopK, dspark_.num_routed_experts);
+    dspark_.bound = true;
+    return true;
+}
+
+bool Ds41ModelWeights::bind_from_pack(
+    const ds41::pack::PackVmmLoader& loader,
+    int rank,
+    int world_size,
+    bool require_all_40,
+    std::string* err_out
+) {
+    release();
+    if (world_size <= 0 || rank < 0 || rank >= world_size || (kNumHeads % world_size) != 0 || (kOGroups % world_size) != 0) {
+        if (err_out) *err_out = "Invalid TP rank/world_size configuration";
+        return false;
+    }
+    rank_ = rank;
+    world_size_ = world_size;
+
+    // When PackVmmLoader allocated its slab directly via cudaMalloc (`slab_is_device() == true`),
+    // pointers are ALREADY native GPU device pointers (250 GB/s DRAM / 1536 GB/s L2-hot)!
+    // Otherwise on non-HMM discrete GPUs, register the host slab read-only mapped.
+    if (!loader.slab_is_device()) {
+        int pageable_access = 0;
+        (void)cudaDeviceGetAttribute(&pageable_access, cudaDevAttrPageableMemoryAccess, 0);
+        if (!pageable_access && loader.payload_bytes() > 0) {
+            if (const auto* first = loader.find("norm.weight")) {
+                const uint8_t* ptr = loader.tensor_data(first);
+                if (ptr && first->data_offset >= loader.header().data_offset) {
+                    void* slab_base = const_cast<uint8_t*>(ptr - (first->data_offset - loader.header().data_offset));
+                    if (cudaHostRegister(slab_base, loader.payload_bytes(),
+                                         cudaHostRegisterReadOnly | cudaHostRegisterMapped) == cudaSuccess) {
+                        registered_host_slab_ = slab_base;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!bind_dense(loader, "embed.weight", embed_w_, require_all_40, err_out)) return false;
+    if (embed_w_.valid() && embed_w_.rows != kVocabSize) {
+        if (err_out) {
+            *err_out = "Unsupported sharded embed.weight (rows=" + std::to_string(embed_w_.rows) +
+                       ", expected full vocab " + std::to_string(kVocabSize) +
+                       "; repack without --shard-embed)";
+        }
+        return false;
+    }
+    if (!bind_dense(loader, "norm.weight", final_norm_w_, require_all_40, err_out)) return false;
+    if (!bind_dense(loader, "head.weight", head_w_, require_all_40, err_out)) return false;
+
+    if (head_w_.valid()) {
+        head_vocab_offset_ = (head_w_.rows < kVocabSize) ? (rank_ * head_w_.rows) : 0;
+    }
+
+    num_bound_layers_ = 0;
+    for (int L = 0; L < kNumLayers; ++L) {
+        const std::string p = "layers." + std::to_string(L) + ".";
+        if (!loader.find(p + "attn_norm.weight")) {
+            if (require_all_40) {
+                if (err_out) *err_out = "Missing layer " + std::to_string(L) + " tensors";
+                return false;
+            }
+            continue;
+        }
+        LayerWeights& lw = layers_[L];
+        lw.layer_id = L;
+
+        // 1. mHC & Norms
+        if (!bind_dense(loader, p + "hc_attn_fn", lw.hc_attn_fn, true, err_out) ||
+            !bind_dense(loader, p + "hc_attn_scale", lw.hc_attn_scale, true, err_out) ||
+            !bind_dense(loader, p + "hc_attn_base", lw.hc_attn_base, true, err_out) ||
+            !bind_dense(loader, p + "hc_ffn_fn", lw.hc_ffn_fn, true, err_out) ||
+            !bind_dense(loader, p + "hc_ffn_scale", lw.hc_ffn_scale, true, err_out) ||
+            !bind_dense(loader, p + "hc_ffn_base", lw.hc_ffn_base, true, err_out) ||
+            !bind_dense(loader, p + "attn_norm.weight", lw.attn_norm, true, err_out) ||
+            !bind_dense(loader, p + "ffn_norm.weight", lw.ffn_norm, true, err_out)) {
+            return false;
+        }
+
+        // 2. CSA2 Attention
+        const std::string ap = p + "attn.";
+        if (!decode_or_bind_fp8(loader, ap + "wq_a.weight", ap + "wq_a.scale", lw.wq_a, true, err_out) ||
+            !bind_dense(loader, ap + "q_norm.weight", lw.q_norm, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wq_b.weight", ap + "wq_b.scale", lw.wq_b, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wkv.weight", ap + "wkv.scale", lw.wkv, true, err_out) ||
+            !bind_dense(loader, ap + "kv_norm.weight", lw.kv_norm, true, err_out) ||
+            !bind_dense(loader, ap + "attn_sink", lw.attn_sink, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wo_a.weight", ap + "wo_a.scale", lw.wo_a, true, err_out) ||
+            !decode_or_bind_fp8(loader, ap + "wo_b.weight", ap + "wo_b.scale", lw.wo_b, true, err_out)) {
+            return false;
+        }
+        lw.attn_sharded_in_pack = (world_size_ > 1) && (lw.wq_b.rows < kNumHeads * kHeadDim);
+
+        // 2b. KV Compressor (L in {2, 8, 14, 20})
+        const int ratio = compress_ratio_for_layer(L);
+        if (is_kv_source_layer(L)) {
+            if (!bind_dense(loader, ap + "compressor.wkv.weight", lw.comp_wkv, true, err_out) ||
+                !bind_dense(loader, ap + "compressor.norm.weight", lw.comp_norm, true, err_out) ||
+                !bind_dense(loader, ap + "indexer.wk.weight", lw.idx_wk, true, err_out) ||
+                !bind_dense(loader, ap + "indexer.k_norm.weight", lw.idx_k_norm, true, err_out)) {
+                return false;
+            }
+            if (ratio == 2) {
+                if (!bind_dense(loader, ap + "compressor.wgate.weight", lw.comp_wgate, true, err_out)) {
+                    return false;
+                }
+            }
+        }
+        // 2c. Sparse Indexer (L in {2, 8, 14, 20, 24, 28, 32, 36})
+        if (is_index_source_layer(L)) {
+            if (!decode_or_bind_fp8(loader, ap + "indexer.wq_b.weight", ap + "indexer.wq_b.scale",
+                                    lw.idx_wq_b, true, err_out) ||
+                !bind_dense(loader, ap + "indexer.weights_proj.weight", lw.idx_weights_proj, true, err_out)) {
+                return false;
+            }
+        }
+
+        // 3. MoE FFN
+        const std::string fp = p + "ffn.";
+        if (!bind_dense(loader, fp + "gate.weight", lw.ffn_gate_weight, true, err_out) ||
+            !bind_dense(loader, fp + "gate.bias", lw.ffn_gate_bias, true, err_out) ||
+            !bind_dense(loader, fp + "gate.bias_vl", lw.ffn_gate_bias_vl, false, err_out) ||
+            !decode_or_bind_fp8(loader, fp + "shared_experts.w1.weight", fp + "shared_experts.w1.scale",
+                                lw.shared_w1, true, err_out) ||
+            !decode_or_bind_fp8(loader, fp + "shared_experts.w3.weight", fp + "shared_experts.w3.scale",
+                                lw.shared_w3, true, err_out) ||
+            !decode_or_bind_fp8(loader, fp + "shared_experts.w2.weight", fp + "shared_experts.w2.scale",
+                                lw.shared_w2, true, err_out)) {
+            return false;
+        }
+        lw.shared_replicated = (world_size_ > 1) && (lw.shared_w1.rows == kMoeInterSize);
+        // Pass 20D-1: Build per-row symmetric INT8 router + exact FP64 Cauchy-Schwarz bound
+        // (~1.88 MiB/layer, 0-ULP fail-closed on OOM or non-BF16 shape)
+        if (ds41::p20bd::env_cert_int8_router() &&
+            lw.ffn_gate_weight.valid() &&
+            lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16 &&
+            lw.ffn_gate_weight.rows == kNumRoutedExperts &&
+            lw.ffn_gate_weight.cols == kHiddenSize) {
+            const size_t wi8_bytes = static_cast<size_t>(kNumRoutedExperts) * kHiddenSize;
+            const size_t vec_bytes = static_cast<size_t>(kNumRoutedExperts) * sizeof(float);
+            int8_t* d_wi8 = nullptr;
+            float*  d_sc  = nullptr;
+            float*  d_bd  = nullptr;
+            if (cudaMalloc(&d_wi8, wi8_bytes) == cudaSuccess &&
+                cudaMalloc(&d_sc,  vec_bytes) == cudaSuccess &&
+                cudaMalloc(&d_bd,  vec_bytes) == cudaSuccess) {
+                owned_gpu_allocs_.push_back(d_wi8);
+                owned_gpu_allocs_.push_back(d_sc);
+                owned_gpu_allocs_.push_back(d_bd);
+                ds41::p20bd::cuda::p20d_build_cert_int8_router_kernel<<<kNumRoutedExperts, 256>>>(
+                    static_cast<const __nv_bfloat16*>(lw.ffn_gate_weight.data),
+                    d_wi8, d_sc, d_bd, kNumRoutedExperts, kHiddenSize);
+                lw.cert_router.w_int8    = d_wi8;
+                lw.cert_router.row_scale = d_sc;
+                lw.cert_router.row_bound = d_bd;
+                lw.cert_router.rows      = kNumRoutedExperts;
+                lw.cert_router.cols      = kHiddenSize;
+            } else {
+                if (d_wi8) cudaFree(d_wi8);
+                if (d_sc)  cudaFree(d_sc);
+                if (d_bd)  cudaFree(d_bd);
+                (void)cudaGetLastError(); // Recoverable OOM: fail closed to full BF16 router
+            }
+        }
+        if (!bind_layer_experts(loader, L, lw.experts, err_out)) return false;
+
+        // 4. Optional Engram projections (L in {1, 14})
+        if (is_engram_layer(L)) {
+            const std::string ep = p + "engram.";
+            (void)bind_dense(loader, ep + "q_weight", lw.engram.q_weight, false, nullptr);
+            (void)bind_dense(loader, ep + "k_weight", lw.engram.k_weight, false, nullptr);
+            (void)decode_or_bind_fp8(loader, ep + "wkv.weight", ep + "wkv.scale", lw.engram.wkv, false, nullptr);
+        }
+
+        lw.bound = true;
+        ++num_bound_layers_;
+    }
+
+    if (ds41::p20bd::env_cert_int8_router()) {
+        if (!check_cuda(cudaDeviceSynchronize(), "sync p20d_build_cert_int8_router", err_out)) {
+            return false;
+        }
+    }
+
+    // Bind optional Stock 3-Layer DSpark (`mtp.0/1/2`) weights if present in pack
+    if (!bind_dspark_from_pack(loader, err_out)) {
+        return false;
+    }
+
+    return num_bound_layers_ > 0;
+}
+

@@ -1013,7 +1013,7 @@ public:
     }
 
     void release_delayed_cqes() {
-        // Pass 13-AstraFix: Globally snapshot release generation BEFORE releasing any queue
+        // Pass 13 audit: Globally snapshot release generation BEFORE releasing any queue
         // so proxies woken up by an earlier rank/peer release tag subsequent-phase CQEs with
         // `gen > snapshot_gen` and are NEVER prematurely released during the same sweep!
         const bool release_all = !delay_cqes_.load(std::memory_order_acquire);

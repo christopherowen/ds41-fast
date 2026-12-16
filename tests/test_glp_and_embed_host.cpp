@@ -158,7 +158,7 @@ static void test_sharded_embed() {
     REQUIRE(!Embed::gather_tp4_bf16(rank_ptrs, bad_batch.data(), bad_batch.size(), bad_out.data()));
     for (uint16_t v : bad_out) REQUIRE(v == 0u);
 
-    // 5. Astra 6.3 P0-14 regressions: self-view aliasing, dst/shard overlap, and batch overflow
+    // 5. Audit P0-14 regressions: self-view aliasing, dst/shard overlap, and batch overflow
     {
         // 5a. init_view() MUST reject pointers aliasing owned_ storage BEFORE clearing owned_!
         const uint16_t* owned_row0 = r2_moved.local_row_ptr(16); // rank 2, local row 0

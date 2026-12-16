@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_spec_fork_exact.hpp — Pass 15G Exact Lossless Selective 1-Branch
-//   Fork-Verify (`M = 6 -> 7 / 8`) & Online Proposal Scale Controller
+//   Fork-Verify (`M = 6 -> 7 / 8`) & Online Proposal Scale Controller (audit P1-4)
 //
 // Why Selective 1-Branch Fork-Verify beats linear chains AND uniform trees on GB10 MoE:
 //   - Uniform 2-way trees double verification rows (M = 6 -> 12), activating
@@ -25,7 +25,7 @@
 //      - Works identically for T == 0 (exact greedy), T > 0, and any gcouple in (0, 1]
 //        via Plackett-Luce / Gumbel-Top-2 without replacement (T_q = T * gcouple).
 //   2. Strictly disjoint Philox4x32-10 verification domains (never reuses draft Gumbel).
-//   3. OnlineProposalScaleController:
+//   3. OnlineProposalScaleController (audit P1-4 fix):
 //      - Stages CausalProposalCalibrator's `(base_scale, mk_scale)` in an 8-byte POD
 //        device buffer (`DeviceProposalScales`), frozen once per step before TP4 broadcast.
 //      - Zero lookahead bias, 0-ULP TP4 rank agreement, and ZERO extra CUDA graph variants.
@@ -1121,7 +1121,7 @@ inline DistributedForkRecoveryResult verify_distributed_fork_recovery_cpu(
 // ============================================================================
 // OnlineProposalScaleController — Device-Staged Live Wiring
 //
-// Zero-graph-explosion staging:
+// Device-staged scale update design:
 //   1. Stages `(base_scale, mk_scale)` in a fixed 8-byte POD device buffer
 //      (`DeviceProposalScales`), eliminating `base_scale_bits` / `mk_scale_bits`
 //      from CUDA graph keys -> ZERO extra CUDA graph variants across online updates!

@@ -362,7 +362,7 @@ void test_fence_and_pin() {
     std::printf("[PASS] test_fence_and_pin\n");
 }
 
-void test_astra63_uring_p0_p1_regressions(const std::string& shard_path) {
+void test_audit_uring_p0_p1_regressions(const std::string& shard_path) {
     using namespace ds41::engram;
 
     // P0-09: Independent per-SQE CQE tracking (duplicate & foreign CQEs do NOT advance matched_count)
@@ -500,7 +500,7 @@ void test_astra63_uring_p0_p1_regressions(const std::string& shard_path) {
         CHECK(ka.read_errors() == 0u, "zero read errors during concurrent start/stop stress");
     }
 
-    std::printf("[PASS] test_astra63_uring_p0_p1_regressions (P0-09, P0-10 concurrent stress, P1-01, P1-02)\n");
+    std::printf("[PASS] test_audit_uring_p0_p1_regressions (P0-09, P0-10 concurrent stress, P1-01, P1-02)\n");
 }
 
 void test_engram_coalesce_env_and_validation(const std::string& shard_path) {
@@ -1918,7 +1918,7 @@ int main() {
     test_reader_reads_and_slab(shard_path);
     test_apst_keepalive(shard_path);
     test_fence_and_pin();
-    test_astra63_uring_p0_p1_regressions(shard_path);
+    test_audit_uring_p0_p1_regressions(shard_path);
     test_engram_coalesce_env_and_validation(shard_path);
     test_engram_coalesce_parity_and_patterns(shard_path);
     test_pass13b_reducescatter_fused_zero_copy();

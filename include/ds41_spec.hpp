@@ -27,10 +27,10 @@ inline float safe_clamp01(float v) noexcept {
 }
 
 // ============================================================================
-// O(1) Incremental Grace-CPU Skeleton SAM
+// O(1) Incremental Grace-CPU Skeleton Suffix Automaton (SAM)
 //   + Prose 2nd-Branch SAM Fork (0 ms extra DSpark pass!)
 //
-// Safety invariants:
+// Audit fixes applied:
 //  1. Uses a FIXED immutable literal set (structural/syntax/DSML vocab IDs),
 //     NEVER mutable `freq_` -> index keys NEVER go stale, and updates are
 //     strictly O(1) per appended token (zero full rebuilds -> < 15 us @ 100K!).
@@ -112,7 +112,7 @@ public:
                 } else {
                     auto rm = rename_map.find(cand);
                     if (rm == rename_map.end()) {
-                        // Rule: stop immediately on unmapped non-literal.
+                        // Safety rule: stop immediately on unmapped non-literal.
                         break;
                     }
                     out.push_back(rm->second);
@@ -123,7 +123,7 @@ public:
         return out;
     }
 
-    // 2nd speculative branch for prose at zero extra DSpark forward cost.
+    // Second speculative prose branch via SAM at zero extra DSpark forward cost.
     // Finds the first depth `d` where DSpark confidence drops below `low_conf_thresh` and
     // asks Skeleton SAM for an alternative suffix diverging from DSpark's token at `d`.
     struct ProseBranchFork {
@@ -222,9 +222,9 @@ private:
 };
 
 // ============================================================================
-// Mathematically Sound Certified CSA2 Pruning
+// Certified Exact CSA2 Sparse Attention Pruning
 //
-// Safety invariants:
+// Audit fixes applied:
 //  1. True FP32 cancellation bound using Higham's gamma_D = (D*u)/(1 - D*u)
 //     with u = 2^-24: slack = gamma_D * sum_d |q_d| * max_abs_k_d.
 //  2. `radius` and `q_norm` strictly rounded UP via std::nextafter(..., +inf).
@@ -309,7 +309,7 @@ struct Csa2SubPageCert {
         }
         double ub_ball = dot_c + static_cast<double>(q_norm_up) * static_cast<double>(radius_up);
         double ub = std::min(ub_box, ub_ball);
-        // Higham exact FP32 dot-product cancellation + gradual subnormal underflow bound:
+        // Higham exact FP32 dot-product cancellation + gradual subnormal underflow bound (audit P0-06):
         // gamma_D = ((D+2)*u)/(1 - (D+2)*u), plus 2*(D+2)*FLT_TRUE_MIN for subnormal rounding!
         constexpr double u32 = 5.9604644775390625e-8; // 2^-24
         constexpr double flt_true_min = 1.401298464324817e-45; // 2^-149
@@ -514,7 +514,7 @@ inline int32_t ced_l20_strictly_causal_keep_rows(
 }
 
 // ============================================================================
-// Adaptive-K + Carryover Controller (Dinkelbach):
+// Dinkelbach Dynamic-K Speculation Policy:
 //   15-Scalar Deterministic Confidence MLP Gate (15 -> 64 -> 5) + Dynamic 7-Draft
 //
 // Evaluates 3 scalars ALREADY produced by DSpark at each of the 5 draft depths:
@@ -577,7 +577,7 @@ struct ConfidenceMlpGate15 {
 };
 
 // ============================================================================
-// Copy Drafts & OpenAI `prediction` Support:
+// Multi-Occurrence Copy Prediction Drafter (OpenAI `prediction` support):
 //   64-Row Exact Copy & Predicted-Outputs Drafter with Exponential Backoff
 //
 // Indexes 4-token n-grams over BOTH the prompt history AND optional OpenAI
@@ -806,7 +806,7 @@ struct MarkovConditionalTreeForker {
 };
 
 // ============================================================================
-// Online Per-Session N-Gram Drafter Bias (100% Lossless)
+// Online Per-Session N-Gram Drafter Bias (Lossless)
 //
 // Zero-training, 0.01 ms CPU suffix table (4096 slots, 2-token context) updated
 // live from prompt & accepted tokens. Biases ONLY drafter logit scores during
@@ -879,10 +879,10 @@ private:
 };
 
 // ============================================================================
-// v0.5.0 Fairness-Aware Slot Scheduler (100% Lossless):
+// v0.5.0 Adaptive Multi-Stream Speculation Fairness (Lossless):
 //   Right-Censoring Kaplan-Meier / Per-Token Hazard Acceptance Tracker
 //
-// Prevents stream starvation: when a stream receives
+// Fixes concurrency §5.3 / Patch 2 starvation bug: when a stream receives
 // a shallow allocation (k = 1 or 2) and ALL k tokens are accepted
 // (accepted == proposed), the observation is right-censored (true_run >= k).
 // Exponentially-weighted per-token hazard counts (eff_accepted, eff_rejections)
@@ -1091,7 +1091,7 @@ struct MeasuredStepCurve {
         return std::max(1e-4f, target_step_ms(M + 1) - target_step_ms(M));
     }
 
-    // Pass 15B: Measured live post-14C 3L DSpark draft latency (ms)
+    // Pass 15B (sweep #5.3): Measured live post-14C 3L DSpark draft latency (ms)
     // as a function of active batch size `B` and draft block depth `K`.
     // Reflects real 4-Spark GB10 post-14C measurements (~2.00 ms @ C1, ~5.50 ms @ C16 at K=5)
     // instead of a fixed batch-invariant 2.50 ms constant.
@@ -1130,7 +1130,7 @@ inline float draft_ms_for_batch(int B, int K = 5) noexcept {
 }
 
 // ============================================================================
-// Pass 11D (Batched Tree-Verify Budget Controller):
+// Pass 11D (Pass 10B policy):
 //   Sublinear Expert-Union Overlap Cost Model (`ExpertUnionCostModel`)
 //
 // Pure header-only math (zero side effects) modeling marginal unique MoE experts
@@ -1337,7 +1337,7 @@ struct ExpertUnionCostModel {
 };
 
 // ============================================================================
-// Pass 11D (Batched Tree-Verify Budget Controller):
+// Pass 11D (Pass 10B policy):
 //   Exact Per-Depth `E[w_j]` Survival Estimator (`BlockVerifySurvivalEstimator`)
 //
 // Tracks empirical per-depth survival `E[w_j]` for j = 1..K directly from
@@ -1518,7 +1518,7 @@ private:
 };
 
 // ============================================================================
-// Byte-Priced Speculative Row Market (Zero-Training, 100% Lossless)
+// Byte-Priced Speculative Row Market (Zero-Training, Lossless)
 //
 // On a 384-expert MoE, every additional verify row pulls in marginal cold experts
 // `dE(M) ~ U(M+1) - U(M)` (~3.0 experts = 537 MB = +2.2 ms at C1; ~0.92 experts
@@ -2050,7 +2050,7 @@ struct BytePricedRowMarket {
     }
 
     // ========================================================================
-    // Pass 11D (Batched Tree-Verify Budget Controller):
+    // Pass 11D (Pass 10B policy):
     //   Exact `E[w_j]` Valuation + Expert-Union-Aware Marginal Pricing
     //
     // Prices candidate draft rows directly from exact per-depth survival
@@ -2384,7 +2384,7 @@ inline std::vector<int> allocate_global_c16_censored(
 }
 
 // ============================================================================
-// In-Flight Router-Driven Branch Discontinuation
+// In-Flight Router-Driven Branch Discontinuation (256-row bitmask)
 //
 // Uses a 12 KiB (384 experts x uint64_t[4] = 256-row bitmask) table immediately
 // after canonical Top-6 routing at layer `l` (BEFORE loading expert weights!) to
@@ -2507,7 +2507,7 @@ static_assert(sizeof(RouterBranchDiscontinuer::exp_row_mask) == 12288,
               "RouterBranchDiscontinuer mask table must be exactly 12 KiB (384 x 256 bits)");
 
 // ============================================================================
-// v0.5.0 Speculative Depth Controller (100% Lossless):
+// v0.5.0 Lossless Verification Cache (adapted from kimi-fast-tp4):
 //   Cost-Aware SpecTree Builder (`CastTreeBuilder`)
 //
 // Greedily admits up to `max_nodes` speculative tree nodes in strict
@@ -2706,7 +2706,7 @@ struct CastTreeBuilder {
 };
 
 // ============================================================================
-// v0.5.0 Prefix-Aware Draft Matcher (100% Lossless):
+// v0.5.0 Lossless Adaptive Tree Speculation (adapted from kimi-fast-tp4):
 //   Clean-Prefix Pass-2 DSpark Refinement Controller
 //
 // Given Pass-1 per-depth token confidences p[0..d-1] and domain hint
@@ -3070,7 +3070,7 @@ inline size_t prioritize_finished_step_tokens(std::vector<StepTokenT>& produced)
 }
 
 // ============================================================================
-// Pass 11D (Speculative Budget Guard):
+// Pass 11D (Pass 10B §6.5):
 //   Point-Mass Stochastic SAM Block-Verify Extension (`StochasticSamExtension`)
 //
 // Exact Sun et al. Block Verification specialization for a deterministic copied

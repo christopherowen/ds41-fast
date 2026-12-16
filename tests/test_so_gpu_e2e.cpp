@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
     cfg.enable_prefill_repl = 1;
     cfg.pack_path = pack_path;
 
-    // Verify fail-closed behavior on missing pack_path (Astra P0-01)!
+    // Verify fail-closed behavior on missing pack_path (audit P0-01).
     {
         ds41_init_cfg_t bad_cfg = cfg;
         bad_cfg.pack_path = "/nonexistent/ds41_missing_rank0.ds41";

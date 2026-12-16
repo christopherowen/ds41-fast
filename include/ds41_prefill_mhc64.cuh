@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_mhc64.cuh — Pass 15M Gamechanger #5A:
+// include/ds41_prefill_mhc64.cuh — Pass 15M (#5A):
 //   Single-Barrier Zero-Divergence Super-Fused Prefill mHC Kernel
 //   (`M_TILE=32`, 256T, 1 barrier/d_blk, `DS41_PREFILL_MHC64=1`) for GB10 (`sm_121a`)
 //

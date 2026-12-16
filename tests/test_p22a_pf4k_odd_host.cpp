@@ -1,6 +1,6 @@
 // ============================================================================
 // tests/test_p22a_pf4k_odd_host.cpp — Pass 22A Prefill PF_4K / PF_8K / Odd-M
-//   PF_16K Crusher Host Unit Test Suite
+//   PF_16K Prefill Host Unit Test Suite
 //
 // Compiled with:
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude \

@@ -243,11 +243,11 @@ $(BUILD)/test_p23a_tree_trc2_r16b_host: tests/test_p23a_tree_trc2_r16b_host.cpp 
 $(BUILD)/test_p23b_toprace_wpr2_host: tests/test_p23b_toprace_wpr2_host.cpp include/ds41_hybrid_toprace_p23b.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_top16_bayes_weights.hpp include/ds41_startup_agree.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p23b_toprace_wpr2_host.cpp -o $@
 
-$(BUILD)/test_p24a_w2_crusher_host: tests/test_p24a_w2_crusher_host.cpp include/ds41_prefill_w2_p24a_plan.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_p24a_w2_crusher_host.cpp -o $@
+$(BUILD)/test_p24a_w2_prefill_host: tests/test_p24a_w2_prefill_host.cpp include/ds41_prefill_w2_p24a_plan.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_p24a_w2_prefill_host.cpp -o $@
 
-$(BUILD)/test_p24b_ced_crusher_host: tests/test_p24b_ced_crusher_host.cpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_mhc_behind_ar.hpp include/ds41_ced_w2_p24b.cuh include/ds41_prefill_w2_p16b_plan.hpp include/ds41_config.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_p24b_ced_crusher_host.cpp -o $@
+$(BUILD)/test_p24b_ced_tail_host: tests/test_p24b_ced_tail_host.cpp include/ds41_prefill_cqsp64_enc.cuh include/ds41_mhc_behind_ar.hpp include/ds41_ced_w2_p24b.cuh include/ds41_prefill_w2_p16b_plan.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_p24b_ced_tail_host.cpp -o $@
 
 $(BUILD)/test_p24c_prefill_opt_host: tests/test_p24c_prefill_opt_host.cpp include/ds41_prefill_tma.cuh include/ds41_prefill_mhc_p21b.cuh include/ds41_prefill_cyclic4_ced.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_p24c_prefill_opt_host.cpp -o $@
@@ -405,10 +405,10 @@ $(BUILD)/test_p41f_attn_router_host: tests/test_p41f_attn_router_host.cpp $(P41F
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_p41f_attn_router_host
-$(BUILD)/test_p41a_wait_crusher_host: tests/test_p41a_wait_crusher_host.cpp include/ds41_gpu_direct_ring.hpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h include/ds41_rdma.hpp | $(BUILD)
+$(BUILD)/test_p41a_ring_wait_host: tests/test_p41a_ring_wait_host.cpp include/ds41_gpu_direct_ring.hpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test-host: $(BUILD)/test_p41a_wait_crusher_host
+test-host: $(BUILD)/test_p41a_ring_wait_host
 $(BUILD)/test_p41d_tree_120_host: tests/test_p41d_tree_120_host.cpp tests/p41_trc2.hpp include/ds41_c1_decode.hpp include/ds41_c1_dinkelbach.hpp include/ds41_ytree_markov.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_dspark_diet_p20a.hpp include/ds41_res16_adapter_p19e.hpp include/ds41_ytree_cont_p28a.hpp include/ds41_top16_bayes_weights.hpp include/ds41_sampler.hpp include/ds41_block_verify.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -435,7 +435,7 @@ test-host: $(BUILD)/test_p38a_decode_ar_wo_host $(BUILD)/test_p37b_prefill_17k_h
 test-host: $(BUILD)/test_p35a_c1_ttft_nonmoe_host $(BUILD)/test_p35b_prefill_xray_host
 test-host: $(BUILD)/test_p34a_c1_decode_host $(BUILD)/test_p34b_prefill_host
 test-host: $(BUILD)/test_p32a_dsbody_host $(BUILD)/test_p32c_packed_only_kv_host $(BUILD)/test_p33b_b2_adapter_host $(BUILD)/test_p33c_dual_mb_w2_host $(BUILD)/test_p33d_longctx_shared_idx_host
-test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host $(BUILD)/test_engram_hot_cache $(BUILD)/test_glp_and_embed_host $(BUILD)/test_startup_agree_host $(BUILD)/test_spec_oracle_host $(BUILD)/test_kv_database_host $(BUILD)/test_l20_pruner_host $(BUILD)/test_roce_bf16ag_exact $(BUILD)/test_pass5c_spec_and_park $(BUILD)/test_gpu_direct_ring_host $(BUILD)/test_pass6a_direct_graph_host $(BUILD)/test_sp_prefill_exact_host $(BUILD)/test_block_verify_exact $(BUILD)/test_pass10c_batch_prefill_host $(BUILD)/test_pass11a_prefill_sam_host $(BUILD)/test_swa_cone_host $(BUILD)/test_spec_fork_exact $(BUILD)/test_kv_nvme_l2_host $(BUILD)/test_spec_memory_host $(BUILD)/test_z2b_mxfp8_host $(BUILD)/test_prefill_pingpong_host $(BUILD)/test_fp4_e2m1_midpoints_host $(BUILD)/test_c1_dinkelbach_host $(BUILD)/test_stochastic_sam_host $(BUILD)/test_cdfp16_rs_host $(BUILD)/test_tage_ras_host $(BUILD)/test_hfd_fastweights_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_cdfp16_roce_wire_host $(BUILD)/test_ot_fork_and_smdp_host $(BUILD)/test_kp_draft_host $(BUILD)/test_pb_cert_bv_host $(BUILD)/test_p15o_miagems_host $(BUILD)/test_wormhole_roce_host $(BUILD)/test_cyclic4_ced_host $(BUILD)/test_causal_refiner_host $(BUILD)/test_p15r_straggler_sync_host $(BUILD)/test_p16b_w2_host $(BUILD)/test_p15s_wave1_clairvoyant_host $(BUILD)/test_p16f_lpt_moe_host $(BUILD)/test_p16e_indexer_host $(BUILD)/test_p16g_asym_bayes_host $(BUILD)/test_p16i_tma_policy_host $(BUILD)/test_p16l_direct_mr_cdfp16_host $(BUILD)/test_p16j_decode_latency_host $(BUILD)/test_p16n_f2_tree_host $(BUILD)/test_p16h_ced_host $(BUILD)/test_p17h_multiuser_host $(BUILD)/test_p17g_attn_swa_host $(BUILD)/test_p17e_binv_roush_host $(BUILD)/test_p17b_mhc_host $(BUILD)/test_p18a_oddm_host $(BUILD)/test_p17c_cert_head_host $(BUILD)/test_p17f_dspark_host $(BUILD)/test_p17d_direct_mr_lpt_host $(BUILD)/test_p18b_ced_engram_hybrid_host $(BUILD)/test_p19d_sparse_ot_fork_host $(BUILD)/test_p17i_graph_snap_host $(BUILD)/test_p19a_pbcert_reqstate_host $(BUILD)/test_p19c_propcal_qmix_host $(BUILD)/test_p18c_moe_tma_policy_host $(BUILD)/test_p18d_policy_host $(BUILD)/test_p19e_res16_adapter_host $(BUILD)/test_p18e_ced_engram_host $(BUILD)/test_p20c_c16_cliff_host $(BUILD)/test_p20a_dspark_diet_host $(BUILD)/test_p21a_mode4_w2_agb_host $(BUILD)/test_p21b_prefill_mhc_host $(BUILD)/test_p20bd_l2pf_router_host $(BUILD)/test_p22a_pf4k_odd_host $(BUILD)/test_p23a_tree_trc2_r16b_host $(BUILD)/test_p23b_toprace_wpr2_host $(BUILD)/test_p24a_w2_crusher_host $(BUILD)/test_p24b_ced_crusher_host $(BUILD)/test_p24c_prefill_opt_host $(BUILD)/test_p24d_w1w3_engram_host $(BUILD)/test_p25b_oco_sam_hfd_host $(BUILD)/test_p26c_trc2_microcal_host $(BUILD)/test_p27a_moe_tetris_host $(BUILD)/test_p27c_decode_host $(BUILD)/test_p27d_predraft_ctrl_host $(BUILD)/test_p28a_ytree_cont_host $(BUILD)/test_p28b_corpus_suffix_host $(BUILD)/test_p29_p0fix_longctx_host $(BUILD)/test_p29d_parallel_rsag_host $(BUILD)/test_p29e_joint_survival_host $(BUILD)/test_p30a_split_overlap_qgrp_host $(BUILD)/test_p30b_rescue_zerounpack_host $(BUILD)/test_p30c_sm121a_host $(BUILD)/test_p31a_c4c16_draft_graph_host $(BUILD)/libds41_mock.$(SHLIB_EXT)
+test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host $(BUILD)/test_engram_hot_cache $(BUILD)/test_glp_and_embed_host $(BUILD)/test_startup_agree_host $(BUILD)/test_spec_oracle_host $(BUILD)/test_kv_database_host $(BUILD)/test_l20_pruner_host $(BUILD)/test_roce_bf16ag_exact $(BUILD)/test_pass5c_spec_and_park $(BUILD)/test_gpu_direct_ring_host $(BUILD)/test_pass6a_direct_graph_host $(BUILD)/test_sp_prefill_exact_host $(BUILD)/test_block_verify_exact $(BUILD)/test_pass10c_batch_prefill_host $(BUILD)/test_pass11a_prefill_sam_host $(BUILD)/test_swa_cone_host $(BUILD)/test_spec_fork_exact $(BUILD)/test_kv_nvme_l2_host $(BUILD)/test_spec_memory_host $(BUILD)/test_z2b_mxfp8_host $(BUILD)/test_prefill_pingpong_host $(BUILD)/test_fp4_e2m1_midpoints_host $(BUILD)/test_c1_dinkelbach_host $(BUILD)/test_stochastic_sam_host $(BUILD)/test_cdfp16_rs_host $(BUILD)/test_tage_ras_host $(BUILD)/test_hfd_fastweights_host $(BUILD)/test_cqsp64_enc_host $(BUILD)/test_cdfp16_roce_wire_host $(BUILD)/test_ot_fork_and_smdp_host $(BUILD)/test_kp_draft_host $(BUILD)/test_pb_cert_bv_host $(BUILD)/test_p15o_miagems_host $(BUILD)/test_wormhole_roce_host $(BUILD)/test_cyclic4_ced_host $(BUILD)/test_causal_refiner_host $(BUILD)/test_p15r_straggler_sync_host $(BUILD)/test_p16b_w2_host $(BUILD)/test_p15s_wave1_clairvoyant_host $(BUILD)/test_p16f_lpt_moe_host $(BUILD)/test_p16e_indexer_host $(BUILD)/test_p16g_asym_bayes_host $(BUILD)/test_p16i_tma_policy_host $(BUILD)/test_p16l_direct_mr_cdfp16_host $(BUILD)/test_p16j_decode_latency_host $(BUILD)/test_p16n_f2_tree_host $(BUILD)/test_p16h_ced_host $(BUILD)/test_p17h_multiuser_host $(BUILD)/test_p17g_attn_swa_host $(BUILD)/test_p17e_binv_roush_host $(BUILD)/test_p17b_mhc_host $(BUILD)/test_p18a_oddm_host $(BUILD)/test_p17c_cert_head_host $(BUILD)/test_p17f_dspark_host $(BUILD)/test_p17d_direct_mr_lpt_host $(BUILD)/test_p18b_ced_engram_hybrid_host $(BUILD)/test_p19d_sparse_ot_fork_host $(BUILD)/test_p17i_graph_snap_host $(BUILD)/test_p19a_pbcert_reqstate_host $(BUILD)/test_p19c_propcal_qmix_host $(BUILD)/test_p18c_moe_tma_policy_host $(BUILD)/test_p18d_policy_host $(BUILD)/test_p19e_res16_adapter_host $(BUILD)/test_p18e_ced_engram_host $(BUILD)/test_p20c_c16_cliff_host $(BUILD)/test_p20a_dspark_diet_host $(BUILD)/test_p21a_mode4_w2_agb_host $(BUILD)/test_p21b_prefill_mhc_host $(BUILD)/test_p20bd_l2pf_router_host $(BUILD)/test_p22a_pf4k_odd_host $(BUILD)/test_p23a_tree_trc2_r16b_host $(BUILD)/test_p23b_toprace_wpr2_host $(BUILD)/test_p24a_w2_prefill_host $(BUILD)/test_p24b_ced_tail_host $(BUILD)/test_p24c_prefill_opt_host $(BUILD)/test_p24d_w1w3_engram_host $(BUILD)/test_p25b_oco_sam_hfd_host $(BUILD)/test_p26c_trc2_microcal_host $(BUILD)/test_p27a_moe_tetris_host $(BUILD)/test_p27c_decode_host $(BUILD)/test_p27d_predraft_ctrl_host $(BUILD)/test_p28a_ytree_cont_host $(BUILD)/test_p28b_corpus_suffix_host $(BUILD)/test_p29_p0fix_longctx_host $(BUILD)/test_p29d_parallel_rsag_host $(BUILD)/test_p29e_joint_survival_host $(BUILD)/test_p30a_split_overlap_qgrp_host $(BUILD)/test_p30b_rescue_zerounpack_host $(BUILD)/test_p30c_sm121a_host $(BUILD)/test_p31a_c4c16_draft_graph_host $(BUILD)/libds41_mock.$(SHLIB_EXT)
 	./$(BUILD)/test_p42f_shortlist_cdfp16_host
 	./$(BUILD)/test_core
 	./$(BUILD)/test_pack
@@ -511,8 +511,8 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p22a_pf4k_odd_host
 	./$(BUILD)/test_p23a_tree_trc2_r16b_host
 	./$(BUILD)/test_p23b_toprace_wpr2_host
-	./$(BUILD)/test_p24a_w2_crusher_host
-	./$(BUILD)/test_p24b_ced_crusher_host
+	./$(BUILD)/test_p24a_w2_prefill_host
+	./$(BUILD)/test_p24b_ced_tail_host
 	./$(BUILD)/test_p24c_prefill_opt_host
 	./$(BUILD)/test_p25b_oco_sam_hfd_host
 	./$(BUILD)/test_p24d_w1w3_engram_host
@@ -556,7 +556,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p41b_dense_gemv_host
 	./$(BUILD)/test_p41e_dspark_lmhead_host
 	./$(BUILD)/test_p41f_attn_router_host
-	./$(BUILD)/test_p41a_wait_crusher_host
+	./$(BUILD)/test_p41a_ring_wait_host
 	./$(BUILD)/test_p41d_tree_120_host
 	./$(BUILD)/test_p41i_moe_cut_host
 	./$(BUILD)/test_p41c_gpu_pipeline_host
@@ -640,6 +640,9 @@ LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pac
 $(BUILD)/%.o: src/%.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
 
+$(BUILD)/ds41_tp4_runtime.o: $(wildcard src/runtime/*.cuh)
+$(BUILD)/ds41_engine.o: $(wildcard src/engine/*.cuh)
+
 $(BUILD)/%.o: src/%.cpp $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
 
@@ -670,10 +673,10 @@ test-p33d-gpu: $(BUILD)/test_p33d_longctx_gpu
 	./$(BUILD)/test_p33d_longctx_gpu
 
 .PHONY: test-p41a-gpu
-$(BUILD)/test_p41a_wait_crusher_gpu: tests/test_p41a_wait_crusher_host.cpp tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
+$(BUILD)/test_p41a_ring_wait_gpu: tests/test_p41a_ring_wait_host.cpp tests/mhc_gpu_fixture.cuh $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -x cu -Xptxas=-v $< -o $@
 
-test-p41a-gpu: $(BUILD)/test_p41a_wait_crusher_gpu
+test-p41a-gpu: $(BUILD)/test_p41a_ring_wait_gpu
 	./$<
 
 .PHONY: test-p38a-gpu
@@ -745,7 +748,7 @@ test-p42d-gpu: $(BUILD)/test_p42d_ced_gpu
 	./$<
 
 .PHONY: test-p42d-tp4
-$(BUILD)/test_p42d_ced_tp4: tests/test_p24b_ced_crusher_gpu.cu $(LIB_CUDA_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
+$(BUILD)/test_p42d_ced_tp4: tests/test_p24b_ced_tail_gpu.cu $(LIB_CUDA_OBJS) $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler=-pthread $< $(LIB_CUDA_OBJS) -libverbs -lcuda -ldl -o $@
 
 test-p42d-tp4: $(BUILD)/test_p42d_ced_tp4

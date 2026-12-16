@@ -98,7 +98,7 @@ static void test_kv_2to1_pending_carry_rollback() {
     REQUIRE(ds41::CedKvStateMachine::reuse_exact_replay_start(200) == 72);
     REQUIRE(ds41::CedKvStateMachine::reuse_exact_replay_start(5) == 0);
 
-    // Fable review regression: sibling-branch snapshot from prior lineage_gen_id MUST throw!
+    // Audit regression: sibling-branch snapshot from prior lineage_gen_id must throw.
     auto root_snap = kv_spec.snapshot();
     kv_spec.append_token(3001, 111ULL);
     auto stale_branch_snap = kv_spec.snapshot();
@@ -140,7 +140,7 @@ static void test_skeleton_sam_baker_renaming() {
     REQUIRE(ext2.size() == 4);
     REQUIRE(ext2[0] == 11 && ext2[1] == 12 && ext2[2] == 999 && ext2[3] == 13);
 
-    // Fable rule: stop immediately on unmapped non-literal (do not emit wild unmapped token 777!)
+    // Safety rule: stop immediately on unmapped non-literal (do not emit unmapped token 777).
     std::vector<int32_t> hist_unmapped = {10, 11, 12, 801, 11, 12, 777, 13, 14};
     ds41::SkeletonSamIndex sam2(fixed_lits);
     sam2.append_tokens(hist_unmapped.data(), hist_unmapped.size());
@@ -148,7 +148,7 @@ static void test_skeleton_sam_baker_renaming() {
     auto ext_stop = sam2.extend_chain(q_unmapped, 4);
     REQUIRE(ext_stop.size() == 1 && ext_stop[0] == 12); // stopped right before unmapped 777!
 
-    // Fable Novelty: prose 2nd-branch SAM fork at first low-confidence depth (0 ms DSpark cost!)
+    // Prose 2nd-branch SAM fork at first low-confidence depth (0 ms extra DSpark cost).
     std::vector<int32_t> committed = {14, 10, 11, 12, 999};
     std::vector<int32_t> dspark_toks = {11, 12, 888, 13, 14}; // depth 2 has wrong token 888 w/ low conf!
     std::vector<float>   dspark_conf = {0.95f, 0.90f, 0.35f, 0.40f, 0.30f};
@@ -225,27 +225,27 @@ static void test_scheduler_and_ram_voter() {
     REQUIRE(a1[1].rows > a1[0].rows);
     REQUIRE(a1[2].rows > a1[3].rows);
 
-    // Fable review regression #1: hard budget cap when active streams > total_row_budget
+    // Audit regression #1: hard budget cap when active streams > total_row_budget
     auto capped = ds41::allocate_rows_confidence_auction(bids, 2);
     REQUIRE(capped.size() == 2);
     REQUIRE(capped[0].request_id == 101 && capped[0].rows == 1);
     REQUIRE(capped[1].request_id == 102 && capped[1].rows == 1);
 
-    // Fable review regression #2: Dinkelbach optimal GB10 cutoff stops low-conf stream early
+    // Audit regression #2: Dinkelbach optimal GB10 cutoff stops low-conf stream early
     std::vector<ds41::ActiveStreamBid> low_bid = {{200, 0, 0.20f, 6, 100}};
     auto low_alloc = ds41::allocate_rows_confidence_auction(low_bid, 16, 0.10);
     REQUIRE(low_alloc.size() == 1 && low_alloc[0].rows == 2); // 0.2^1=0.2>0.10 ok, 0.2^2=0.04<=0.10 stop!
     auto dink_alloc = ds41::allocate_rows_confidence_auction(low_bid, 16); // default 0.28 cutoff -> 1 row!
     REQUIRE(dink_alloc.size() == 1 && dink_alloc[0].rows == 1);
 
-    // Breakthrough #1: Dinkelbach C1 adaptive-K controller + K=0 high-entropy skip
+    // Dinkelbach C1 adaptive-K controller + K=0 high-entropy skip
     float prose_surv[5] = {0.72f, 0.51f, 0.36f, 0.24f, 0.15f};
     auto d1 = ds41::dinkelbach_select_c1_rows(prose_surv, 5, 0.090, 1.5f, false);
     REQUIRE(!d1.skip_dspark && d1.verify_rows == 4); // cuts off at j=3 (0.24 <= 0.288)!
     auto d_skip = ds41::dinkelbach_select_c1_rows(prose_surv, 5, 0.090, 5.2f, false);
     REQUIRE(d_skip.skip_dspark && d_skip.verify_rows == 1); // high entropy -> skip DSpark (-2.95ms)!
 
-    // Breakthrough #4 & #5: Target-Logit Recycler + Strictly-Causal CED L20 Pruning
+    // Target-Logit Recycler + Strictly-Causal CED L20 Pruning
     ds41::TargetLogitRecycler rec(1024);
     rec.record(100, 200, 300, 0.62f, 301, 0.31f);
     ds41::TargetLogitRecycler::Hint h;
@@ -253,7 +253,7 @@ static void test_scheduler_and_ram_voter() {
     float l20_causal[6] = {1.0f, 0.85f, 0.55f, 0.10f, 0.05f, 0.02f};
     REQUIRE(ds41::ced_l20_strictly_causal_keep_rows(l20_causal, 6, 0.090, 1.55) == 3); // drops rows 3..5 before L20..39!
 
-    // Fable review regression #3: traffic-invariant interleaved prefill
+    // Audit regression #3: traffic-invariant interleaved prefill
     // Turn 1: short prompts get dedicated micro-turn (do not alter long prompt's chunk boundary!)
     std::vector<ds41::PrefillQueueItem> pq = {
         {1, 32768, 32768},
@@ -280,7 +280,7 @@ static void test_scheduler_and_ram_voter() {
 }
 
 static void test_cpu_ref_0ulp_wide_eq_narrow_and_scale_hybrid() {
-    // 0. Fable review regression: UE8M0 exp_byte == 0 MUST decode to 2^-127 (NOT 0.0!)
+    // 0. Audit regression: UE8M0 exp_byte == 0 MUST decode to 2^-127 (NOT 0.0!)
     REQUIRE(ds41::ref::decode_ue8m0(0u) == std::ldexp(1.0f, -127));
     REQUIRE(ds41::ref::decode_ue8m0(127u) == 1.0f);
     REQUIRE(ds41::ref::decode_ue8m0(255u) == 0.0f);
@@ -441,7 +441,7 @@ static void test_r3_markov_tree_ngram_and_byte_priced_market() {
     float b99 = nbias.draft_logit_bias(10, 20, 99);
     REQUIRE(b30 > b40 && b40 > 0.0f && b99 == 0.0f);
 
-    // 3. Fable #3: Byte-Priced Speculative Row Market (C1 + Global C16)
+    // 3. Byte-Priced Speculative Row Market (C1 + Global C16)
     int k_uncertain = BytePricedRowMarket::optimal_c1_draft_len({0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f});
     int k_confident = BytePricedRowMarket::optimal_c1_draft_len({0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f});
     REQUIRE(k_uncertain >= 1 && k_uncertain <= 4 && k_confident == 6);
@@ -454,7 +454,7 @@ static void test_r3_markov_tree_ngram_and_byte_priced_market() {
     auto alloc = BytePricedRowMarket::allocate_batch_drafts(batch_p, 8);
     REQUIRE(alloc[0] > alloc[1] && alloc[0] == 4);
 
-    // 4. Astra #3-1: 12 KiB (256-row, 16-row API compatible) In-Flight Router-Driven Branch Discontinuation
+    // 4. Audit #3-1: 12 KiB (256-row, 16-row API compatible) In-Flight Router-Driven Branch Discontinuation
     RouterBranchDiscontinuer rbd;
     int32_t root_e[6] = {1, 2, 3, 4, 5, 6};
     int32_t free_b[6] = {1, 2, 3, 4, 5, 6};    // shares ALL experts -> dU = 0 (FREE!)
@@ -469,7 +469,7 @@ static void test_r3_markov_tree_ngram_and_byte_priced_market() {
     REQUIRE(!rbd.should_keep_branch(1u << 2, 0.20f, 40));     // 6 cold experts (4.48 ms) vs 0.20 tok -> prune!
     REQUIRE(rbd.should_keep_branch(1u << 2, 0.90f, 40));      // high yield -> keep!
 
-    // 5. Astra P1-15: Cross-request KV snapshot MUST be rejected even at identical lineage_gen_id!
+    // 5. Audit P1-15: Cross-request KV snapshot MUST be rejected even at identical lineage_gen_id!
     CedKvStateMachine kv_a, kv_b;
     kv_a.append_token(10, 111);
     kv_b.append_token(20, 222);
@@ -478,7 +478,7 @@ static void test_r3_markov_tree_ngram_and_byte_priced_market() {
     try { kv_b.rollback(snap_a); } catch (const std::runtime_error&) { cross_rejected = true; }
     REQUIRE(cross_rejected);
 
-    // 6. Astra #3-5: 256-row multi-occurrence CopyPredictionDrafter
+    // 6. Audit #3-5: 256-row multi-occurrence CopyPredictionDrafter
     CopyPredictionDrafter copy256;
     std::vector<int32_t> big(400);
     for (int i = 0; i < 400; ++i) big[i] = 5000 + i;
@@ -609,7 +609,7 @@ static void test_v050_censored_tracker_cast_tree_and_clean_prefix_pass2() {
                 tree.selected.size(), cands.size());
 }
 
-static void test_astra63_spec_p1_and_256row_regressions() {
+static void test_audit_spec_p1_and_256row_regressions() {
     using namespace ds41;
     const float kNan = std::numeric_limits<float>::quiet_NaN();
     const float kInf = std::numeric_limits<float>::infinity();
@@ -777,7 +777,7 @@ static void test_astra63_spec_p1_and_256row_regressions() {
         REQUIRE(!r_lbad.valid && !r_lneg.valid);
     }
 
-    // Astra #A Bonus: RouterBranchDiscontinuer 256-row bitmask (exact 12 KiB)
+    // RouterBranchDiscontinuer 256-row bitmask (exact 12 KiB)
     {
         static_assert(sizeof(RouterBranchDiscontinuer::exp_row_mask) == 12288);
         RouterBranchDiscontinuer rbd;
@@ -808,7 +808,7 @@ static void test_astra63_spec_p1_and_256row_regressions() {
         REQUIRE(!rbd.should_keep_branch(m255, kNan, 40));     // NaN yield fails closed!
     }
 
-    std::printf("[PASS] test_astra63_spec_p1_and_256row_regressions (P1-03..P1-07 + 256-row 12KiB mask!)\n");
+    std::printf("[PASS] test_audit_spec_p1_and_256row_regressions (P1-03..P1-07 + 256-row 12KiB mask!)\n");
 }
 
 static void test_pass11d_recalibrated_curve_expert_union_and_ew_market() {
@@ -862,7 +862,7 @@ static void test_pass11d_recalibrated_curve_expert_union_and_ew_market() {
     // Exact E[N] = 1 + sum_{j=1}^K E[w_j] (~3.63 for C1 prose)
     REQUIRE(std::fabs(est.expected_tokens(5) - 3.63f) < 0.12f);
 
-    // Right-censoring safety: shallow (1, 1) accepted observations never crush deeper depths!
+    // Right-censoring safety: shallow (1, 1) accepted observations never suppress deeper depths.
     BlockVerifySurvivalEstimator est_cens(0.90f, 1.0f, 0.80f);
     for (int step = 0; step < 25; ++step) {
         REQUIRE(est_cens.observe_accepted(1, 1));
@@ -1912,7 +1912,7 @@ int main() {
     test_coupled_gumbel_mlp_and_copy_prediction();
     test_r3_markov_tree_ngram_and_byte_priced_market();
     test_v050_censored_tracker_cast_tree_and_clean_prefix_pass2();
-    test_astra63_spec_p1_and_256row_regressions();
+    test_audit_spec_p1_and_256row_regressions();
     test_pass11d_recalibrated_curve_expert_union_and_ew_market();
     test_pass11d_stochastic_sam_point_mass_exact_tv();
     test_pass12j_conf_gate_draft_already_paid_no_sunk_cost_hurdle();

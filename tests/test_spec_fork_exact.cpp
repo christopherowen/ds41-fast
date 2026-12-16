@@ -19,7 +19,7 @@
 //     (y0,y1), and cross-step y3) & realistic prose net tok/s benchmark
 //     (KL in [0.25, 0.45], p_top1 ~= 0.45, p_top2 ~= 0.30, K=5, 30.0 ms/step
 //      baseline, +0.7 ms 1-row fork, +1.3 ms 2-row fork).
-//  5. OnlineProposalScaleController (Astra P1-4) proof: 8-byte POD staging,
+//  5. OnlineProposalScaleController (audit P1-4) proof: 8-byte POD staging,
 //     ZERO extra CUDA graph variants, bit-identical 4-rank broadcast, strict
 //     causality / zero lookahead bias, E[tok/step] recovery from miscalibrated
 //     (base_scale, mk_scale), and online chi-squared lossless proof (p > 0.05).
@@ -1217,7 +1217,7 @@ static void test_500k_mc_chi2_and_prose_benchmark() {
 }
 
 // ============================================================================
-// Test 5: OnlineProposalScaleController (Astra P1-4) — Strict Causality,
+// Test 5: OnlineProposalScaleController (audit P1-4) — Strict Causality,
 //   Zero Extra CUDA Graph Variants, 0-ULP TP4 Broadcast, E[tok/step] Recovery
 //   & Online Chi-Squared Lossless Proof!
 // ============================================================================
@@ -1476,7 +1476,7 @@ static void test_online_proposal_scale_controller() {
 
         std::printf(
             "[PASS] test_online_proposal_scale_controller "
-            "(Astra P1-4: 8B POD, graph_variants=%u, h2d_copies=%llu/1200, "
+            "(audit P1-4: 8B POD, graph_variants=%u, h2d_copies=%llu/1200, "
             "scales (0.72,1.45)->(%.3f,%.3f) vs opt (1.25,0.65), "
             "E[tok/step] %.3f->%.3f (+%.3f), online+fork chi2 p=%.3f)\n",
             ctrl.cuda_graph_variant_count(),

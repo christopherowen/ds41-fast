@@ -4,8 +4,8 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.0** (2026-12-16) ·
-[Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
+**Current version · v0.7.1** (2026-12-16) ·
+[Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
 
@@ -14,7 +14,7 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 - **15,713 tok/s** cold prompt processing at 64K (**15,690 tok/s** at 128K, **15,277 tok/s** at 256K, **14,814 tok/s** at 16K, **13,547 tok/s** at 8K)
 - **100% lossless** original `DeepSeek-V4.1-Flash-1214` weights — lossless speculative decoding (`BINV=1`), byte-identical determinism under load, **1,533.2 (Grade A · 98.4%)** `RealMark` quick, **71/75** `qeval`
 - **1M tokens** of context per request, backed by a **20,971,520-token** shared lossless KV pool, **64** concurrent slots, and **8 GiB/rank** Engram cache (4.68–5.25 GiB free RAM per node post-peak)
-- **OpenAI & Anthropic APIs** (`/v1/chat/completions` and `/v1/messages`, including Claude Code `/v1/messages?beta=true`) with streaming, thinking control, and tool calling
+- **OpenAI & Anthropic APIs** (`/v1/chat/completions` and `/v1/messages`, including Claude Code `/v1/messages?beta=true`) with live incremental SSE streaming for thinking, prose, and tool-call arguments, thinking control, and tool calling
 - **Opt-in [native Vision](docs/vision.md)** (`--vision`) and **[Weightless GLP steering](docs/glp.md)** (`--glp`) — no repacking from v0.6.0, and zero overhead while off (the default). Needs a **200G RoCE switch**; a [switchless ring](docs/switchless-ring.md) is still planned and community-guided
 
 ## 📊 Performance

@@ -5,9 +5,9 @@
 namespace ds41::cuda {
 
 // ============================================================================
-// ds41_comm_direct4.cu — Safe Direct-4 RoCE Mesh Collectives
+// ds41_comm_direct4.cu — Safe Direct-4 RoCE Mesh Collectives (audit-verified)
 //
-// Safety invariants:
+// Audit fixes applied:
 //  1. Split into TWO sequential kernels on the same CUDA stream (graph-safe!):
 //       Kernel 1 (`ds41_direct4_publish_and_wait_kernel<<<1, 1>>>`):
 //         - Increments device-resident `ctrl->step_seq` (NEVER a frozen by-value arg!)

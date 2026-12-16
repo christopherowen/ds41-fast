@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_l20_pruner_host.cpp — Host Kill-Gate & Unit Tests for Fable #B-3
+// tests/test_l20_pruner_host.cpp — Host Kill-Gate & Unit Tests for L20 Draft Pruner
 //                                  L20 Token-Peek Rank-64 Draft Pruner
 //
 // Build & run on macOS:
@@ -49,7 +49,7 @@ float rng_f32(uint64_t& s, float lo, float hi) noexcept {
 }
 
 // ============================================================================
-// Toy 4-Token / 3-Step Exact Model for Fable's Mandatory Kill-Gate Test
+// Toy 4-Token / 3-Step Exact Model for Mandatory Kill-Gate Test
 //   V = 4 tokens {0, 1, 2, 3}, T = 3 generated steps (4^3 = 64 output seqs).
 //   Every history node (root + 0..2 emitted tokens) has distinct:
 //     - Target logits & exact softmax distribution P_target(. | history)
@@ -229,8 +229,8 @@ struct Toy4Tok3StepModel {
 
     // Exact exhaustive probability mass enumerator over the speculative verify tree!
     // mode == 0: Full-depth verification (no L20 pruning)
-    // mode == 1: Fable #B-3 L20 Token-Peek pruning (exact!)
-    // mode == 2: NEGATIVE CONTROL (violates Fable's Theorem by forcing rejection into
+    // mode == 1: L20 Token-Peek pruning (exact)
+    // mode == 2: NEGATIVE CONTROL (violates exactness theorem by forcing rejection into
     //            residual whenever L20 drops row 1 instead of verifying x_1 on row 0!)
     void enumerate_stochastic_rec(
         const std::vector<int>& emitted, // starts with {root}, grows up to size 1 + T = 4
@@ -346,7 +346,7 @@ struct Toy4Tok3StepModel {
                 // Step 1: verify x_1 on row 0
                 const double acc1 = std::min(1.0, p1[x1] / q1[x1]);
                 if (mode == 2 && keep == 1) {
-                    // BUGGY negative control: violates Fable's Theorem by forcing rejection on prune!
+                    // Buggy negative control: violates exactness theorem by forcing rejection on prune.
                     for (int y1 = 0; y1 < V; ++y1) {
                         if (res1[y1] <= 0.0) continue;
                         auto nxt = emitted;
@@ -495,10 +495,10 @@ double compute_tvd(const std::array<double, 64>& a, const std::array<double, 64>
 }
 
 // ============================================================================
-// TEST 1: Fable's Mandatory Kill-Gate — Exhaustive 4-Token / 3-Step Distribution
+// TEST 1: Mandatory Kill-Gate — Exhaustive 4-Token / 3-Step Distribution
 //         Enumeration (TVD < 1e-12 for BOTH Greedy AND Stochastic Sampling!)
 // ============================================================================
-void test_fable_mandatory_kill_gate_exhaustive_tvd() {
+void test_mandatory_kill_gate_exhaustive_tvd() {
     Toy4Tok3StepModel model;
     const float thresholds[] = {0.15f, 0.35f, 0.65f, 0.90f};
 
@@ -530,21 +530,21 @@ void test_fable_mandatory_kill_gate_exhaustive_tvd() {
             worst_tvd_vs_full  = std::max(worst_tvd_vs_full, tvd_vs_full);
             worst_tvd_vs_exact = std::max(worst_tvd_vs_exact, tvd_vs_exact);
 
-            REQ_CHECK(tvd_vs_full < 1e-12, "Fable kill-gate: TVD(pruned, full) must be < 1e-12");
-            REQ_CHECK(tvd_vs_exact < 1e-12, "Fable kill-gate: TVD(pruned, exact) must be < 1e-12");
+            REQ_CHECK(tvd_vs_full < 1e-12, "Kill-gate: TVD(pruned, full) must be < 1e-12");
+            REQ_CHECK(tvd_vs_exact < 1e-12, "Kill-gate: TVD(pruned, exact) must be < 1e-12");
 
             if (thr == 0.15f) {
                 max_prune_rate_015 = std::max(max_prune_rate_015, pruned_mass / std::max(1e-12, step_mass));
             }
         }
 
-        // Negative control: verify biased non-Fable pruner is CAUGHT with large TVD!
+        // Negative control: verify biased pruner is caught with large TVD.
         std::array<double, 64> buggy_dist{};
         double buggy_pruned = 0.0, buggy_steps = 0.0;
         model.enumerate_stochastic_rec({root}, 1.0, /*mode=*/2, 0.50f, buggy_dist, buggy_pruned, buggy_steps);
         const double tvd_buggy = compute_tvd(buggy_dist, exact_dist);
         min_neg_ctrl_tvd = std::min(min_neg_ctrl_tvd, tvd_buggy);
-        REQ_CHECK(tvd_buggy > 1e-2, "Negative control (violating Fable's Theorem) must show TVD > 1e-2");
+        REQ_CHECK(tvd_buggy > 1e-2, "Negative control (violating exactness theorem) must show TVD > 1e-2");
     }
 
     REQ_CHECK(max_prune_rate_015 > 0.10, "Pruning at threshold=0.15 must actively prune steps (non-trivial!)");
@@ -582,7 +582,7 @@ void test_fable_mandatory_kill_gate_exhaustive_tvd() {
 
     std::printf("[KILL-GATE] Exhaustive 4-tok/3-step Stochastic TVD: worst_vs_full=%.3e worst_vs_exact=%.3e (limit 1e-12) PASS\n",
                 worst_tvd_vs_full, worst_tvd_vs_exact);
-    std::printf("[KILL-GATE] Negative-control (violated Fable Theorem) min_TVD=%.4f (>0.01) PASS\n",
+    std::printf("[KILL-GATE] Negative-control (violated exactness theorem) min_TVD=%.4f (>0.01) PASS\n",
                 min_neg_ctrl_tvd);
     std::printf("[KILL-GATE] Greedy diffs=%d | Philox Gumbel-Max diffs=%d / 2000 runs (pruned_steps=%d) PASS\n",
                 greedy_diffs, philox_diffs, philox_pruned_steps);
@@ -783,8 +783,8 @@ void test_rank64_full_scale_latency_and_footprint() {
 } // namespace
 
 int main() {
-    std::printf("=== ds41-fast Fable #B-3: L20 Token-Peek Rank-64 Draft Pruner Host Tests ===\n");
-    test_fable_mandatory_kill_gate_exhaustive_tvd();
+    std::printf("=== ds41-fast L20 Token-Peek Rank-64 Draft Pruner Host Tests ===\n");
+    test_mandatory_kill_gate_exhaustive_tvd();
     test_ridge_calibration_and_int8_fidelity();
     test_nan_and_boundary_safety();
     test_rank64_full_scale_latency_and_footprint();

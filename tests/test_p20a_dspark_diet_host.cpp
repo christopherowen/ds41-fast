@@ -5,7 +5,7 @@
 //        `DS41_DSPARK_DENSE_FP4`, `DS41_DSPARK_DIRECT_MR`) + `p19c_online_eff` guard
 //     2. Per-row symmetric INT8 Markov-256 quantizer accuracy (`cosine > 0.9999`,
 //        top-1 agreement `> 99%`, zero-row safety, strict BINV=1 determinism)
-//     3. Astra 1-AG Top-128 shortlist 4-rank rollout parity (`0-diff` vs exact
+//     3. 1-AllGather Top-128 shortlist 4-rank rollout parity (`0-diff` vs exact
 //        full-vocab greedy rollout + canonical tie-breaking + BINV=1 determinism)
 //     4. On-load FP8 -> Blackwell MXFP4 dense quantizer accuracy (`cosine > 0.995`
 //        & top-1 agreement `> 98%` on BOTH Gaussian AND heavy-tailed weights, plus

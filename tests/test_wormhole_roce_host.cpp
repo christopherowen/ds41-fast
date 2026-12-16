@@ -669,7 +669,7 @@ void test_fallback_exchange_path() {
 }
 
 // ============================================================================
-// Test 6: Codex Astra 6.3 P2 Regression — WR ID Sequence & Counter Validation
+// Test 6: Audit P2 Regression — WR ID Sequence & Counter Validation
 //   Verifies `wh_decode_wr_seq` and fail-closed poison when a completion returns
 //   a mismatched sequence number or invalid slot.
 // ============================================================================
@@ -742,7 +742,7 @@ void test_cqe_seq_validation_fail_closed() {
 
     proxy.stop();
     alloc.release();
-    std::printf("[PASS] test_cqe_seq_validation_fail_closed (Astra 6.3 P2: mismatched WR seq poisons fail-closed)\n");
+    std::printf("[PASS] test_cqe_seq_validation_fail_closed (audit P2: mismatched WR seq poisons fail-closed)\n");
 }
 
 } // namespace

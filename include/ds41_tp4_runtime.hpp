@@ -1609,7 +1609,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 15G: Stage calibrated `(base_scale, mk_scale)` into the 8-byte device POD
+    // Pass 15G (audit P1-4): Stage calibrated `(base_scale, mk_scale)` into the 8-byte device POD
     // (`d_proposal_scales_`), skipping H2D when unchanged and using 0 extra CUDA graph variants!
     bool set_proposal_scales(
         float base_scale,
@@ -1804,7 +1804,7 @@ public:
         uint64_t seed              = 0;    // per-step independent Philox seed
         uint64_t base_pos          = 0;    // sequence position of first drafted token X_0
         float    target_temp       = 1.0f; // target temperature T > 0
-        double   draft_temp        = 1.0;  // effective draft temperature T * gcouple > 0 (Pass 14D FP64 exact)
+        double   draft_temp        = 1.0;  // effective draft temperature T * gcouple > 0 (Pass 14D audit P0-5 FP64 exact)
         int32_t  draft_tokens[kMaxSpecK]{};
         // Pass 15M: Per-depth Stochastic SAM proposal spec (100% lossless TVD = 0):
         //   sam_kind[j]: 0 = PureNeural, 1 = Mixture ((1-alpha)*q_DSpark + alpha*1[v==sam_tok]), 2 = PointMass (1[v==sam_tok])
@@ -1843,7 +1843,7 @@ public:
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
     // Pass 15S: Ensure tiny scratch buffers for L2-resident Rank-256 INT8 SVD drafter head.
     bool ensure_dspark_svd_scratch(int min_rows, int rank_svd, int rescore_k, std::string* err_out = nullptr);
-    // Pass 20A: DSpark Diet — L2-resident INT8 Markov-256 head, 1-AG shortlist scratch,
+    // Pass 20A: DSpark Diet — L2-resident INT8 Markov-256 head, 1-AllGather shortlist scratch,
     // and on-load Blackwell MXFP4 quantization of DSpark's own 3-layer body dense weights + main_proj.
     bool ensure_dspark_mk_int8_head(const DenseTensorView& eff_mk_head, int V_local, int vocab_off,
                                     std::string* err_out = nullptr);
@@ -2582,7 +2582,7 @@ private:
     int              dspark_mk_i8_v_local_  = 0;
     int              dspark_mk_i8_d_mk_     = 0;
     int              dspark_mk_i8_head_off_ = 0;
-    // Pass 20A Opt 1 Bonus: 1-AG Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
+    // Pass 20A Opt 1: 1-AllGather Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
     void*            d_dspark_sl_local_     = nullptr; // [cap_k * 128] ShortlistCandI8
     void*            d_dspark_sl_gather_    = nullptr; // [kWorldSize * cap_k * 128] ShortlistCandI8
     bool             gumbel_1ag_ready_      = false;
@@ -2687,7 +2687,7 @@ private:
     int32_t*         d_dspark_dedup_ids_    = nullptr; // [max_slots + 1]
     int32_t*         h_dspark_dedup_ids_    = nullptr; // pinned [max_slots + 1]
     __nv_bfloat16*   dspark_conf_x_pre_ptr_ = nullptr; // alias to d_o_local_ (P15D) or d_h4_b_ (legacy)
-    // Pass 15G: 8-byte device POD for online proposal scale calibration (0 extra graphs)
+    // Pass 15G (audit P1-4): 8-byte device POD for online proposal scale calibration (0 extra graphs!)
     void*            d_proposal_scales_     = nullptr; // DeviceProposalScales (8 bytes)
     bool             proposal_scales_dynamic_ = false;
     float            proposal_base_scale_   = 1.0f;

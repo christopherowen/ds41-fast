@@ -1,7 +1,6 @@
 // ============================================================================
-// tests/test_spec_oracle_host.cpp — Portable Host Unit Test for
-//                                    Zero-Training Lossless Speculative Oracles
-//                                    (ds41_spec_oracle.hpp)
+// tests/test_spec_oracle_host.cpp — Portable Host Unit Test for Speculative
+//                                   Oracle Components (ds41_spec_oracle.hpp)
 //
 // Build & run on macOS:
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -DNDEBUG -Iinclude tests/test_spec_oracle_host.cpp -o build/test_spec_oracle_host && ./build/test_spec_oracle_host
@@ -47,7 +46,7 @@ float test_rng_uniform_sym(uint64_t& state) noexcept {
     return static_cast<float>(2.0 * d - 1.0);                             // [-1, 1)
 }
 
-void test_oracle_b1_arm0_safety_and_selection() {
+void test_b1_oracle_arm0_safety_and_selection() {
     using Oracle = ds41::CounterfactualAcceptanceOracle;
 
     REQ_CHECK(sizeof(Oracle) <= 4096, "CounterfactualAcceptanceOracle state must be <= 4 KiB");
@@ -178,7 +177,7 @@ void test_oracle_b1_arm0_safety_and_selection() {
               "Margin (+2%) below hysteresis (+5%) must keep stock arm 0");
 
     // ------------------------------------------------------------------------
-    // Scenario D: Online sigma_eps calibration for #B-2.
+    // Scenario D: Online sigma_eps calibration for post-Gumbel margin confidence.
     // ------------------------------------------------------------------------
     Oracle sigma_hi_oracle(cfg);
     const float sigma_start = sigma_hi_oracle.sigma_eps(0);
@@ -232,7 +231,7 @@ void test_oracle_b1_arm0_safety_and_selection() {
     REQ_CHECK(oracle.sigma_eps(0) == sig_before, "Rejected inputs must not mutate sigma_eps");
 }
 
-void test_oracle_b2_post_gumbel_margin_confidence() {
+void test_b2_post_gumbel_margin_confidence() {
     const float p_zero = ds41::post_gumbel_margin_confidence(2.5f, 2.5f, 1.0f);
     REQ_CHECK(std::fabs(p_zero - 0.5f) < 1e-6f, "delta_g = 0 must map to exactly 0.5");
 
@@ -281,7 +280,7 @@ void test_oracle_b2_post_gumbel_margin_confidence() {
     REQ_CHECK(ds41::post_gumbel_margin_confidence(3.0f, 0.0f, pinf) == 0.0f, "sigma_eps=+Inf -> 0.0f");
 }
 
-void test_oracle_b4_srp_fuzzy_copy_index() {
+void test_b4_srp_fuzzy_copy_index() {
     using Index = ds41::SrpFuzzyCopyIndex;
 
     REQ_CHECK(sizeof(ds41::SrpSignature256) == 32u, "SrpSignature256 must be 32 bytes");
@@ -438,7 +437,7 @@ void test_oracle_b4_srp_fuzzy_copy_index() {
     }
 }
 
-void test_oracle_b5_ced_forced_token_half_depth_eligible() {
+void test_b5_ced_forced_token_half_depth_eligible() {
     // Compile-time constexpr verification.
     static_assert(ds41::ced_forced_token_half_depth_eligible(true, true, true, false),
                   "Strict grammar + cur forced + next forced + !needs_full_logits must be eligible");
@@ -494,10 +493,10 @@ void bench_oracle_step_latency() {
 } // namespace
 
 int main() {
-    test_oracle_b1_arm0_safety_and_selection();
-    test_oracle_b2_post_gumbel_margin_confidence();
-    test_oracle_b4_srp_fuzzy_copy_index();
-    test_oracle_b5_ced_forced_token_half_depth_eligible();
+    test_b1_oracle_arm0_safety_and_selection();
+    test_b2_post_gumbel_margin_confidence();
+    test_b4_srp_fuzzy_copy_index();
+    test_b5_ced_forced_token_half_depth_eligible();
     bench_oracle_step_latency();
 
     if (g_failures == 0) {

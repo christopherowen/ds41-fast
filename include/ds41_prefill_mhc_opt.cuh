@@ -98,7 +98,7 @@ inline int ds41_mhc_p13e_grid(int M, int sm_count = 48, int write_x_norm = 1) {
 // 1. Pass 13E Super-Fused Prefill mHC Kernel (`M_TILE=16`, 128T, 2 CTAs/SM):
 //    - FP32 Knuth TwoSum `(hi, lo)` flushed ONCE per d_blk -> eliminates GB10's
 //      1/64-rate FP64 pipe bottleneck (40x fewer FP64 ops!) while preserving
-//      0-ULP exact parity (including high-dynamic-range inputs).
+//      0-ULP exact parity (including audit P0-6 high-dynamic-range witness).
 //    - Vectorized range check across 4 pairs per stream (4 checks/d_blk instead
 //      of 40!) with exact FP64 fallback for extreme BF16 exponents (<2^-62 or >=2^64).
 //    - Persistent grid support + L2-pinned `out_x_norm` scratch reuse when

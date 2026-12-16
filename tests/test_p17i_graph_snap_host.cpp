@@ -531,7 +531,7 @@ void test_end_to_end_graph_coverage_c2_to_c16() {
         REQUIRE(on.eager_pct <= 2.0);
         REQUIRE(on.hit_pct >= 85.0);
         REQUIRE(on.skew_pct < 4.5);
-        // C4/C8/C16 MUST crush eager fallbacks & improve aggregate throughput!
+        // C4/C8/C16 must minimize eager fallbacks and improve aggregate throughput.
         if (C >= 4) {
             REQUIRE(on.eager_pct < off.eager_pct * 0.10 + 0.5);
             REQUIRE(on.agg_tok_s > off.agg_tok_s);

@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w1w3_p16a.cuh — Pass 16A Moonshot-3 Lossless (0-ULP)
+// include/ds41_prefill_w1w3_p16a.cuh — Pass 16A Lossless (0-ULP)
 //   3-Stage 90.9 KiB SMEM Expert-Local Prefill MoE W1W3 Kernel
 //   + Partitioned [A | B] CSR Kernels for Hybrid 16K W1W3 / Split 8K+8K W2
 //   (Blackwell GB10 sm_121a)

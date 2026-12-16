@@ -147,7 +147,7 @@ inline uint64_t startup_agreement_digest_u64(const StartupAgreement& a) noexcept
 // `DS41_W2_L2_BUDGET_MIB`, `DS41_ENGRAM_PRIO_L1`, `DS41_DRAFT_DYN`, `DS41_DRAFT_MAX`,
 // `DS41_BATCH_INVARIANT_EXACT`, `DS41_SP_WO_A2A`, `DS41_SP_MIN_M`,
 // `DS41_DECODE_RSAG_MIN_BYTES`, and `proto_rev`) so any cross-rank env or binary mismatch
-// fails closed at cluster boot (Pass 7A+8B+13+14D).
+// fails closed at cluster boot (audit Pass 7A+8B+13+14D).
 inline uint64_t startup_runtime_config_digest_u64(
     bool shard_engram_wkv,
     bool shard_qkv,

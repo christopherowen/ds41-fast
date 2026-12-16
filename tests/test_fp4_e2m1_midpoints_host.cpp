@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_fp4_e2m1_midpoints_host.cpp — Astra P0-8 Host Unit Test
+// tests/test_fp4_e2m1_midpoints_host.cpp — Audit P0-8 Host Unit Test
 //
 // Verifies IEEE round-to-nearest-even FP4 E2M1 quantization across ALL 7
 // midpoints (both + and -), 1-ULP neighbors above/below each midpoint, all 16

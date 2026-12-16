@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_cyclic4_ced.cuh — Pass 15M Gamechanger #4 & #5B:
+// include/ds41_prefill_cyclic4_ced.cuh — Pass 15M (#4 & #5B):
 //   1. Cyclic-4 SP (`owner(m) = m & 3`, local index `m >> 2`) Exact 0-Byte
 //      Per-Layer CED Trim for L20..L39 (`DS41_CED_CYCLIC4_SP=1` default)
 //   2. Block-SP -> Cyclic-4 SP 1-Shot A2A Entry & Cyclic-4 Exit Helpers
@@ -147,7 +147,7 @@ struct BlockToCyclic4Plan {
 };
 
 // ============================================================================
-// 2. Zero-Host Inline `win_prev` Exact Formula (Gamechanger #5B)
+// 2. Zero-Host Inline `win_prev` Exact Formula (#5B)
 //    For any contiguous single-slot batch (`slot[m] == slot[0]`,
 //    `pos[m] == chunk_p0 + m`, no active fork):
 //      win_start = max(0, pos - 127)

@@ -1,7 +1,7 @@
 // ============================================================================
 // tests/test_p16h_ced_gpu.cu — Pass 16H GB10 (sm_121a) 0-ULP Bit-Exact Parity
 //   & Real 384-Expert Cold-L2 Silicon Benchmark for ALL CED L20..L39 + Short-M
-//   Tail Crusher Optimizations:
+//   Tail Optimizations:
 //     1. Cyclic-4 Direct-MR W2 (`rt_prefill_moe_w2_p16b_kernel`, `c4_trim_off >= 0`)
 //        + Distributed Pad-Row Zeroing (`pad_rank_mask`) vs legacy `p13e + cyclic4_pack`
 //     2. Expert-Adaptive Hybrid W1W3 (`Hyb_T16`: `p13c<16>` sparse + `a4_opt<128>` dense)
@@ -548,7 +548,7 @@ static void run_all_tests() {
     cudaDeviceProp prop{};
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
     const int sm_count = prop.multiProcessorCount;
-    std::printf("=== Pass 16H CED L20..L39 Tail Crusher GB10 Silicon Parity & Benchmark ===\n");
+    std::printf("=== Pass 16H CED L20..L39 Tail Optimization GB10 Silicon Parity & Benchmark ===\n");
     std::printf("Device: %s (%d SMs)\n\n", prop.name, sm_count);
 
     cudaStream_t stream = nullptr;

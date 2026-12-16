@@ -999,7 +999,7 @@ bool DualRailRoceLink::post_exchange_full_duplex(size_t nbytes, uint32_t seq, bo
     if (poisoned_ || in_flight_ || !r0_ || !r1_ || !tx_buf_ || !rx_buf_) return false;
     if (nbytes == 0 || nbytes > buf_bytes_ ||
         nbytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
-        return false; // bounds guard
+        return false; // Audit P1-09 bounds guard
     }
     const uint32_t gen = wire_gen_;
     size_t r0_len = 0u, r1_len = 0u;

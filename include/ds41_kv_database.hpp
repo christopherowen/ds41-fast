@@ -15,7 +15,7 @@
 namespace ds41 {
 
 // ============================================================================
-// Content-Addressed Prefix KV Cache & Shared-Load Planner:
+// Content-Addressed KV Database & Shared-Load Planners (§E9-E10):
 //   1. ContentAddressedKvDb        (RAM + NVMe, 890 B/tok/rank, 0-ULP Prefix DAG)
 //   2. SharedLoadFlashMlaPlanner   (Shared-Prefix Wave Planner for F forks)
 //   3. ShadowRerenderScheduler     (Tool-Call Window Speculative Post-Tool Prefill)
@@ -158,7 +158,7 @@ inline ChunkKey128 compute_kv_chunk_key(
 }
 
 // ============================================================================
-// 1. ContentAddressedKvDb
+// 1. ContentAddressedKvDb (§E9)
 // ============================================================================
 enum class KvStorageTier : uint8_t {
     kNone = 0,
@@ -1015,7 +1015,7 @@ private:
 };
 
 // ============================================================================
-// 2. SharedLoadFlashMlaPlanner
+// 2. SharedLoadFlashMlaPlanner (§E10)
 //
 // Groups F concurrent agentic forks sharing physical RAM prefix pages in
 // ContentAddressedKvDb into Shared-Prefix Waves so FlashMLA loads the shared

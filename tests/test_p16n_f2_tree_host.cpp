@@ -310,7 +310,7 @@ static void test_zero_tvd_6000_trials_f2_wpr_eos_guard() {
             if (wpr_used && vr.accepted_drafts == 0 && vr.emitted_tokens[0] == wpr_tok) ++wpr_hits;
         }
 
-        // Emulate engine EOS loop (Astra #3 P1-06): stop immediately on EOS token!
+        // Emulate engine EOS loop (audit #3 P1-06): stop immediately on EOS token!
         int32_t actual_emitted = 0;
         bool hit_eos_on_alt = false;
         bool hit_eos_on_bon = false;
@@ -333,7 +333,7 @@ static void test_zero_tvd_6000_trials_f2_wpr_eos_guard() {
                 break;
             }
         }
-        // Verify Astra #3 P1-06: if EOS hit on alt, sibling KV bonus commit MUST be suppressed!
+        // Verify audit #3 P1-06: if EOS hit on alt, sibling KV bonus commit MUST be suppressed!
         const bool commit_sib_kv = vr.fork_hit && (actual_emitted == vr.emitted_count);
         if (hit_eos_on_alt) {
             CHECK(!commit_sib_kv && actual_emitted == vr.accepted_drafts + 1,

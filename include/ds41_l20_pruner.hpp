@@ -4,7 +4,7 @@
 // ds41_l20_pruner.hpp — L20 Token-Peek Rank-64 Draft Pruner
 //                       (100% Lossless for ANY Sampler!)
 //
-// Causal Suffix-Pruning Theorem (CED Layer-20 Boundary Token-Peek Pruning):
+// Exactness Invariant (CED Layer-20 Boundary Token-Peek Pruning):
 //   In DeepSeek-V4.1-Flash's 20+20 CED architecture, rows 0..M-1 entering L20
 //   correspond to committed root x_0 (row 0) and draft tokens x_1..x_{M-1}
 //   (rows 1..M-1). Row j-1's L39 logits evaluate draft token x_j, while row j's
@@ -528,7 +528,7 @@ struct L20TokenPeekProbe {
 // ============================================================================
 // L20PruneResult & prune_rows_l20_token_peek(...)
 //
-// Enforces strict causal independence:
+// Enforces the exactness invariant strictly:
 //   - Input rows entering L20: M >= 1 (row 0 = committed root x_0, rows 1..M-1
 //     = draft tokens x_1..x_{M-1}).
 //   - For each candidate draft row j = 1 .. M-1:
@@ -577,7 +577,7 @@ inline L20PruneResult prune_rows_l20_token_peek(
     double cum_p = 1.0;
 
     for (int32_t j = 1; j < num_rows_entering_l20; ++j) {
-        // STRICT CAUSALITY: ONLY touch h_20[j-1] and e(x_j)!
+        // Strict causality: only touch h_20[j-1] and e(x_j).
         const float* h_prev = h_20 + static_cast<size_t>(j - 1) * static_cast<size_t>(H);
         const float* e_cur  = draft_embeds + static_cast<size_t>(j - 1) * static_cast<size_t>(H);
 

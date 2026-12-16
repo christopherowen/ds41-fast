@@ -1,7 +1,7 @@
 // ============================================================================
 // tests/test_p20c_c16_cliff_host.cpp — Pass 20C Host Verification Suite
 //
-// Verifies ALL Pass 20C C16 M=17..64 Cliff Crusher & Step-Model Recalibration
+// Verifies ALL Pass 20C C16 M=17..64 Cliff Optimization & Step-Model Recalibration
 // invariants under -Wall -Wextra -Werror:
 //   1. Fused Ring-mHC Epilogue decoupling:
 //        - kPdlMaxM == 16 (PDL strictly M <= 16), kFusedEpilogueMaxM == 96,

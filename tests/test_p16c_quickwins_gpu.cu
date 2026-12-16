@@ -8,7 +8,7 @@
 //   3. Fused mHC bandwidth slash:
 //        (a) Mode-1 2-band stitch fusion (-84 MB/L)
 //        (b) Direct moe_ag FP8+scales in mHC + router 48B tail (-43 MB/L)
-//        (c) Fable h4_b-Skip (DS41_PREFILL_MHC_SKIP_H4B=1, -126 MB/L net)
+//        (c) h4_b-Skip (DS41_PREFILL_MHC_SKIP_H4B=1, -126 MB/L net)
 //   4. CQSP-64 physical CSA2 page-table cache (DS41_CQSP64_PHYS_CACHE=1)
 //   5. Cluster-wide min(MemAvailable) agreement (skewed-rank divergence guard)
 // ============================================================================
@@ -760,7 +760,7 @@ int main() {
     // ------------------------------------------------------------------------
     // WIN 3: Fused mHC Bandwidth Slash (Stitch + Direct moe_ag + h4_b-Skip)
     // ------------------------------------------------------------------------
-    std::printf("\n[Win 3] Fused mHC Bandwidth Slash: Mode-1 Stitch + Direct moe_ag + Fable h4_b-Skip\n");
+    std::printf("\n[Win 3] Fused mHC Bandwidth Slash: Mode-1 Stitch + Direct moe_ag + h4_b-Skip\n");
     {
         constexpr int H = kHiddenSize; // 5120
         constexpr int max_M_sp = 4096;

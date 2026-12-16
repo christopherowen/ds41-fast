@@ -1361,7 +1361,7 @@ __global__ __launch_bounds__(96, 8) void rt_mhc_post_update_phase1_96t_p15i_kern
         out0[i] = o0; out1[i] = o1; out2[i] = o2; out3[i] = o3; x4[i] = ox;
     }
 
-    // Pass 15Q: Canonical 20-warp FP64 reduction tree, 100% 0-ULP bit-identical
+    // Pass 15Q (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree, 100% 0-ULP bit-identical
     // with `ds41_pdl_fused_epilogue.cuh::sum_20_warps_canonical_cg` AND 256T `p12`!
     // Warp `it` (0, 1, 2) reduces its 32 lanes FIRST, then thread 0 sums `(w0 + w1) + w2`.
     #pragma unroll
@@ -1555,7 +1555,7 @@ __global__ __launch_bounds__(256, 2) void rt_mhc_post_update_rsqrt_premix_256t_p
         d_sq_x += static_cast<double>(bxf.x * bxf.x) + static_cast<double>(bxf.y * bxf.y);
     };
 
-    // Pass 15Q: Canonical 20-warp FP64 reduction tree — 0-ULP bit-identical
+    // Pass 15Q (audit #2 P1 #5): Canonical 20-warp FP64 reduction tree — 0-ULP bit-identical
     // to both `ds41_pdl_fused_epilogue.cuh` (M<=16) and `phase1_96t` (M<=8) at zero extra latency!
     double warp_tot_h4 = 0.0;
     double warp_tot_x  = 0.0;

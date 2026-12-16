@@ -1,6 +1,6 @@
 // ============================================================================
 // pack/build_svd_head.cu — GPU Randomized SVD Builder & Verifier for
-//                          Breakthrough #3 (Rank-256 Int8 Drafter LM Head)
+//                          Rank-256 Int8 SVD Drafter LM Head
 //
 // Reads a real DeepSeek-V4.1-Flash-1214 BF16 [129280, 5120] matrix directly
 // from a .safetensors shard, runs Halko-Martinsson-Tropp Randomized SVD

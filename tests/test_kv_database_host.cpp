@@ -1,8 +1,8 @@
 // ============================================================================
 // tests/test_kv_database_host.cpp — Portable Host Unit Test for:
-//   - Fable #D Breakthrough #3 + Astra #E §E9: ContentAddressedKvDb
-//   - Astra #E §E10:                           SharedLoadFlashMlaPlanner
-//   - Fable #D Breakthrough #4:                ShadowRerenderScheduler
+//   - ContentAddressedKvDb (§E9)
+//   - SharedLoadFlashMlaPlanner (§E10)
+//   - ShadowRerenderScheduler
 //
 // Build & run on macOS:
 //   clang++ -std=c++17 -O2 -Wall -Wextra -Werror -DNDEBUG -fsanitize=address,undefined -Iinclude tests/test_kv_database_host.cpp -o build/test_kv_database_host && ./build/test_kv_database_host

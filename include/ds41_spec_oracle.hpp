@@ -22,7 +22,7 @@ inline double philox_gumbel_f64(uint64_t seed, uint64_t pos, uint32_t token_id) 
 }
 
 // ============================================================================
-// Speculative Oracle #B-2 (100% Lossless, Zero-Training):
+// Post-Gumbel Margin Estimator (Lossless, Zero-Training):
 //   Post-Gumbel Race Margin Confidence
 //
 // Target verification uses the EXACT same reproducible Philox Gumbel noise g_v
@@ -59,7 +59,7 @@ inline float post_gumbel_margin_confidence(
 }
 
 // ============================================================================
-// Speculative Oracle #B-1 (100% Lossless, Zero-Training):
+// Contextual Speculative Draft Oracle (Lossless, Zero-Training):
 //   Counterfactual Acceptance Oracle & Online Per-Depth Mixer
 //
 // Every verified row at depth d in [0..7] yields the exact target winner
@@ -77,7 +77,7 @@ inline float post_gumbel_margin_confidence(
 //    with matching discounted count W[d] = gamma * W[d] + 1.0f.
 //  - Selects a non-baseline arm at depth d ONLY when:
 //      obs[d] >= min_warmup  AND  rate(best) - rate(0) >= hysteresis.
-//  - Calibrates per-depth & global `sigma_eps` online for #B-2.
+//  - Calibrates per-depth & global `sigma_eps` online for post-Gumbel margin confidence.
 //  - Rejects NaN/Inf/invalid inputs cleanly without mutating state.
 // ============================================================================
 class CounterfactualAcceptanceOracle {
@@ -367,7 +367,7 @@ public:
             ++obs_count_[depth];
         }
 
-        // Online sigma_eps calibration for #B-2 at T > 0 when at least 2 candidates raced.
+        // Online sigma_eps calibration for post-Gumbel margin confidence at T > 0 when >= 2 candidates raced.
         if (use_gumbel && num_candidates >= 2) {
             const double delta_g = arm_top1[live_arm] - arm_top2[live_arm];
             if (std::isfinite(delta_g) && delta_g >= 0.0) {
@@ -555,7 +555,7 @@ static_assert(sizeof(CounterfactualAcceptanceOracle) <= 4096,
               "CounterfactualAcceptanceOracle state must fit strictly within 4 KiB");
 
 // ============================================================================
-// Speculative Oracle #B-4 (100% Lossless, Zero-Training):
+// SRP Fuzzy Copy Index (Lossless, Zero-Training):
 //   256-bit Signed Random Projection (SRP) Feature kNN Fuzzy Copy Index
 //
 // Projects verified target h_39 hidden states (64..5120+ dim) via deterministic
@@ -922,7 +922,7 @@ private:
 };
 
 // ============================================================================
-// Speculative Oracle #B-5 (100% Lossless):
+// CED Forced-Token Half-Depth Eligibility (Lossless):
 //   CED Forced-Token Half-Depth (L0..19) Eligibility Predicate
 //
 // In DeepSeek-V4.1-Flash (CED 20+20), layers L0..19 emit all 4 KV sources

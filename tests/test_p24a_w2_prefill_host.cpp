@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_p24a_w2_crusher_host.cpp — Pass 24A Blackwell sm_121a W2 Crusher
+// tests/test_p24a_w2_prefill_host.cpp — Pass 24A Blackwell sm_121a Prefill W2
 //   Host unit tests under `-Wall -Wextra -Werror`:
 //   1. Env defaults & overrides (`DS41_W2_P24A*`)
 //   2. Direct-MR Persisting L2 Window Planner (`plan_p24a_l2_pin`, `prearm_p24a_l2_pin_bytes`)
@@ -244,9 +244,9 @@ int main() {
     test_fused_shared_guard();
     test_early_reserve_schedule();
     if (g_fails == 0) {
-        std::printf("PASS: test_p24a_w2_crusher_host (all checks passed, 0 failures)\n");
+        std::printf("PASS: test_p24a_w2_prefill_host (all checks passed, 0 failures)\n");
         return 0;
     }
-    std::fprintf(stderr, "FAIL: test_p24a_w2_crusher_host (%d failures)\n", g_fails);
+    std::fprintf(stderr, "FAIL: test_p24a_w2_prefill_host (%d failures)\n", g_fails);
     return 1;
 }

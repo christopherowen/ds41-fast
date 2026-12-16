@@ -1,6 +1,6 @@
-// ds41-fast: Per-Row INT8-Coarse Certified Target LM Head (0 ULP for all T >= 0)
+// ds41_cert_int8_lmhead.cu — Per-Row INT8-Coarse Certified Target LM Head (0-ULP exact for T >= 0)
 //
-// LOSSLESS CERTIFIED SCREENING FOR BLACKWELL GB10:
+// Lossless certified LM head for Blackwell GB10:
 //   - Standard FP8-coarse certified LM head (`certhead`) only has 3 mantissa bits -> 2.85%
 //     residual norm (`B_v = 0.194`), which works ONLY for greedy T=0 decoding!
 //   - Replacing FP8 E4M3 with Per-Row Symmetric INT8 (`[-127, 127]`, EXACT SAME 165.5 MB DRAM!)
@@ -47,7 +47,7 @@ __device__ __forceinline__ double dev_philox_gumbel_f64(uint64_t seed, uint64_t 
 }
 
 // Canonical warp-vectorized BF16 row dot product (used IDENTICALLY by BOTH full BF16 head
-// AND certified exact survivor rescore -> guarantees bit-exact 0-ULP reduction tree)
+// AND certified exact survivor rescore -> guarantees bit-exact 0-ULP reduction tree; audit P0-04)
 __device__ __forceinline__ float dev_canonical_bf16_dot_row(
     const __nv_bfloat16* __restrict__ row,
     const float* __restrict__ x_in,
@@ -78,7 +78,7 @@ __device__ __forceinline__ int int8_float_to_ordered(float f) {
 __device__ __forceinline__ float int8_ordered_to_float(int i) {
     return __int_as_float((i >= 0) ? i : (i ^ 0x7FFFFFFF));
 }
-// Exact ordered-int representation of -INFINITY (not NaN)
+// Exact ordered-int representation of -INFINITY (not NaN; audit P1-01)
 __host__ __device__ __forceinline__ int int8_neg_inf_ordered() {
     // IEEE-754 -inf bits = 0xFF800000 (< 0) -> 0xFF800000 ^ 0x7FFFFFFF = 0x807FFFFF (-2139095041)
     return static_cast<int>(0x807FFFFFu);
@@ -103,7 +103,7 @@ __global__ void ds41_cert_int8_build_kernel(
     const __nv_bfloat16* row = W_bf16 + static_cast<size_t>(v) * D;
 
     // Accumulate squared weight norm and residual norm in FP64 (double) to eliminate
-    // subnormal underflow on tiny weights (e.g. 2^-80 -> 2^-160 in FP32)
+    // subnormal underflow on tiny weights (e.g. 2^-80 -> 2^-160 in FP32! audit P0-05)
     double amax = 0.0, wnorm2 = 0.0;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         double val = static_cast<double>(__bfloat162float(row[d]));
@@ -202,7 +202,7 @@ __global__ void ds41_cert_int8_pass1_gumbel_kernel(
         *d_best_lb_ordered = int8_neg_inf_ordered();
     }
 
-    float local_best_lb = -__int_as_float(0x7F800000); // exact -INFINITY
+    float local_best_lb = -__int_as_float(0x7F800000); // exact -INFINITY (audit P1-01)
     bool has_lb = false;
 
     #pragma unroll 1
@@ -301,7 +301,7 @@ __global__ void ds41_cert_int8_filter_kernel(
 // -----------------------------------------------------------------------------
 // 4. Pass 2b: Exact BF16 Rescore + Exact FP64 Gumbel-Max on Survivors ONLY!
 //    Calls `dev_canonical_bf16_dot_row()` — 100% BIT-IDENTICAL reduction tree
-//    to full-vocabulary BF16 head.
+//    to full-vocabulary BF16 head (audit P0-04).
 // -----------------------------------------------------------------------------
 __global__ void ds41_cert_int8_exact_rescore_kernel(
     const __nv_bfloat16* __restrict__ W_bf16,

@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_p24a_w2_crusher_gpu.cu — Pass 24A Blackwell sm_121a W2 Crusher
+// tests/test_p24a_w2_prefill_gpu.cu — Pass 24A Blackwell sm_121a Prefill W2
 //   1. 0-ULP Bit-Exact Parity (loc_diff=0, tx_diff=0) across all 4 ranks for:
 //      - Mode 4 Split Half A (`Ma=9344`, ext `shared_out`, 10x512)
 //      - Mode 4 Split Half B (`Mb=7040`, `FUSE_SHARED=true`, 10x512)
@@ -16,7 +16,7 @@
 //
 // Compile on GB10 (spark-01):
 //   nvcc -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude \
-//        -Xptxas -v tests/test_p24a_w2_crusher_gpu.cu -o build/test_p24a_w2_crusher_gpu
+//        -Xptxas -v tests/test_p24a_w2_prefill_gpu.cu -o build/test_p24a_w2_prefill_gpu
 // ============================================================================
 
 #include "shared_w2_reference.cuh"

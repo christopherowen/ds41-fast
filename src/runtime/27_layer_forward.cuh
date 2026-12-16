@@ -1,0 +1,1295 @@
+// src/runtime/27_layer_forward.cuh — Single-layer device forward orchestration
+#ifndef DS41_TP4_RUNTIME_TU
+#error "src/runtime/27_layer_forward.cuh must only be included from src/ds41_tp4_runtime.cu"
+#endif
+bool Ds41Tp4Runtime::forward_single_layer_device(
+    int layer_id,
+    const int32_t* h_slot_ids,
+    const int32_t* h_token_ids,
+    const int32_t* h_positions,
+    int M,
+    __nv_bfloat16* d_h4,
+    float* d_pre_mix,
+    std::string* err_out
+) {
+    topk_phys_resolved_src_ = -1;
+    cqsp64_phys_resolved_src_ = -1;
+    p15k_phys_topk_ptr_ = nullptr;
+    p15k_phys_resolved_src_ = -1;
+    ds41::mhc_behind_ar::MhcLayerCarryState dummy_next{};
+    const bool ok = forward_single_layer_impl(
+        layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, d_pre_mix,
+        ds41::mhc_behind_ar::MhcLayerCarryState::none(), nullptr, &dummy_next, err_out);
+    if (aux_stream_used_ && s_aux_ != nullptr && ev_aux_idle_ != nullptr) {
+        cudaEventRecord(ev_aux_idle_, s_aux_);
+        cudaStreamWaitEvent(stream_, ev_aux_idle_, 0);
+        aux_stream_used_ = false;
+    }
+    return ok;
+}
+
+bool Ds41Tp4Runtime::forward_single_layer_impl(
+    int layer_id,
+    const int32_t* h_slot_ids,
+    const int32_t* h_token_ids,
+    const int32_t* h_positions,
+    int M,
+    __nv_bfloat16* d_h4,
+    float* d_pre_mix,
+    ds41::mhc_behind_ar::MhcLayerCarryState attn_carry,
+    const LayerWeights* next_lw_for_fusion,
+    ds41::mhc_behind_ar::MhcLayerCarryState* next_attn_carry_out,
+    std::string* err_out,
+    bool kv_source_already_written,
+    bool sp_active,
+    int M_q_arg,
+    bool force_prefill_kernels,
+    bool sp_cyclic4,
+    int c4_trim_off,
+    bool last_moe_only, uint64_t* moe_stamps, bool short_prompt_lpt,
+    bool glp_pre_applied
+) {
+    if (next_attn_carry_out) next_attn_carry_out->reset();
+    // Structural guarantee: never fuse past an active post-layer GLP hook!
+    if (glp_post_layer_active(layer_id)) {
+        next_lw_for_fusion = nullptr;
+    }
+    if (!weights_->has_layer(layer_id)) {
+        if (err_out) *err_out = "Layer not bound: " + std::to_string(layer_id);
+        return false;
+    }
+    const LayerWeights& lw = weights_->layer(layer_id);
+    const int H = kHiddenSize;
+    const int H4 = kHcMult * H;
+    const int M_q = (M_q_arg >= 0) ? M_q_arg : M;
+    const int delta_q = M - M_q;
+    const int c4_q_off = c4_trim_off + delta_q;
+    const int R = weights_->rank();
+    const int M_sp_stride = sp_active ? ((M + 3) / 4) : M;
+    const int M_mhc = sp_active
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_trim_off, c4_trim_off + M, R)
+                      : std::max(0, std::min(M_sp_stride, M - R * M_sp_stride)))
+        : M;
+    const int M_mhc_q = sp_active
+        ? (sp_cyclic4 ? ds41::cyclic4_ced::c4_count(c4_q_off, c4_trim_off + M, R) : M_mhc)
+        : M_q;
+    const int delta_sp_r = sp_cyclic4 ? ds41::cyclic4_ced::c4_delta_local(c4_trim_off, c4_q_off, R) : 0;
+    const int mix_q_off  = sp_cyclic4 ? delta_sp_r : delta_q;
+    const size_t sp_ro = (sp_active && !sp_cyclic4)
+        ? (static_cast<size_t>(R) * static_cast<size_t>(M_sp_stride))
+        : 0u;
+
+    const size_t c4_hc_bank_stride = sp_cyclic4 ? static_cast<size_t>(cfg_.max_batch_tokens / 3) : 0u;
+    const bool c4_hc_3bank_ok =
+        sp_cyclic4 && (c4_hc_bank_stride > 0u) && (static_cast<size_t>(M_mhc) <= c4_hc_bank_stride) &&
+        (3u * c4_hc_bank_stride <= static_cast<size_t>(cfg_.max_batch_tokens));
+    const int attn_hc_bank = (attn_carry.attn_mhc_sinkhorn_done && c4_hc_3bank_ok)
+        ? (attn_carry.attn_hc_bank & 1) : 0;
+
+    __nv_bfloat16* h4_a_sp   = d_h4 + sp_ro * kHcMult * H;
+    __nv_bfloat16* h4_a_sp_q = sp_cyclic4 ? (d_h4 + static_cast<size_t>(delta_sp_r) * kHcMult * H) : h4_a_sp;
+    __nv_bfloat16* h4_b_sp   = d_h4_b_ + sp_ro * kHcMult * H;
+    float*         pm_a_sp   = d_pre_mix + sp_ro * kHcMult;
+    float*         pm_a_sp_q = sp_cyclic4 ? (d_pre_mix + static_cast<size_t>(delta_sp_r) * kHcMult) : pm_a_sp;
+    float*         pm_b_sp   = d_pre_mix_b_ + sp_ro * kHcMult;
+    float*         mix_sp    = d_hc_mixes_ + sp_ro * 24;
+    float*         post_sp   = (sp_cyclic4 && c4_hc_3bank_ok)
+        ? (d_hc_post_ + static_cast<size_t>(attn_hc_bank) * c4_hc_bank_stride * kHcMult)
+        : (d_hc_post_ + sp_ro * kHcMult);
+    float*         comb_sp   = (sp_cyclic4 && c4_hc_3bank_ok)
+        ? (d_hc_comb_ + static_cast<size_t>(attn_hc_bank) * c4_hc_bank_stride * 16u)
+        : (d_hc_comb_ + sp_ro * 16u);
+    float*         rsqrt_sp  = d_mhc_rsqrt_ + sp_ro;
+    __nv_bfloat16* x_sp      = d_x_norm_ + sp_ro * H;
+    uint8_t*       fp8_sp    = d_act_fp8_ + sp_ro * H;
+    uint8_t*       sc_sp     = d_act_scale_ + sp_ro * (H / 32);
+    __nv_bfloat16* d_h4_q    = d_h4 + static_cast<size_t>(delta_q) * kHcMult * H;
+    float*         d_pm_q    = d_pre_mix + static_cast<size_t>(delta_q) * kHcMult;
+
+    // 0a. Opt-in Weightless GLP v3 (`hc_fold_pre_engram`, pre-Engram 4-stream mean-broadcast fold site)
+    if (glp_hc_fold_layer_active(layer_id) && !glp_pre_applied) {
+        attn_carry.reset();
+        if (M_mhc > 0) {
+            if (!check_cuda(
+                    ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
+                        h4_a_sp, glp_layer_dir(layer_id), M_mhc, H, glp_alpha_, stream_),
+                    "glp_hc_fold_pre_engram", err_out)) {
+                return false;
+            }
+        }
+    }
+
+    // 0. Engram conditional memory injection BEFORE attention on layers 1 & 14
+    if (is_engram_layer(layer_id)) {
+        attn_carry.invalidate_for_engram();
+        if (!run_engram_layer(layer_id, h_slot_ids, h_token_ids, h_positions, M, d_h4, err_out,
+                              sp_active, static_cast<int>(sp_ro), M_mhc)) {
+            return false;
+        }
+    }
+
+    auto prof_start = [&]() {
+        if (op_prof_) cudaEventRecord(prof_ev0_, stream_);
+    };
+    auto prof_end = [&](double& dst) {
+        if (op_prof_) {
+            cudaEventRecord(prof_ev1_, stream_);
+            cudaEventSynchronize(prof_ev1_);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, prof_ev0_, prof_ev1_);
+            dst += static_cast<double>(ms);
+        }
+    };
+
+    auto launch_mhc_proj_smallm_split = [&](const __nv_bfloat16* h4_src, const DenseTensorView& fn,
+                                            const __nv_bfloat16* hilo_ptr,
+                                            const float* rsqrt_src,
+                                            int m_rows,
+                                            cudaStream_t s,
+                                            const DenseTensorView* sk_scale = nullptr,
+                                            const DenseTensorView* sk_base  = nullptr,
+                                            float* sk_out_pre  = nullptr,
+                                            float* sk_out_post = nullptr,
+                                            float* sk_out_comb = nullptr) -> int {
+        const bool fuse_sk = (sk_scale != nullptr && sk_base != nullptr &&
+                              sk_out_pre != nullptr && sk_out_post != nullptr && sk_out_comb != nullptr);
+        // Pass 17B Safety Spec #1: dedicated cache-line-aligned arrive counter + 512 KiB split scratch
+        // (decoupled from `d_sub_out_` and `d_moe_work_ctr_ + 24`!).
+        uint32_t* ctr = fuse_sk ? d_mhc_arrive_ctr_ : nullptr;
+        float* split_buf = (fuse_sk && d_mhc_split_scratch_ != nullptr) ? d_mhc_split_scratch_ : d_sub_out_;
+        const void* sc_d = fuse_sk ? sk_scale->data : nullptr;
+        const uint32_t sc_t = fuse_sk ? sk_scale->dtype : 0u;
+        const void* bs_d = fuse_sk ? sk_base->data : nullptr;
+        const uint32_t bs_t = fuse_sk ? sk_base->dtype : 0u;
+        const bool use_onthefly = mhc_onthefly_fp32_ && (fn.dtype == ds41::pack::DTYPE_F32) && (fn.data != nullptr);
+        const bool has_split40_w = (use_onthefly || hilo_ptr != nullptr) && ((H & 63) == 0) && (H >= 2560);
+        const bool force_hilo_split40 = (env_batch_invariant_exact() > 0) && has_split40_w;
+        if (!force_hilo_split40 && m_rows == 1) {
+            rt_mhc_project_smallm_f32_kernel<1, 8, 1, true><<<dim3(24, 1, 8), 128, 0, s>>>(
+                h4_src, static_cast<const float*>(fn.data), rsqrt_src, split_buf, m_rows, H4,
+                ctr, sc_d, sc_t, bs_d, bs_t, sk_out_pre, sk_out_post, sk_out_comb);
+            return fuse_sk ? -8 : 8;
+        } else if (!force_hilo_split40 && m_rows == 6) {
+            rt_mhc_project_smallm_f32_kernel<6, 8, 1, true><<<dim3(24, 1, 8), 128, 0, s>>>(
+                h4_src, static_cast<const float*>(fn.data), rsqrt_src, split_buf, m_rows, H4,
+                ctr, sc_d, sc_t, bs_d, bs_t, sk_out_pre, sk_out_post, sk_out_comb);
+            return fuse_sk ? -8 : 8;
+        } else if (!force_hilo_split40 && m_rows <= 4) {
+            rt_mhc_project_smallm_f32_kernel<4, 8, 1, false><<<dim3(24, 1, 8), 128, 0, s>>>(
+                h4_src, static_cast<const float*>(fn.data), rsqrt_src, split_buf, m_rows, H4,
+                ctr, sc_d, sc_t, bs_d, bs_t, sk_out_pre, sk_out_post, sk_out_comb);
+            return fuse_sk ? -8 : 8;
+        } else if (!force_hilo_split40 && m_rows <= 8) {
+            rt_mhc_project_smallm_f32_kernel<8, 8, 1, false><<<dim3(24, 1, 8), 128, 0, s>>>(
+                h4_src, static_cast<const float*>(fn.data), rsqrt_src, split_buf, m_rows, H4,
+                ctr, sc_d, sc_t, bs_d, bs_t, sk_out_pre, sk_out_post, sk_out_comb);
+            return fuse_sk ? -8 : 8;
+        } else if (!force_hilo_split40 && m_rows <= 16) {
+            rt_mhc_project_smallm_f32_kernel<16, 8, 1, false><<<dim3(24, 1, 8), 128, 0, s>>>(
+                h4_src, static_cast<const float*>(fn.data), rsqrt_src, split_buf, m_rows, H4,
+                ctr, sc_d, sc_t, bs_d, bs_t, sk_out_pre, sk_out_post, sk_out_comb);
+            return fuse_sk ? -8 : 8;
+        } else if (has_split40_w) {
+            const void* w_ptr = use_onthefly ? fn.data : static_cast<const void*>(hilo_ptr);
+            for (int m0 = 0; m0 < m_rows; m0 += 128) {
+                const int mc = std::min(128, m_rows - m0);
+                const __nv_bfloat16* h4_c = h4_src + static_cast<size_t>(m0) * H4;
+                float* sub_c = fuse_sk ? split_buf : (d_sub_out_ + static_cast<size_t>(m0) * 24u * 40u);
+                const float* rs_c = rsqrt_src ? (rsqrt_src + m0) : nullptr;
+                float* pre_c  = sk_out_pre  ? (sk_out_pre  + static_cast<size_t>(m0) * kHcMult) : nullptr;
+                float* post_c = sk_out_post ? (sk_out_post + static_cast<size_t>(m0) * kHcMult) : nullptr;
+                float* comb_c = sk_out_comb ? (sk_out_comb + static_cast<size_t>(m0) * 16) : nullptr;
+                if (use_onthefly) {
+                    static const bool pair_mhc = env_flag_default_on("DS41_C1_MHC_PAIRED");
+                    if (m_rows >= 1 && m_rows <= 8 && fuse_sk && pair_mhc) {
+                        launch_p41a_or_paired(s, force_hilo_split40,
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 16) {
+                        rt_mhc_project_hilo_tc_split40_kernel<1, true><<<dim3(3, 1, 40), 128, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 32) {
+                        rt_mhc_project_hilo_tc_split40_kernel<2, true><<<dim3(3, 1, 40), 128, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 64) {
+                        rt_mhc_project_hilo_tc_split40_kernel<4, true><<<dim3(3, 1, 40), 128, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 96) {
+                        rt_mhc_project_hilo_tc_split40_kernel<6, true><<<dim3(3, 1, 40), 192, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else {
+                        rt_mhc_project_hilo_tc_split40_kernel<8, true><<<dim3(3, 1, 40), 256, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    }
+                } else {
+                    if (mc <= 16) {
+                        rt_mhc_project_hilo_tc_split40_kernel<1, false><<<dim3(3, 1, 40), 128, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 32) {
+                        rt_mhc_project_hilo_tc_split40_kernel<2, false><<<dim3(3, 1, 40), 128, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 64) {
+                        rt_mhc_project_hilo_tc_split40_kernel<4, false><<<dim3(3, 1, 40), 128, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else if (mc <= 96) {
+                        rt_mhc_project_hilo_tc_split40_kernel<6, false><<<dim3(3, 1, 40), 192, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    } else {
+                        rt_mhc_project_hilo_tc_split40_kernel<8, false><<<dim3(3, 1, 40), 256, 0, s>>>(
+                            h4_c, w_ptr, sub_c, mc, H,
+                            ctr, rs_c, sc_d, sc_t, bs_d, bs_t, pre_c, post_c, comb_c);
+                    }
+                }
+            }
+            return fuse_sk ? -40 : 40;
+        } else {
+            rt_mhc_project_smallm_f32_kernel<8, 8, 4, false><<<dim3(6, (m_rows + 7) / 8, 8), 128, 0, s>>>(
+                h4_src, static_cast<const float*>(fn.data), rsqrt_src, split_buf, m_rows, H4,
+                ctr, sc_d, sc_t, bs_d, bs_t, sk_out_pre, sk_out_post, sk_out_comb);
+            return fuse_sk ? -8 : 8;
+        }
+    };
+
+    const bool binv_mhc_smallm =
+        (env_batch_invariant_exact() > 0) && (!force_prefill_kernels) && (!sp_active) && (M <= 1024);
+
+    auto launch_mhc_proj = [&](const __nv_bfloat16* h4_src, const DenseTensorView& fn,
+                               const __nv_bfloat16* hilo_ptr = nullptr, bool rsqrt_ready = false,
+                               const DenseTensorView* sk_scale = nullptr,
+                               const DenseTensorView* sk_base  = nullptr,
+                               float* sk_out_pre  = nullptr,
+                               float* sk_out_post = nullptr,
+                               float* sk_out_comb = nullptr) -> int {
+        // Returns <0 when Sinkhorn was already fused, >0 for split_k needing separate Sinkhorn, 0 for mixes in mix_sp
+        if (fn.dtype == ds41::pack::DTYPE_BF16 && ((H4 & 31) == 0)) {
+            if (M <= 128 || binv_mhc_smallm) {
+                if (!rsqrt_ready) rt_mhc_rsqrt_kernel<<<M_mhc, 256, 0, stream_>>>(h4_src, rsqrt_sp, M_mhc, H4, kRmsNormEps);
+                rt_mhc_project_smallm_bf16_kernel<<<dim3(24, (M_mhc + 7) / 8), 256, 0, stream_>>>(
+                    h4_src, static_cast<const __nv_bfloat16*>(fn.data), rsqrt_sp, mix_sp, M_mhc, H4);
+            } else {
+                rt_mhc_project_fused_large_kernel<<<(M_mhc + 31) / 32, 256, 0, stream_>>>(
+                    h4_src, static_cast<const __nv_bfloat16*>(fn.data), mix_sp, M_mhc, H4, kRmsNormEps);
+            }
+            return 0;
+        } else if (fn.dtype == ds41::pack::DTYPE_F32 && ((H4 & 31) == 0)) {
+            if (M <= 128 || binv_mhc_smallm) {
+                if (!rsqrt_ready) rt_mhc_rsqrt_kernel<<<M_mhc, 256, 0, stream_>>>(h4_src, rsqrt_sp, M_mhc, H4, kRmsNormEps);
+                if (!sp_active) {
+                    return launch_mhc_proj_smallm_split(
+                        h4_src, fn, hilo_ptr, rsqrt_sp, M_mhc, stream_,
+                        sk_scale, sk_base, sk_out_pre, sk_out_post, sk_out_comb);
+                } else {
+                    rt_mhc_project_smallm_f32_kernel<8><<<dim3(24, (M_mhc + 7) / 8), 256, 0, stream_>>>(
+                        h4_src, static_cast<const float*>(fn.data), rsqrt_sp, mix_sp, M_mhc, H4);
+                    return 0;
+                }
+            } else {
+                rt_mhc_project_fused_large_f32_kernel<<<(M_mhc + 31) / 32, 256, 0, stream_>>>(
+                    h4_src, static_cast<const float*>(fn.data), mix_sp, M_mhc, H4, kRmsNormEps);
+                return 0;
+            }
+        } else {
+            rt_mhc_project_kernel<<<dim3(1, M_mhc), 256, 0, stream_>>>(
+                h4_src, fn.data, fn.dtype, mix_sp, M_mhc, H4, kRmsNormEps);
+            return 0;
+        }
+    };
+
+    const bool has_p17b_scratch =
+        (d_mhc_split_scratch_ != nullptr) && (d_mhc_arrive_ctr_ != nullptr) &&
+        (d_mhc_rsqrt_ != nullptr) && (d_mhc_rsqrt_b_ != nullptr);
+    const bool ar_overlap_avail =
+        comm_.ar_overlap_supported && static_cast<bool>(comm_.set_next_ar_overlap_fn);
+    const bool defer_attn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
+        mhc_behind_ar_,
+        force_prefill_kernels,
+        sp_active,
+        M,
+        M_q,
+        H,
+        weights_->world_size(),
+        ar_overlap_avail,
+        lw.hc_attn_fn.dtype == ds41::pack::DTYPE_F32,
+        lw.attn_norm.dtype == ds41::pack::DTYPE_BF16,
+        has_p17b_scratch,
+    });
+    const bool defer_ffn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
+        mhc_behind_ar_,
+        force_prefill_kernels,
+        sp_active,
+        M,
+        M_q,
+        H,
+        weights_->world_size(),
+        ar_overlap_avail,
+        lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32,
+        lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16,
+        has_p17b_scratch,
+    });
+
+    const auto mark_mhc = [&](cudaStream_t s, p38a::Mark edge) {
+        if (d_stage_stamps_ && (prestaged_engram_mask_ & 0x80u) && p38a::detail())
+            p36a::stamp_kernel<<<1, 1, 0, s>>>(d_stage_stamps_ + p38a::offset(layer_id, edge));
+    };
+    ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t> attn_mhc_task{};
+    ds41::mhc_behind_ar::DeferredMhcTask<cudaStream_t> ffn_mhc_task{};
+
+    const int x_q_grid = (M_mhc * (H >> 5) + 15) / 16;
+    const int x_q_grid_q = (M_mhc_q * (H >> 5) + 15) / 16;
+
+    // Pass 24B: Wire Pass 21B pre-split hc_fn + 128T 2-CTA/SM fused-Sinkhorn mHC into single-layer prefill
+    // (speeds up BOTH CED L20..L36 Cyclic-4 AND Mode-0 Block-SP PF_4K; 0-ULP & BINV=1 exact!).
+    const bool p21b_mhc_on =
+        env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
+    const size_t p21b_o_local_bytes =
+        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+    auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
+        if (!p21b_mhc_on) return nullptr;
+        if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
+            return reinterpret_cast<const uint4*>(pre_hilo);
+        }
+        if (mhc_onthefly_fp32_ && d_hc_fn_hilo_scratch_ != nullptr &&
+            hc_fn.valid() && hc_fn.dtype == ds41::pack::DTYPE_F32) {
+            rt_mhc_presplit_hc_fn_f32_p21b_kernel<<<H / 64, 256, 0, stream_>>>(
+                static_cast<const float*>(hc_fn.data),
+                reinterpret_cast<uint4*>(d_hc_fn_hilo_scratch_), H);
+            return reinterpret_cast<const uint4*>(d_hc_fn_hilo_scratch_);
+        }
+        return nullptr;
+    };
+    auto get_p21b_x_scratch = [&](int grid) -> __nv_bfloat16* {
+        if (d_o_local_ == nullptr) return nullptr;
+        if (p21b_o_local_bytes < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, H)) return nullptr;
+        return d_o_local_;
+    };
+
+    // 1. Attention sub-block with pipelined 4-stream mHC (runs on M/4 rows/rank when sp_active!)
+    bool attn_x_fp8_ready = false;
+    bool attn_sinkhorn_full_m = false;
+    prof_start();
+    if (attn_carry.attn_input_ready) {
+        // Pass 9C / 17B / 24B: `attn_input_ready` means `d_x_norm_`, `d_act_fp8_`, `d_act_scale_` (and
+        // `d_mhc_rsqrt_` in small-M) were already produced by Layer L-1 Step 3!
+        const bool smallm_split = (!force_prefill_kernels) && (M <= 128 || binv_mhc_smallm) && !sp_active;
+        if (attn_carry.attn_mhc_sinkhorn_done) {
+            // Pass 24B: Step 3 of Layer L-1 already fused Sinkhorn for all M_mhc rows into pm_b_sp/post_sp/comb_sp!
+            attn_sinkhorn_full_m = true;
+        } else if (!attn_carry.attn_mhc_coeff_ready) {
+            if (defer_attn_mhc) {
+                attn_mhc_task.arm([&](cudaStream_t s) {
+                    mark_mhc(s, p38a::AttnMhcStart);
+                    (void)launch_mhc_proj_smallm_split(
+                        d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
+                        &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+                    mark_mhc(s, p38a::AttnMhcEnd);
+                });
+            } else if (M_mhc_q > 0) {
+                (void)launch_mhc_proj_smallm_split(
+                    d_h4_q, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_ + delta_q, M_mhc_q, stream_,
+                    &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+            }
+        } else if (!smallm_split && M_mhc_q > 0) {
+            rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+                mix_sp + static_cast<size_t>(mix_q_off) * 24,
+                lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+                lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+                pm_b_sp, post_sp, comb_sp, M_mhc_q);
+        }
+        attn_x_fp8_ready = true;
+    } else if (((M > 128 && !binv_mhc_smallm) || force_prefill_kernels || (M_q < M)) && lw.hc_attn_fn.dtype == ds41::pack::DTYPE_F32 &&
+               lw.attn_norm.dtype == ds41::pack::DTYPE_BF16 && ((H & 63) == 0)) {
+        if (mhc_onthefly_fp32_ || d_hc_attn_hilo_[layer_id] != nullptr) {
+            const int need_x_norm = (is_kv_source_layer(layer_id) || is_index_source_layer(layer_id)) ? 1 : 0;
+            const bool p21b_s1_elig = sp_active && (M_mhc > 0) && (!sp_cyclic4 || c4_hc_3bank_ok);
+            const uint4* p21b_hilo_s1 = p21b_s1_elig ? get_p21b_hilo(lw.hc_attn_fn, d_hc_attn_hilo_[layer_id]) : nullptr;
+            if (p21b_s1_elig && ds41::prefill_p21b::should_use_mhc_p21b(
+                    p21b_mhc_on, M_mhc, H, p21b_hilo_s1 != nullptr,
+                    lw.attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
+                const int g = ds41::prefill_p21b::mhc_p21b_grid(M_mhc, sm_count_, need_x_norm);
+                rt_mhc_p21b_128t_kernel<2><<<g, 128, 0, stream_>>>(
+                    h4_a_sp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    pm_a_sp, p21b_hilo_s1,
+                    lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+                    lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+                    static_cast<const __nv_bfloat16*>(lw.attn_norm.data),
+                    nullptr, pm_b_sp, post_sp, comb_sp,
+                    get_p21b_x_scratch(g), x_sp, fp8_sp, sc_sp, nullptr,
+                    M_mhc, H, kRmsNormEps, need_x_norm, /*x_norm_evict_last=*/false);
+                attn_sinkhorn_full_m = true;
+            } else {
+                if (M_mhc > 0) {
+                    if (mhc_onthefly_fp32_) {
+                        rt_mhc_project_and_pre_mix_fused_hilo_kernel<true><<<(M_mhc + 15) / 16, 128, 0, stream_>>>(
+                            h4_a_sp, pm_a_sp, lw.hc_attn_fn.data,
+                            static_cast<const __nv_bfloat16*>(lw.attn_norm.data),
+                            mix_sp, x_sp, fp8_sp, sc_sp, M_mhc, H, kRmsNormEps, need_x_norm);
+                    } else {
+                        rt_mhc_project_and_pre_mix_fused_hilo_kernel<false><<<(M_mhc + 15) / 16, 128, 0, stream_>>>(
+                            h4_a_sp, pm_a_sp, d_hc_attn_hilo_[layer_id],
+                            static_cast<const __nv_bfloat16*>(lw.attn_norm.data),
+                            mix_sp, x_sp, fp8_sp, sc_sp, M_mhc, H, kRmsNormEps, need_x_norm);
+                    }
+                }
+                if (M_mhc_q > 0) {
+                    rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+                        mix_sp + static_cast<size_t>(mix_q_off) * 24,
+                        lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+                        lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+                        pm_b_sp, post_sp, comb_sp, M_mhc_q);
+                }
+            }
+        } else {
+            // Fallback if pre-packed hi/lo unavailable
+            if (M_mhc > 0) {
+                rt_mhc_project_and_pre_mix_fused_f32_kernel<<<(M_mhc + 31) / 32, 256, 0, stream_>>>(
+                    h4_a_sp, pm_a_sp, static_cast<const float*>(lw.hc_attn_fn.data),
+                    mix_sp, x_sp, rsqrt_sp, M_mhc, H, kRmsNormEps);
+            }
+            if (M_mhc_q > 0) {
+                rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+                    mix_sp + static_cast<size_t>(mix_q_off) * 24,
+                    lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+                    lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+                    pm_b_sp, post_sp, comb_sp, M_mhc_q);
+            }
+            if (M_mhc > 0) {
+                rt_rmsnorm_scale_and_quant_fp8_kernel<<<x_q_grid, 128, 0, stream_>>>(
+                    x_sp, rsqrt_sp, static_cast<const __nv_bfloat16*>(lw.attn_norm.data),
+                    fp8_sp, sc_sp, M_mhc, H);
+            }
+        }
+        attn_x_fp8_ready = true;
+    } else if (defer_attn_mhc) {
+        // Pass 17B: Cold entry (L0, L1 after Engram, L14 after Engram, standalone): compute ONLY
+        // Attention input (`x_norm`, `act_fp8`, `act_scale`) now and defer `rsqrt + mhc_proj(d_h4)`
+        // strictly behind Attention's RoCE AllReduce (after Engram mutation!).
+        rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
+            d_h4, d_pre_mix, lw.attn_norm.data, lw.attn_norm.dtype, d_x_norm_, M, H, kRmsNormEps,
+            d_act_fp8_, d_act_scale_);
+        attn_x_fp8_ready = true;
+        attn_mhc_task.arm([&](cudaStream_t s) {
+            mark_mhc(s, p38a::AttnMhcStart);
+            rt_mhc_rsqrt_kernel<<<M, 256, 0, s>>>(d_h4, d_mhc_rsqrt_, M, H4, kRmsNormEps);
+            (void)launch_mhc_proj_smallm_split(
+                d_h4, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], d_mhc_rsqrt_, M, s,
+                &lw.hc_attn_scale, &lw.hc_attn_base, d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+            mark_mhc(s, p38a::AttnMhcEnd);
+        });
+    } else {
+        const bool can_fuse_sk1 = (M_mhc_q == M_mhc && M_mhc_q > 0);
+        const int sk_used = launch_mhc_proj(
+            h4_a_sp, lw.hc_attn_fn, d_hc_attn_hilo_[layer_id], false,
+            can_fuse_sk1 ? &lw.hc_attn_scale : nullptr,
+            can_fuse_sk1 ? &lw.hc_attn_base : nullptr,
+            can_fuse_sk1 ? pm_b_sp : nullptr,
+            can_fuse_sk1 ? post_sp : nullptr,
+            can_fuse_sk1 ? comb_sp : nullptr);
+        if (sk_used >= 0 && M_mhc_q > 0) {
+            rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+                mix_sp + static_cast<size_t>(delta_q) * 24,
+                lw.hc_attn_scale.data, lw.hc_attn_scale.dtype,
+                lw.hc_attn_base.data, lw.hc_attn_base.dtype,
+                pm_b_sp, post_sp, comb_sp, M_mhc_q,
+                sk_used ? (d_sub_out_ + static_cast<size_t>(delta_q) * 24u * static_cast<size_t>(sk_used)) : nullptr,
+                sk_used ? (rsqrt_sp + delta_q) : nullptr,
+                sk_used ? sk_used : 4);
+        }
+
+        const bool fuse_q = (lw.attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
+        rt_mhc_pre_mix_rmsnorm_kernel<<<M_mhc, 256, 0, stream_>>>(
+            h4_a_sp, pm_a_sp, lw.attn_norm.data, lw.attn_norm.dtype, x_sp, M_mhc, H, kRmsNormEps,
+            fuse_q ? fp8_sp : nullptr, fuse_q ? sc_sp : nullptr);
+        attn_x_fp8_ready = fuse_q;
+    }
+    stamp_decode(p36a::offset(layer_id, p36a::AttnQkv));
+    if (op_prof_) prof_end(op_prof_->mhc_attn_ms);
+
+    const bool can_fuse_smallm_attn_to_ffn =
+        (!force_prefill_kernels) && (M_q == M) && (M <= 128 || binv_mhc_smallm) && !sp_active && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
+        (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
+    const bool want_pdl_attn_to_ffn =
+        can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
+        (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
+        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
+        static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
+
+    bool attn_wh_armed = false;
+    bool attn_wh_high_m = false;
+    const std::function<void(cudaStream_t)> attn_ar_cb =
+        (!want_pdl_attn_to_ffn && attn_mhc_task.is_armed()) ? attn_mhc_task.make_callback() : nullptr;
+    bool attn_dmr_armed = false;
+    bool attn_dmr_use_rsag = false;
+    if (!run_attention_sublayer(layer_id, h_slot_ids, h_positions, M, d_x_norm_, d_sub_out_, err_out,
+                                attn_x_fp8_ready, kv_source_already_written, sp_active, M_q, force_prefill_kernels,
+                                /*skip_allreduce=*/want_pdl_attn_to_ffn, sp_cyclic4, c4_trim_off,
+                                &attn_wh_armed, &attn_wh_high_m,
+                                attn_ar_cb ? &attn_ar_cb : nullptr,
+                                &attn_dmr_armed, &attn_dmr_use_rsag)) {
+        return false;
+    }
+    if (M_q == 0) {
+        return check_cuda(cudaGetLastError(), "forward_single_layer_kv_only", err_out);
+    }
+
+    // 1b. Opt-in Weightless GLP v3 (`hc_fold_pre_engram` companion Attention `o_proj`/`wo_b` writer hook)
+    if (glp_hc_fold_layer_active(layer_id)) {
+        if (sp_active) {
+            if (M_mhc_q > 0) {
+                if (!check_cuda(
+                        ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                            d_sub_out_bf16_, glp_layer_dir(layer_id), M_mhc_q, H, glp_alpha_, stream_),
+                        "glp_hc_fold_oproj_sp", err_out)) {
+                    return false;
+                }
+            }
+        } else if (M_q > 0) {
+            if (!check_cuda(
+                    ds41::cuda::launch_ds41_glp_project_rows_f32_bf16canon(
+                        d_sub_out_, glp_layer_dir(layer_id), M_q, H, glp_alpha_, stream_),
+                    "glp_hc_fold_oproj", err_out)) {
+                return false;
+            }
+        }
+    }
+
+    if (!want_pdl_attn_to_ffn) stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
+
+    // 2. Super-Fused Attention Post-Update + FFN mHC Project + FFN Pre-Mix + RMSNorm+FP8 Quant!
+    //    In SP mode: reads exact BF16 `d_sub_out_bf16_` (from FP32-RS->BF16) on ONLY M/4 rows!
+    //    Pass 14D: Also take fused 40-split hilo whenever M_q < M (CED exact-trim tail, e.g. M=256, M_q=128)
+    //    so it never falls back to unfused FP32 mHC and stays 100% 0-ULP identical to uncropped M!
+    bool ffn_x_fp8_ready = false;
+    bool router_ready = false;
+    const bool can_fuse_attn_to_ffn =
+        ((M_q > 128 && !binv_mhc_smallm) || force_prefill_kernels || (M_q < M)) && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
+        (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
+    // Pass 16H: Wire Pass 16C direct_moe_ag (zero standalone pack kernel!) & h4_b-skip (zero 40 KiB/row h4_b!)
+    // into SP single-layer / Cyclic-4 CED L20..L34 path (100% 0-ULP bit-exact!).
+    const int M_sp_q_stride = sp_active ? ((M_q + 3) / 4) : M_q;
+    const size_t moe_ag_q_bytes = static_cast<size_t>(M_sp_q_stride) * kSpMoeAgRowBytes;
+    const size_t q_local_cap_m =
+        static_cast<size_t>(cfg_.max_batch_tokens) * (kNumHeads / weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
+    const bool ffn_hilo_avail = mhc_onthefly_fp32_ || (d_hc_ffn_hilo_[layer_id] != nullptr);
+    const bool use_mhc_p13e_s2 =
+        sp_active && can_fuse_attn_to_ffn && ffn_hilo_avail &&
+        env_prefill_mhc_p13e() && !(env_prefill_mhc64() && M_mhc_q >= 1024);
+    const bool use_direct_moe_ag =
+        use_mhc_p13e_s2 && env_prefill_mhc_direct_moe_ag() &&
+        (H == kHiddenSize) && (kTopK == 6) && (4u * moe_ag_q_bytes <= q_local_cap_m);
+    // Pass 22A / 24B: Pick rank-disjoint peer quarter (Block-SP) or 3-bank Bank 2 (Cyclic-4)
+    // so FFN hc_post/hc_comb NEVER alias Attention's Bank 0 or Bank 1!
+    const size_t attn_sk_q_off = attn_sinkhorn_full_m ? static_cast<size_t>(mix_q_off) : 0u;
+    float* const pm_b_sp_q = pm_b_sp + attn_sk_q_off * kHcMult;
+    float* const post_sp_q = post_sp + attn_sk_q_off * kHcMult;
+    float* const comb_sp_q = comb_sp + attn_sk_q_off * 16u;
+    const size_t alt_hc_ro = (sp_cyclic4 && c4_hc_3bank_ok)
+        ? (2u * c4_hc_bank_stride)
+        : (sp_cyclic4
+               ? static_cast<size_t>(M_mhc)
+               : (static_cast<size_t>((R == 0) ? 1 : 0) * static_cast<size_t>(M_sp_stride)));
+    const bool next_hilo_ok_for_skip =
+        (next_lw_for_fusion == nullptr) || mhc_onthefly_fp32_ ||
+        ((layer_id + 1 < kNumLayers) && (d_hc_attn_hilo_[layer_id + 1] != nullptr));
+    const bool use_skip_h4b =
+        use_mhc_p13e_s2 && env_prefill_mhc_skip_h4b() && next_hilo_ok_for_skip &&
+        (d_sub_out_band_bf16_ != nullptr) && (sp_cyclic4 || comm_.w2_direct_mr_enabled) &&
+        (alt_hc_ro + static_cast<size_t>(M_mhc_q) <= static_cast<size_t>(cfg_.max_batch_tokens));
+    if (last_prefill_diag_.pp_mode == 0 && sp_active && M_q == last_prefill_diag_.ma) {
+        last_prefill_diag_.use_skip_h4b = use_skip_h4b ? 1 : 0;
+    }
+    float* ffn_post_sp = use_skip_h4b ? (d_hc_post_ + alt_hc_ro * kHcMult) : post_sp_q;
+    float* ffn_comb_sp = use_skip_h4b ? (d_hc_comb_ + alt_hc_ro * 16u) : comb_sp_q;
+    if (can_fuse_attn_to_ffn) {
+        attn_mhc_task.ensure_ran(stream_);
+        prof_start();
+        if (ffn_hilo_avail) {
+            bool s2_sinkhorn_done = false;
+            const void* ffn_w_ptr = mhc_onthefly_fp32_ ? lw.hc_ffn_fn.data : static_cast<const void*>(d_hc_ffn_hilo_[layer_id]);
+            if (env_prefill_mhc_p13e()) {
+                if (sp_active) {
+                    if (M_mhc_q > 0) {
+                        if (env_prefill_mhc64() && M_mhc_q >= 1024) {
+                            const int g = ds41_mhc64_grid(M_mhc_q, sm_count_, /*write_x_norm=*/1);
+                            if (mhc_onthefly_fp32_) {
+                                rt_mhc_post_update_next_fused_mhc64_kernel<true, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                    h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                    pm_b_sp_q, ffn_w_ptr,
+                                    static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                    h4_b_sp, mix_sp, x_sp, fp8_sp, sc_sp,
+                                    M_mhc_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                            } else {
+                                rt_mhc_post_update_next_fused_mhc64_kernel<true, false><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                    h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                    pm_b_sp_q, ffn_w_ptr,
+                                    static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                    h4_b_sp, mix_sp, x_sp, fp8_sp, sc_sp,
+                                    M_mhc_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                            }
+                        } else {
+                            uint8_t* direct_packed_q = use_direct_moe_ag
+                                ? (reinterpret_cast<uint8_t*>(d_q_local_) + static_cast<size_t>(R) * moe_ag_q_bytes)
+                                : nullptr;
+                            const bool skip_local_fp8 = use_direct_moe_ag && sp_cyclic4;
+                            const uint4* p21b_hilo_s2 = get_p21b_hilo(lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id]);
+                            if (ds41::prefill_p21b::should_use_mhc_p21b(
+                                    p21b_mhc_on, M_mhc_q, H, p21b_hilo_s2 != nullptr,
+                                    lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16)) {
+                                const int g = ds41::prefill_p21b::mhc_p21b_grid(M_mhc_q, sm_count_, /*write_x_norm=*/1);
+                                router_ready = launch_ffn_mhc_p21b(
+                                    lw, g, M_mhc_q, h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                    pm_b_sp_q, p21b_hilo_s2, use_skip_h4b ? nullptr : h4_b_sp,
+                                    pm_a_sp_q, ffn_post_sp, ffn_comb_sp, get_p21b_x_scratch(g), x_sp,
+                                    skip_local_fp8 ? nullptr : fp8_sp, skip_local_fp8 ? nullptr : sc_sp,
+                                    direct_packed_q, ds41::prefill_p21b::kMoeAgLegacyRowBytes,
+                                    rsqrt_sp, d_router_raw_, stream_,
+                                    !last_moe_only && (M_q >= 4096 || (sp_cyclic4 && force_prefill_kernels)) &&
+                                    (sp_cyclic4 || M == M_q));
+                                s2_sinkhorn_done = true;
+                            } else {
+                                const int g = ds41_mhc_p13e_grid(M_mhc_q, sm_count_, /*write_x_norm=*/1);
+                                if (mhc_onthefly_fp32_) {
+                                    rt_mhc_post_update_next_fused_p13e_kernel<true, true><<<g, 128, 0, stream_>>>(
+                                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                        pm_b_sp_q, ffn_w_ptr,
+                                        static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                        use_skip_h4b ? nullptr : h4_b_sp, mix_sp, x_sp,
+                                        skip_local_fp8 ? nullptr : fp8_sp, skip_local_fp8 ? nullptr : sc_sp,
+                                        M_mhc_q, H, kRmsNormEps, /*write_x_norm=*/1,
+                                        /*sub_band_cols=*/0, direct_packed_q);
+                                } else {
+                                    rt_mhc_post_update_next_fused_p13e_kernel<true, false><<<g, 128, 0, stream_>>>(
+                                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                        pm_b_sp_q, ffn_w_ptr,
+                                        static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                        use_skip_h4b ? nullptr : h4_b_sp, mix_sp, x_sp,
+                                        skip_local_fp8 ? nullptr : fp8_sp, skip_local_fp8 ? nullptr : sc_sp,
+                                        M_mhc_q, H, kRmsNormEps, /*write_x_norm=*/1,
+                                        /*sub_band_cols=*/0, direct_packed_q);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if (env_prefill_mhc64() && M_q >= 1024) {
+                        const int g = ds41_mhc64_grid(M_q, sm_count_, /*write_x_norm=*/1);
+                        if (mhc_onthefly_fp32_) {
+                            rt_mhc_post_update_next_fused_mhc64_kernel<false, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pre_mix_b_, ffn_w_ptr,
+                                static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                d_h4_b_, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                        } else {
+                            rt_mhc_post_update_next_fused_mhc64_kernel<false, false><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pre_mix_b_, ffn_w_ptr,
+                                static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                d_h4_b_, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                        }
+                    } else {
+                        const int g = ds41_mhc_p13e_grid(M_q, sm_count_, /*write_x_norm=*/1);
+                        if (mhc_onthefly_fp32_) {
+                            rt_mhc_post_update_next_fused_p13e_kernel<false, true><<<g, 128, 0, stream_>>>(
+                                d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pre_mix_b_, ffn_w_ptr,
+                                static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                d_h4_b_, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                        } else {
+                            rt_mhc_post_update_next_fused_p13e_kernel<false, false><<<g, 128, 0, stream_>>>(
+                                d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pre_mix_b_, ffn_w_ptr,
+                                static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                                d_h4_b_, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                        }
+                    }
+                }
+            } else if (sp_active) {
+                if (M_mhc_q > 0) {
+                    if (mhc_onthefly_fp32_) {
+                        rt_mhc_post_update_next_fused_hilo_kernel<true, true><<<(M_mhc_q + 15) / 16, 128, 0, stream_>>>(
+                            h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                            pm_b_sp_q, ffn_w_ptr,
+                            static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                            h4_b_sp, mix_sp, x_sp, fp8_sp, sc_sp,
+                            M_mhc_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                    } else {
+                        rt_mhc_post_update_next_fused_hilo_kernel<true, false><<<(M_mhc_q + 15) / 16, 128, 0, stream_>>>(
+                            h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                            pm_b_sp_q, ffn_w_ptr,
+                            static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                            h4_b_sp, mix_sp, x_sp, fp8_sp, sc_sp,
+                            M_mhc_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                    }
+                }
+            } else {
+                if (mhc_onthefly_fp32_) {
+                    rt_mhc_post_update_next_fused_hilo_kernel<false, true><<<(M_q + 15) / 16, 128, 0, stream_>>>(
+                        d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                        d_pre_mix_b_, ffn_w_ptr,
+                        static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                        d_h4_b_, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        M_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                } else {
+                    rt_mhc_post_update_next_fused_hilo_kernel<false, false><<<(M_q + 15) / 16, 128, 0, stream_>>>(
+                        d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                        d_pre_mix_b_, ffn_w_ptr,
+                        static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                        d_h4_b_, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        M_q, H, kRmsNormEps, /*write_x_norm=*/1);
+                }
+            }
+            if (M_mhc_q > 0 && !s2_sinkhorn_done) {
+                rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+                    mix_sp,
+                    lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype,
+                    lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+                    sp_active ? pm_a_sp_q : d_pm_q, ffn_post_sp, ffn_comb_sp, M_mhc_q);
+            }
+        } else {
+            if (sp_active) {
+                if (M_mhc_q > 0) {
+                    rt_mhc_post_update_next_fused_f32_kernel<true><<<(M_mhc_q + 31) / 32, 256, 0, stream_>>>(
+                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                        pm_b_sp_q, static_cast<const float*>(lw.hc_ffn_fn.data),
+                        h4_b_sp, mix_sp, x_sp, rsqrt_sp, M_mhc_q, H, kRmsNormEps);
+                }
+            } else {
+                rt_mhc_post_update_next_fused_f32_kernel<false><<<(M_q + 31) / 32, 256, 0, stream_>>>(
+                    d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_,
+                    d_pre_mix_b_, static_cast<const float*>(lw.hc_ffn_fn.data),
+                    d_h4_b_, d_hc_mixes_, d_x_norm_, d_mhc_rsqrt_, M_q, H, kRmsNormEps);
+            }
+            if (M_mhc_q > 0) {
+                rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+                    mix_sp,
+                    lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype,
+                    lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+                    sp_active ? pm_a_sp_q : d_pm_q, post_sp, comb_sp, M_mhc_q);
+                rt_rmsnorm_scale_and_quant_fp8_kernel<<<x_q_grid_q, 128, 0, stream_>>>(
+                    x_sp, rsqrt_sp, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                    fp8_sp, sc_sp, M_mhc_q, H);
+            }
+        }
+        ffn_x_fp8_ready = true;
+        if (op_prof_) prof_end(op_prof_->mhc_ffn_ms);
+    } else if (can_fuse_smallm_attn_to_ffn) {
+        prof_start();
+        bool pdl_fused_done = false;
+        float* const rsqrt_h4b = (d_mhc_rsqrt_b_ != nullptr) ? d_mhc_rsqrt_b_ : d_mhc_rsqrt_;
+        if (want_pdl_attn_to_ffn) {
+            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> attn_ar_guard(
+                &comm_.set_next_ar_overlap_fn, attn_mhc_task.make_callback());
+            if (attn_wh_armed) {
+                if (!comm_.wormhole_finish_fused_mhc_epilogue(
+                        d_h4, d_hc_post_, d_hc_comb_,
+                        d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                        d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, attn_wh_high_m, stream_)) {
+                    if (err_out) *err_out = "TP4 Pass 15Q Wormhole fused mHC epilogue (attn->ffn) failed";
+                    return false;
+                }
+                pdl_fused_done = true;
+            } else if (attn_dmr_armed) {
+                if (!comm_.direct_mr_finish_fused_mhc_epilogue(
+                        d_h4, d_hc_post_, d_hc_comb_,
+                        d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                        d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, attn_dmr_use_rsag, stream_)) {
+                    if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave fused mHC epilogue (attn->ffn) failed";
+                    return false;
+                }
+                pdl_fused_done = true;
+            } else {
+                const uint32_t seq = comm_seq_++;
+                if (!comm::ring_p41a_staged_epilogue(comm_, binv_mhc_smallm,
+                        d_sub_out_, d_h4, d_hc_post_, d_hc_comb_,
+                        d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                        d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_, seq, &pdl_fused_done)) {
+                    if (err_out) *err_out = "TP4 Pass 15C fused Ring-mHC epilogue (attn->ffn) failed";
+                    return false;
+                }
+                if (!pdl_fused_done) {
+                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true)) {
+                        return false;
+                    }
+                }
+            }
+            // Attribute the inseparable receive/post-update to attn_wo_ar.
+            stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
+        }
+        // Pass 17B Safety Spec #4: Guarantee deferred Attention mHC ran EXACTLY ONCE before any
+        // fallback post-update kernel reads `d_hc_post_`/`d_hc_comb_`/`d_pre_mix_b_`!
+        attn_mhc_task.ensure_ran(stream_);
+        if (!pdl_fused_done) {
+            if (env_decode_fused() && H == kHiddenSize && d_mhc_x_raw_tmp_ != nullptr &&
+                d_mhc_sq_h4_8_ != nullptr && d_mhc_sq_x_8_ != nullptr) {
+                ds41::decode_fused::launch_mhc_post_update_rsqrt_premix_p12<false>(
+                    d_h4, d_sub_out_, d_hc_post_, d_hc_comb_,
+                    d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                    d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
+                    d_mhc_x_raw_tmp_, d_mhc_sq_h4_8_, d_mhc_sq_x_8_,
+                    M, H, kRmsNormEps, stream_);
+            } else {
+                rt_mhc_post_update_rsqrt_premix_kernel<false><<<M, 256, 0, stream_>>>(
+                    d_h4, d_sub_out_, d_hc_post_, d_hc_comb_,
+                    d_pre_mix_b_, static_cast<const __nv_bfloat16*>(lw.ffn_norm.data),
+                    d_h4_b_, rsqrt_h4b, d_x_norm_, d_act_fp8_, d_act_scale_,
+                    M, H, kRmsNormEps);
+            }
+        }
+        if (defer_ffn_mhc) {
+            ffn_mhc_task.arm([&, rsqrt_h4b](cudaStream_t s) {
+                mark_mhc(s, p38a::MoeMhcStart);
+                (void)launch_mhc_proj_smallm_split(
+                    d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, s,
+                    &lw.hc_ffn_scale, &lw.hc_ffn_base, d_pre_mix, d_hc_post_, d_hc_comb_);
+                mark_mhc(s, p38a::MoeMhcEnd);
+            });
+        } else {
+            (void)launch_mhc_proj_smallm_split(
+                d_h4_b_, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id], rsqrt_h4b, M, stream_,
+                &lw.hc_ffn_scale, &lw.hc_ffn_base, d_pre_mix, d_hc_post_, d_hc_comb_);
+        }
+        ffn_x_fp8_ready = true;
+        if (op_prof_) prof_end(op_prof_->mhc_ffn_ms);
+    } else {
+        attn_mhc_task.ensure_ran(stream_);
+        prof_start();
+        if (sp_active) {
+            rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, M_mhc_q), 256, 0, stream_>>>(
+                h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q, h4_b_sp, M_mhc_q, H);
+        } else {
+            rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, M_q), 256, 0, stream_>>>(
+                d_h4_q, d_sub_out_, d_hc_post_, d_hc_comb_, d_h4_b_, M_q, H);
+        }
+        if (op_prof_) prof_end(op_prof_->mhc_attn_ms);
+
+        prof_start();
+        const int sk_used = launch_mhc_proj(h4_b_sp, lw.hc_ffn_fn, d_hc_ffn_hilo_[layer_id]);
+        rt_mhc_split_sinkhorn_kernel<<<M_mhc_q, 16, 0, stream_>>>(
+            mix_sp,
+            lw.hc_ffn_scale.data, lw.hc_ffn_scale.dtype,
+            lw.hc_ffn_base.data, lw.hc_ffn_base.dtype,
+            sp_active ? pm_a_sp_q : d_pm_q, ffn_post_sp, ffn_comb_sp, M_mhc_q,
+            sk_used ? d_sub_out_ : nullptr,
+            sk_used ? rsqrt_sp : nullptr,
+            sk_used ? sk_used : 4);
+
+        const bool fuse_q = (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
+        rt_mhc_pre_mix_rmsnorm_kernel<<<M_mhc_q, 256, 0, stream_>>>(
+            h4_b_sp, pm_b_sp_q, lw.ffn_norm.data, lw.ffn_norm.dtype, x_sp, M_mhc_q, H, kRmsNormEps,
+            fuse_q ? fp8_sp : nullptr, fuse_q ? sc_sp : nullptr);
+        ffn_x_fp8_ready = fuse_q;
+        if (op_prof_) prof_end(op_prof_->mhc_ffn_ms);
+    }
+
+    const bool can_fuse_smallm_ffn_to_next =
+        (!force_prefill_kernels) && (M_q == M) && (next_lw_for_fusion != nullptr) && (M <= 128 || binv_mhc_smallm) && !sp_active &&
+        (next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32) &&
+        (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
+    const bool want_pdl_ffn_to_next =
+        can_fuse_smallm_ffn_to_next && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
+        (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
+        env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
+        static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
+
+    bool moe_wh_armed = false;
+    bool moe_wh_high_m = false;
+    const std::function<void(cudaStream_t)> ffn_ar_cb =
+        (!want_pdl_ffn_to_next && ffn_mhc_task.is_armed()) ? ffn_mhc_task.make_callback() : nullptr;
+    bool moe_dmr_armed = false;
+    bool moe_dmr_use_rsag = false;
+    bool moe_wh_2w_armed = false;
+    // Keep attention, KV writes and both mHC projections on the original
+    // BINV path. Only the terminal row has a consumer after L39 routing.
+    const int moe_first = last_moe_only ? M_q - 1 : 0;
+    const int moe_rows = M_q - moe_first;
+    stamp_decode(p36a::offset(layer_id, p36a::RouterShared));
+    if (moe_stamps) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(moe_stamps);
+    if (!run_moe_sublayer(layer_id, moe_rows, d_x_norm_ + moe_first * H, d_sub_out_, err_out,
+                          ffn_x_fp8_ready, sp_active, force_prefill_kernels,
+                          /*skip_allreduce=*/want_pdl_ffn_to_next, sp_cyclic4, c4_q_off,
+                          &moe_wh_armed, &moe_wh_high_m,
+                          use_direct_moe_ag, use_skip_h4b ? d_sub_out_band_bf16_ : nullptr,
+                          ffn_ar_cb ? &ffn_ar_cb : nullptr,
+                          &moe_dmr_armed, &moe_dmr_use_rsag, &moe_wh_2w_armed, moe_first, short_prompt_lpt, router_ready)) {
+        return false;
+    }
+
+    if (moe_stamps) p36a::stamp_kernel<<<1, 1, 0, stream_>>>(moe_stamps + 1);
+
+    // 3. FFN Post-Update — super-fused with Layer L+1 Attention mHC when next_lw_for_fusion provided!
+    const bool can_fuse_ffn_to_next =
+        (next_lw_for_fusion != nullptr) && ((M_q > 128 && !binv_mhc_smallm) || force_prefill_kernels) &&
+        (next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32) &&
+        (next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 63) == 0);
+    prof_start();
+    if (can_fuse_ffn_to_next) {
+        ffn_mhc_task.ensure_ran(stream_);
+        bool s3_sinkhorn_done = false;
+        int  s3_next_hc_bank  = 0;
+        const int next_lid = layer_id + 1;
+        const bool next_attn_hilo_avail =
+            mhc_onthefly_fp32_ || (next_lid < kNumLayers && d_hc_attn_hilo_[next_lid] != nullptr);
+        if (next_attn_hilo_avail) {
+            const void* next_w_ptr = mhc_onthefly_fp32_
+                ? next_lw_for_fusion->hc_attn_fn.data
+                : static_cast<const void*>(d_hc_attn_hilo_[next_lid]);
+            const int need_x_norm = (is_kv_source_layer(next_lid) || is_index_source_layer(next_lid)) ? 1 : 0;
+            if (env_prefill_mhc_p13e()) {
+                if (sp_active) {
+                    if (M_mhc_q > 0) {
+                        if (use_skip_h4b) {
+                            const bool p21b_s3_elig = (!sp_cyclic4 || c4_hc_3bank_ok);
+                            const uint4* p21b_hilo_s3 = p21b_s3_elig
+                                ? get_p21b_hilo(next_lw_for_fusion->hc_attn_fn,
+                                                (next_lid < kNumLayers) ? d_hc_attn_hilo_[next_lid] : nullptr)
+                                : nullptr;
+                            if (p21b_s3_elig && ds41::prefill_p21b::should_use_mhc_p21b(
+                                    p21b_mhc_on, M_mhc_q, H, p21b_hilo_s3 != nullptr,
+                                    next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16)) {
+                                const int g = ds41::prefill_p21b::mhc_p21b_grid(M_mhc_q, sm_count_, need_x_norm);
+                                const int next_bank = sp_cyclic4 ? (1 - attn_hc_bank) : 0;
+                                float* const next_post_sp = sp_cyclic4
+                                    ? (d_hc_post_ + static_cast<size_t>(next_bank) * c4_hc_bank_stride * kHcMult)
+                                    : post_sp;
+                                float* const next_comb_sp = sp_cyclic4
+                                    ? (d_hc_comb_ + static_cast<size_t>(next_bank) * c4_hc_bank_stride * 16u)
+                                    : comb_sp;
+                                rt_mhc_p21b_128t_kernel<1><<<g, 128, 0, stream_>>>(
+                                    h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                    d_sub_out_band_bf16_, ffn_post_sp, ffn_comb_sp,
+                                    pm_a_sp_q, p21b_hilo_s3,
+                                    next_lw_for_fusion->hc_attn_scale.data, next_lw_for_fusion->hc_attn_scale.dtype,
+                                    next_lw_for_fusion->hc_attn_base.data, next_lw_for_fusion->hc_attn_base.dtype,
+                                    static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                    nullptr, pm_b_sp, next_post_sp, next_comb_sp,
+                                    get_p21b_x_scratch(g), x_sp, fp8_sp, sc_sp, nullptr,
+                                    M_mhc_q, H, kRmsNormEps, need_x_norm, /*x_norm_evict_last=*/false,
+                                    /*ffn_band_cols=*/0, /*ffn_band_row_stride=*/0);
+                                s3_sinkhorn_done = true;
+                                s3_next_hc_bank  = next_bank;
+                            } else {
+                                const int g = ds41_mhc_p13e_grid(M_mhc_q, sm_count_, need_x_norm);
+                                if (mhc_onthefly_fp32_) {
+                                    rt_mhc_post_update_next_fused_p13e_skip_h4b_kernel<true><<<g, 128, 0, stream_>>>(
+                                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                        d_sub_out_band_bf16_, ffn_post_sp, ffn_comb_sp,
+                                        pm_a_sp_q, next_w_ptr,
+                                        static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                        mix_sp, x_sp, fp8_sp, sc_sp,
+                                        M_mhc_q, H, kRmsNormEps, need_x_norm, /*ffn_band_cols=*/0);
+                                } else {
+                                    rt_mhc_post_update_next_fused_p13e_skip_h4b_kernel<false><<<g, 128, 0, stream_>>>(
+                                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                                        d_sub_out_band_bf16_, ffn_post_sp, ffn_comb_sp,
+                                        pm_a_sp_q, next_w_ptr,
+                                        static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                        mix_sp, x_sp, fp8_sp, sc_sp,
+                                        M_mhc_q, H, kRmsNormEps, need_x_norm, /*ffn_band_cols=*/0);
+                                }
+                            }
+                        } else if (env_prefill_mhc64() && M_mhc_q >= 1024) {
+                            const int g = ds41_mhc64_grid(M_mhc_q, sm_count_, need_x_norm);
+                            if (mhc_onthefly_fp32_) {
+                                rt_mhc_post_update_next_fused_mhc64_kernel<true, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                    h4_b_sp, d_sub_out_bf16_, ffn_post_sp, ffn_comb_sp,
+                                    pm_a_sp_q, next_w_ptr,
+                                    static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                    h4_a_sp_q, mix_sp, x_sp, fp8_sp, sc_sp,
+                                    M_mhc_q, H, kRmsNormEps, need_x_norm);
+                            } else {
+                                rt_mhc_post_update_next_fused_mhc64_kernel<true, false><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                    h4_b_sp, d_sub_out_bf16_, ffn_post_sp, ffn_comb_sp,
+                                    pm_a_sp_q, next_w_ptr,
+                                    static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                    h4_a_sp_q, mix_sp, x_sp, fp8_sp, sc_sp,
+                                    M_mhc_q, H, kRmsNormEps, need_x_norm);
+                            }
+                        } else {
+                            const int g = ds41_mhc_p13e_grid(M_mhc_q, sm_count_, need_x_norm);
+                            if (mhc_onthefly_fp32_) {
+                                rt_mhc_post_update_next_fused_p13e_kernel<true, true><<<g, 128, 0, stream_>>>(
+                                    h4_b_sp, d_sub_out_bf16_, ffn_post_sp, ffn_comb_sp,
+                                    pm_a_sp_q, next_w_ptr,
+                                    static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                    h4_a_sp_q, mix_sp, x_sp, fp8_sp, sc_sp,
+                                    M_mhc_q, H, kRmsNormEps, need_x_norm);
+                            } else {
+                                rt_mhc_post_update_next_fused_p13e_kernel<true, false><<<g, 128, 0, stream_>>>(
+                                    h4_b_sp, d_sub_out_bf16_, ffn_post_sp, ffn_comb_sp,
+                                    pm_a_sp_q, next_w_ptr,
+                                    static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                    h4_a_sp_q, mix_sp, x_sp, fp8_sp, sc_sp,
+                                    M_mhc_q, H, kRmsNormEps, need_x_norm);
+                            }
+                        }
+                    }
+                } else {
+                    if (env_prefill_mhc64() && M_q >= 1024) {
+                        const int g = ds41_mhc64_grid(M_q, sm_count_, need_x_norm);
+                        if (mhc_onthefly_fp32_) {
+                            rt_mhc_post_update_next_fused_mhc64_kernel<false, true><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pm_q, next_w_ptr,
+                                static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                d_h4_q, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, need_x_norm);
+                        } else {
+                            rt_mhc_post_update_next_fused_mhc64_kernel<false, false><<<g, 256, kMhc64DynSmemBytes, stream_>>>(
+                                d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pm_q, next_w_ptr,
+                                static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                d_h4_q, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, need_x_norm);
+                        }
+                    } else {
+                        const int g = ds41_mhc_p13e_grid(M_q, sm_count_, need_x_norm);
+                        if (mhc_onthefly_fp32_) {
+                            rt_mhc_post_update_next_fused_p13e_kernel<false, true><<<g, 128, 0, stream_>>>(
+                                d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pm_q, next_w_ptr,
+                                static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                d_h4_q, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, need_x_norm);
+                        } else {
+                            rt_mhc_post_update_next_fused_p13e_kernel<false, false><<<g, 128, 0, stream_>>>(
+                                d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                                d_pm_q, next_w_ptr,
+                                static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                                d_h4_q, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                                M_q, H, kRmsNormEps, need_x_norm);
+                        }
+                    }
+                }
+            } else if (sp_active) {
+                if (M_mhc_q > 0) {
+                    if (mhc_onthefly_fp32_) {
+                        rt_mhc_post_update_next_fused_hilo_kernel<true, true><<<(M_mhc_q + 15) / 16, 128, 0, stream_>>>(
+                            h4_b_sp, d_sub_out_bf16_, post_sp, comb_sp,
+                            pm_a_sp_q, next_w_ptr,
+                            static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                            h4_a_sp_q, mix_sp, x_sp, fp8_sp, sc_sp,
+                            M_mhc_q, H, kRmsNormEps, need_x_norm);
+                    } else {
+                        rt_mhc_post_update_next_fused_hilo_kernel<true, false><<<(M_mhc_q + 15) / 16, 128, 0, stream_>>>(
+                            h4_b_sp, d_sub_out_bf16_, post_sp, comb_sp,
+                            pm_a_sp_q, next_w_ptr,
+                            static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                            h4_a_sp_q, mix_sp, x_sp, fp8_sp, sc_sp,
+                            M_mhc_q, H, kRmsNormEps, need_x_norm);
+                    }
+                }
+            } else {
+                if (mhc_onthefly_fp32_) {
+                    rt_mhc_post_update_next_fused_hilo_kernel<false, true><<<(M_q + 15) / 16, 128, 0, stream_>>>(
+                        d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                        d_pm_q, next_w_ptr,
+                        static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        d_h4_q, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        M_q, H, kRmsNormEps, need_x_norm);
+                } else {
+                    rt_mhc_post_update_next_fused_hilo_kernel<false, false><<<(M_q + 15) / 16, 128, 0, stream_>>>(
+                        d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                        d_pm_q, next_w_ptr,
+                        static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        d_h4_q, d_hc_mixes_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        M_q, H, kRmsNormEps, need_x_norm);
+                }
+            }
+        } else {
+            if (sp_active) {
+                if (M_mhc_q > 0) {
+                    rt_mhc_post_update_next_fused_f32_kernel<true><<<(M_mhc_q + 31) / 32, 256, 0, stream_>>>(
+                        h4_b_sp, d_sub_out_bf16_, post_sp, comb_sp,
+                        pm_a_sp_q, static_cast<const float*>(next_lw_for_fusion->hc_attn_fn.data),
+                        h4_a_sp_q, mix_sp, x_sp, rsqrt_sp, M_mhc_q, H, kRmsNormEps);
+                }
+            } else {
+                rt_mhc_post_update_next_fused_f32_kernel<false><<<(M_q + 31) / 32, 256, 0, stream_>>>(
+                    d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                    d_pm_q, static_cast<const float*>(next_lw_for_fusion->hc_attn_fn.data),
+                    d_h4_q, d_hc_mixes_, d_x_norm_, d_mhc_rsqrt_, M_q, H, kRmsNormEps);
+            }
+            if (M_mhc_q > 0) {
+                rt_rmsnorm_scale_and_quant_fp8_kernel<<<x_q_grid_q, 128, 0, stream_>>>(
+                    x_sp, rsqrt_sp, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                    fp8_sp, sc_sp, M_mhc_q, H);
+            }
+        }
+        if (next_attn_carry_out) {
+            *next_attn_carry_out = ds41::mhc_behind_ar::MhcLayerCarryState::fully_precomputed();
+            next_attn_carry_out->attn_mhc_sinkhorn_done = s3_sinkhorn_done;
+            next_attn_carry_out->attn_hc_bank           = s3_next_hc_bank;
+        }
+        if (!sp_active && env_prefill_discard_l2() &&
+            (env_batch_invariant_exact() == 0 || M_q > 1024 || force_prefill_kernels) && M_q >= 256) {
+            ds41::prefill_p15o::launch_p15o_discard_l2_range(
+                d_sub_out_, static_cast<size_t>(M_q) * static_cast<size_t>(H) * sizeof(float), stream_);
+        }
+    } else if (can_fuse_smallm_ffn_to_next) {
+        const int next_lid = layer_id + 1;
+        const __nv_bfloat16* next_hilo = (next_lid < kNumLayers) ? d_hc_attn_hilo_[next_lid] : nullptr;
+        bool pdl_fused_done = false;
+        if (want_pdl_ffn_to_next) {
+            ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ffn_ar_guard(
+                &comm_.set_next_ar_overlap_fn, ffn_mhc_task.make_callback());
+            if (moe_wh_2w_armed) {
+                if (!comm_.wormhole_2wave_finish_fused_mhc_epilogue(
+                        d_h4_b_, d_hc_post_, d_hc_comb_,
+                        d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_)) {
+                    if (err_out) *err_out = "TP4 Pass 17D 2-Wave Wormhole fused mHC epilogue (ffn->next) failed";
+                    return false;
+                }
+                pdl_fused_done = true;
+            } else if (moe_dmr_armed) {
+                if (!comm_.direct_mr_finish_fused_mhc_epilogue(
+                        d_h4_b_, d_hc_post_, d_hc_comb_,
+                        d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, moe_dmr_use_rsag, stream_)) {
+                    if (err_out) *err_out = "TP4 Pass 17D Direct-MR 1-Wave fused mHC epilogue (ffn->next) failed";
+                    return false;
+                }
+                pdl_fused_done = true;
+            } else if (moe_wh_armed) {
+                if (!comm_.wormhole_finish_fused_mhc_epilogue(
+                        d_h4_b_, d_hc_post_, d_hc_comb_,
+                        d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, moe_wh_high_m, stream_)) {
+                    if (err_out) *err_out = "TP4 Pass 15Q Wormhole fused mHC epilogue (ffn->next) failed";
+                    return false;
+                }
+                pdl_fused_done = true;
+            } else {
+                const uint32_t seq = comm_seq_++;
+                if (!comm::ring_p41a_staged_epilogue(comm_, binv_mhc_smallm,
+                        d_sub_out_, d_h4_b_, d_hc_post_, d_hc_comb_,
+                        d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                        d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                        d_pdl_epilogue_scratch_, M, H, kRmsNormEps, stream_, seq, &pdl_fused_done)) {
+                    if (err_out) *err_out = "TP4 Pass 15C fused Ring-mHC epilogue (ffn->next) failed";
+                    return false;
+                }
+                if (!pdl_fused_done) {
+                    if (!run_allreduce_f32(d_sub_out_, static_cast<size_t>(M) * H, err_out, /*bf16_ag_exact=*/true)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Pass 17B Safety Spec #4: Guarantee deferred FFN mHC ran EXACTLY ONCE before fallback!
+        ffn_mhc_task.ensure_ran(stream_);
+        if (!pdl_fused_done) {
+            if (env_decode_fused() && H == kHiddenSize && d_mhc_x_raw_tmp_ != nullptr &&
+                d_mhc_sq_h4_8_ != nullptr && d_mhc_sq_x_8_ != nullptr) {
+                ds41::decode_fused::launch_mhc_post_update_rsqrt_premix_p12<false>(
+                    d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                    d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                    d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                    d_mhc_x_raw_tmp_, d_mhc_sq_h4_8_, d_mhc_sq_x_8_,
+                    M, H, kRmsNormEps, stream_);
+            } else {
+                rt_mhc_post_update_rsqrt_premix_kernel<false><<<M, 256, 0, stream_>>>(
+                    d_h4_b_, d_sub_out_, d_hc_post_, d_hc_comb_,
+                    d_pre_mix, static_cast<const __nv_bfloat16*>(next_lw_for_fusion->attn_norm.data),
+                    d_h4, d_mhc_rsqrt_, d_x_norm_, d_act_fp8_, d_act_scale_,
+                    M, H, kRmsNormEps);
+            }
+        }
+        const bool defer_next_attn_mhc = ds41::mhc_behind_ar::can_defer_mhc_behind_ar({
+            mhc_behind_ar_,
+            force_prefill_kernels,
+            sp_active,
+            M,
+            M_q,
+            H,
+            weights_->world_size(),
+            ar_overlap_avail,
+            next_lw_for_fusion->hc_attn_fn.dtype == ds41::pack::DTYPE_F32,
+            next_lw_for_fusion->attn_norm.dtype == ds41::pack::DTYPE_BF16,
+            has_p17b_scratch,
+        });
+        if (defer_next_attn_mhc) {
+            // Pass 17B: Defer Layer L+1 Attention mHC projection into Layer L+1 Attention's AR window!
+            // `d_x_norm_`, `d_act_fp8_`, `d_act_scale_`, and `d_mhc_rsqrt_` (of `d_h4`) are ALREADY READY!
+            if (next_attn_carry_out) {
+                *next_attn_carry_out = ds41::mhc_behind_ar::MhcLayerCarryState::input_only_deferred_mhc();
+            }
+        } else {
+            (void)launch_mhc_proj_smallm_split(
+                d_h4, next_lw_for_fusion->hc_attn_fn, next_hilo, d_mhc_rsqrt_, M, stream_,
+                &next_lw_for_fusion->hc_attn_scale, &next_lw_for_fusion->hc_attn_base,
+                d_pre_mix_b_, d_hc_post_, d_hc_comb_);
+            if (next_attn_carry_out) {
+                *next_attn_carry_out = ds41::mhc_behind_ar::MhcLayerCarryState::fully_precomputed();
+            }
+        }
+    } else {
+        // Boundary layers (L=0->1, L=13->14, L=39->final) or non-fused Step 3:
+        // Guarantee deferred FFN mHC ran EXACTLY ONCE before `rt_mhc_post_update_kernel` reads `d_hc_post_/d_hc_comb_`!
+        ffn_mhc_task.ensure_ran(stream_);
+        if (sp_active) {
+            if (M_mhc_q > 0) {
+                if (use_skip_h4b) {
+                    rt_mhc_post_update_skip_h4b_kernel<<<dim3((H / 8 + 255) / 256, M_mhc_q), 256, 0, stream_>>>(
+                        h4_a_sp_q, d_sub_out_bf16_, post_sp_q, comb_sp_q,
+                        d_sub_out_band_bf16_, ffn_post_sp, ffn_comb_sp, M_mhc_q, H, /*ffn_band_cols=*/0);
+                } else {
+                    rt_mhc_post_update_kernel<true><<<dim3((H / 8 + 255) / 256, M_mhc_q), 256, 0, stream_>>>(
+                        h4_b_sp, d_sub_out_bf16_, ffn_post_sp, ffn_comb_sp, h4_a_sp_q, M_mhc_q, H);
+                }
+            }
+        } else {
+            rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, moe_rows), 256, 0, stream_>>>(
+                d_h4_b_ + moe_first * H4, d_sub_out_, d_hc_post_ + moe_first * kHcMult,
+                d_hc_comb_ + moe_first * 16, d_h4_q + moe_first * H4, moe_rows, H);
+        }
+    }
+
+    // 4. Opt-in Weightless GLP (`residual_stream_post_layer`): rank-1 projection across all 4 mHC streams
+    if (glp_post_layer_active(layer_id)) {
+        if (sp_active) {
+            if (M_mhc_q > 0) {
+                if (!check_cuda(
+                        ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                            h4_a_sp_q, glp_layer_dir(layer_id), M_mhc_q * kHcMult, H, glp_alpha_, stream_),
+                        "glp_post_layer_sp", err_out)) {
+                    return false;
+                }
+            }
+        } else if (moe_rows > 0) {
+            if (!check_cuda(
+                    ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                        d_h4_q + static_cast<size_t>(moe_first) * H4,
+                        glp_layer_dir(layer_id), moe_rows * kHcMult, H, glp_alpha_, stream_),
+                    "glp_post_layer", err_out)) {
+                return false;
+            }
+        }
+    }
+    if (op_prof_) {
+        prof_end(op_prof_->mhc_ffn_ms);
+        op_prof_->layers_profiled += 1;
+    }
+
+    return check_cuda(cudaGetLastError(), "forward_single_layer_device", err_out);
+}
+

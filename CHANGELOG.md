@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.7.1 — 2026-12-16
+
+Adds live incremental SSE streaming for OpenAI tool calls and Anthropic `/v1/messages`, and modularizes the CUDA runtime and engine sources into thematic fragments.
+
+**Upgrading from v0.6.0 / v0.7.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes.
+
+### Live SSE Streaming (`front/src/dsml_parser.rs`, `front/src/main.rs`)
+
+- Replaced buffered SSE fallback for OpenAI `/v1/chat/completions` with `tools` and Anthropic `/v1/messages` (`stream: true`) with a shared incremental state machine (`StreamingDsmlSseState`).
+- Streams thinking (`reasoning_content` / `thinking_delta`), prose (`content` / `text_delta` with minimal `<｜DSML｜ calls>` suffix holdback), and tool calls live on every step: emits tool headers immediately on `<｜DSML｜ invoke name="...">`, streams `string="true"` parameter values incrementally, and formats `string="false"` parameters via JSON parsing on close tag for exact parity with non-streaming output.
+- Truncated or unclosed tool invocations are left unclosed/unparseable and report `length` / `max_tokens` so clients never execute partial tool arguments; empty-EOS OpenAI streams emit `role: "assistant"` before completion; mid-stream errors emit clean `event: error` frames without `[DONE]` or `message_stop`.
+
+### Modular CUDA Source Layout & Docs
+
+- Split `src/ds41_tp4_runtime.cu` into a 126-line top-level translation unit + 35 thematic `src/runtime/*.cuh` fragments, and `src/ds41_engine.cu` into a 132-line top-level translation unit + 14 thematic `src/engine/*.cuh` fragments, with `Makefile` wildcard dependency tracking and zero functional changes.
+- Added [docs/design-notes.md](docs/design-notes.md) documenting GB10 roofline constraints, `1214` weight entropy measurements, active lossless mechanisms, and empirically rejected designs.
+
 ## v0.7.0 — 2026-12-16
 
 Adds two opt-in features: native Vision and Weightless GLP steering. Both are off by default, and stock text serving is unchanged.

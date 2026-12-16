@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_p24b_ced_crusher_gpu.cu — Pass 24B 4-Rank TP4 0-ULP End-to-End
+// tests/test_p24b_ced_tail_gpu.cu — Pass 24B 4-Rank TP4 0-ULP End-to-End
 //   GPU Verification Suite (Blackwell GB10 sm_121a)
 //
 // Exercises ALL 4 Pass 24B Pillars end-to-end across 4 in-process TP4 ranks

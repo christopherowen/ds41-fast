@@ -889,7 +889,7 @@ inline cudaError_t restore_raw_head(p37d::HeadView view, const int8_t*& raw, cud
 }
 
 // ============================================================================
-// 4. Pass 17F.3: Fused Asym-12 Wave-Parallel Markov Part + Parallel FinalPack
+// 4. Pass 17F.3: Compact Asym-12 Wave-Parallel Markov Part + Parallel FinalPack
 //    + 0-Stack-Frame Parallel Bayes-16 Scorer (100% 0-ULP Bit-Exact!)
 // ============================================================================
 

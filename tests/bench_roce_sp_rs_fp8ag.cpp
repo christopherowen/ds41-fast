@@ -1,4 +1,4 @@
-// ds41-fast Round-3 Banger #R3-4:
+// ds41-fast RoCE SP ReduceScatter + FP8 AllGather benchmark:
 //   Live 200G RoCE RDMA Verbs Benchmark:
 //   Direct-4 BF16 AllReduce vs Sequence-Parallel (BF16 ReduceScatter + x_fp8 AllGather)
 //

@@ -68,7 +68,7 @@ inline bool reset_runtime_slot(Runtime& runtime, int slot) {
 // ============================================================================
 // Rank-Invariant Lockstep TP4 Scheduler
 //
-// Safety invariants:
+// Audit fixes applied:
 //  1. Never exceeds `total_row_budget` even when active streams > budget
 //     (admits first `total_row_budget` streams in canonical request_id order).
 //  2. Real marginal row-cost stop threshold: stops adding speculative rows

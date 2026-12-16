@@ -7,7 +7,7 @@
 //             `launch_dspark_markov_argmax_batched`, `launch_dspark_markov_asym_p17f_part`)
 //             -> cosine > 0.9999, 0-ULP BlockVerify draft_logits_out consistency,
 //             cold-L2 5-step latency speedup (B=1, B=16)!
-//   2. Opt 1 Bonus: Astra 1-AG Top-128 shortlist extract + 0-barrier rollout
+//   2. Opt 1: 1-AllGather Top-128 shortlist extract + 0-barrier rollout
 //             -> 0-diff exact parity vs full-vocab INT8 Markov rollout!
 //   3. Opt 2: On-load FP8 -> MXFP4 dense quantizer (0-bit exact vs host!) +
 //             ALL Blackwell `m16n8k32.e4m3.e2m1` DSpark dense kernels (`main_proj`,
@@ -169,7 +169,7 @@ void make_random_fp8_weight(
 
 // ============================================================================
 // Test 1: Opt 1 — L2-Resident INT8 Markov-256 Head + Cold-L2 5-Step Speedup
-//                 + Astra 1-AG Shortlist Parity
+//                 + 1-AllGather Shortlist Parity
 // ============================================================================
 void test_opt1_markov_int8_and_shortlist(const L2Flusher& flusher, cudaStream_t st) {
     using namespace ds41::dspark_diet_p20a;
@@ -289,7 +289,7 @@ void test_opt1_markov_int8_and_shortlist(const L2Flusher& flusher, cudaStream_t 
         1, K, 0, V_local, 0, D_mk, n_ctas, 12, st, nullptr, 1.0f, 1.0f, -1, -1, nullptr, d_mk_i8, d_mk_sc);
     CUDA_OK(cudaStreamSynchronize(st));
 
-    // Verify Astra 1-AG Shortlist Extract + 0-Barrier Rollout (`B=1, K=5, W=1`) vs full-vocab INT8 rollout!
+    // Verify 1-AllGather Shortlist Extract + 0-Barrier Rollout (`B=1, K=5, W=1`) vs full-vocab INT8 rollout!
     ShortlistCandI8* d_sl = nullptr;
     CUDA_OK(cudaMalloc(&d_sl, static_cast<size_t>(K) * kShortlistTopS * sizeof(ShortlistCandI8)));
     // Full-vocab 5-step INT8 rollout for B=1
@@ -313,7 +313,7 @@ void test_opt1_markov_int8_and_shortlist(const L2Flusher& flusher, cudaStream_t 
     std::vector<ds41::runtime::dspark_int8::DsparkStepOut> h_sl5(K);
     CUDA_OK(cudaMemcpy(h_sl5.data(), d_pack, K * sizeof(h_sl5[0]), cudaMemcpyDeviceToHost));
     for (int j = 0; j < K; ++j) {
-        CHECK(h_sl5[j].token_id == h_full5[j].token_id, "GPU Astra 1-AG shortlist matches full-vocab INT8 Markov 0-diff!");
+        CHECK(h_sl5[j].token_id == h_full5[j].token_id, "GPU 1-AllGather shortlist matches full-vocab INT8 Markov 0-diff!");
     }
 
     // Cold-L2 5-step latency benchmark (BF16 vs INT8 Markov-256 at B=1 and B=16!)

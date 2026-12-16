@@ -1,0 +1,125 @@
+// src/engine/05_ctrl_protocol.cuh — Rank-0 to worker lockstep control protocol structures
+#ifndef DS41_ENGINE_TU
+#error "src/engine/05_ctrl_protocol.cuh must only be included from src/ds41_engine.cu"
+#endif
+// ============================================================================
+// Rank-0 <-> Workers Compact Lockstep Control Protocol + Dual-Rail RoCE Mesh
+// ============================================================================
+constexpr uint32_t kCtrlMagic          = 0x4453434Du; // "DSCM"
+constexpr uint32_t kCtrlHandshakeMagic = 0x44533431u; // "DS41"
+constexpr uint32_t kCtrlMeshReadyMagic = 0x524F4345u; // "ROCE"
+
+enum StepCmdOp : uint32_t {
+    CMD_NOP                = 0,
+    CMD_FORWARD            = 1,
+    CMD_RESET_SLOT         = 2,
+    CMD_SHUTDOWN           = 3,
+    CMD_DRAFT_DSPARK       = 4,
+    CMD_SNAPSHOT_SPEC      = 5,
+    CMD_TRUNCATE_SLOT      = 6,
+    CMD_CHECKPOINT_SLOT    = 7,
+    CMD_ADOPT_PARKED       = 8,
+    CMD_EVICT_PARKED       = 9,
+    CMD_SAMPLE_FROM_HIDDEN = 10,
+    CMD_BLOCK_VERIFY       = 11,
+    CMD_PREPARE_FORK       = 12, // Pass 15G: Lockstep 1-row COW fork slot prepare (B == 1, M = K + 2)
+    CMD_FINISH_FORK        = 13, // Pass 15G: Lockstep 1-row fork commit/rollback & COW page release
+    CMD_CTRL_TCP_SYNC      = 14, // Pass 16J: Strict FIFO ordering / credit-window drain barrier between RDMA & TCP ctrl
+    CMD_EVAL_DSPARK_PROBS  = 15, // Pass 19A: Exact distributed FP64 r_j(mix_tok) query for causal optimal_alpha
+    CMD_TRACE_GATHER_TOP32 = 16, // Pass 23A: Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
+    CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
+    CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
+};
+
+// Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
+// (eliminates 1 serial control broadcast + starts Ranks 1..3 Engram L1 prefetch before snapshot!).
+constexpr uint32_t kFwdFlagInlineSnapshotSpec = 128u;
+// Pass 16J: Lockstep CmdForward flag fusing WireForkCmd prepare_fork inline into CmdForward!
+constexpr uint32_t kFwdFlagInlinePrepareFork  = 512u;
+// Pass 18B: Lockstep CmdForward flag piggybacking next-chunk Engram lookahead tokens (32K-128K)!
+constexpr uint32_t kFwdFlagInlineEngramLookahead = 1024u;
+// Pass 27D: Lockstep flags piggybacking deferred prior-step truncate_slots (+ optional finish_fork)
+// onto the next step's CmdForward or CmdDraftDspark!
+constexpr uint32_t kFwdFlagInlineTruncate        = 2048u;
+// v0.7 Native Vision: bit 20 (bits 12..19 are ds41::c1_pipe::kCommandMask) marks a vision-bearing
+// CMD_FORWARD sent strictly over TCP FIFO behind CMD_VISION_CHUNK with matching uint32_t sequence ID.
+constexpr uint32_t kFwdFlagHasVisionChunk        = 1u << 20;
+constexpr uint32_t kDraftFlagSlotDepth = 0x40000000u;
+constexpr uint32_t kDraftFlagInlineTruncate      = 0x20000000u;
+
+struct WireEngramLookaheadHdr {
+    int32_t  slot_id    = -1;
+    int32_t  pos0       = 0;
+    int32_t  next_m     = 0;
+    int32_t  next_pp_ma = 0;
+    uint32_t next_pp_ab = 0u;
+    uint32_t reserved   = 0u;
+};
+
+using ds41::ctrl::kMaxWireForkBranches;
+using ds41::ctrl::WireForkCmd;
+static_assert(kMaxWireForkBranches == ds41::runtime::Ds41KvPool::kMaxForkBranches);
+
+struct StepCmdHeader {
+    uint32_t magic;
+    uint32_t op;
+    uint32_t count; // M for CMD_FORWARD, slot_id for RESET/CHECKPOINT/ADOPT/EVICT/SAMPLE, B for DSpark/Snapshot/Truncate
+    uint32_t flags; // CMD_FORWARD bit 0: has_sp; CMD_DRAFT_DSPARK low 16b: K, bit 16: has_sp; CHECKPOINT/ADOPT: ckpt_id
+    uint32_t prompt_total_len; // Full prompt length P for prefill CED trapezoid (0 => no crop / decode)
+};
+
+struct WireTruncateItem {
+    int32_t slot_id;
+    int32_t new_len;
+    int32_t tap_batch_row;   // >=0 => commit_slot_tap_from_batch; <0 => skip
+    int32_t batch_start_row; // >=0 => starting row in verify batch for DSpark 128-SWA window commit
+    int32_t base_pos;        // >=0 => starting position for batch_start_row (count = new_len - base_pos)
+};
+
+struct WireSampleParams {
+    uint64_t seed;
+    float    temperature;
+    float    top_p;
+    int32_t  top_k;
+    int32_t  draft_k = 0; // Former tail padding, valid only with kDraftFlagSlotDepth.
+};
+static_assert(sizeof(WireSampleParams) == 24);
+
+struct WireDsparkForkContCmd {
+    WireSampleParams sp{};
+    int32_t          base_pos   = 0;
+    int32_t          alt_tok    = -1;
+    int32_t          fork_depth = -1;
+    int32_t          num_cont   = 0;
+};
+static_assert(std::is_trivially_copyable<WireDsparkForkContCmd>::value, "WireDsparkForkContCmd must be POD");
+
+struct HandshakePacket {
+    uint32_t magic;
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t num_bound_layers;
+};
+
+enum class WorkerPollStatus {
+    Timeout,
+    CmdForward,
+    CmdResetSlot,
+    CmdDraftDspark,
+    CmdSnapshotSpec,
+    CmdTruncateSlot,
+    CmdCheckpointSlot,
+    CmdAdoptParked,
+    CmdEvictParked,
+    CmdSampleFromHidden,
+    CmdBlockVerify,
+    CmdEvalDsparkProbs,
+    CmdVisionChunk,
+    CmdTraceGatherTop32,
+    CmdDsparkForkCont,
+    CmdPrepareFork,
+    CmdFinishFork,
+    CmdShutdown,
+    Error,
+};
+

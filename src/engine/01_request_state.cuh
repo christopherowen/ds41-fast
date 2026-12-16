@@ -1,0 +1,89 @@
+// src/engine/01_request_state.cuh — DeviceVisionSlab and per-request engine state structures
+#ifndef DS41_ENGINE_TU
+#error "src/engine/01_request_state.cuh must only be included from src/ds41_engine.cu"
+#endif
+
+struct DeviceVisionSlab {
+    void*  ptr    = nullptr;
+    size_t nbytes = 0u;
+
+    DeviceVisionSlab() = default;
+    ~DeviceVisionSlab() { reset(); }
+    DeviceVisionSlab(const DeviceVisionSlab&) = delete;
+    DeviceVisionSlab& operator=(const DeviceVisionSlab&) = delete;
+    DeviceVisionSlab(DeviceVisionSlab&& o) noexcept : ptr(o.ptr), nbytes(o.nbytes) {
+        o.ptr = nullptr;
+        o.nbytes = 0u;
+    }
+    DeviceVisionSlab& operator=(DeviceVisionSlab&& o) noexcept {
+        if (this != &o) {
+            reset();
+            ptr = o.ptr;
+            nbytes = o.nbytes;
+            o.ptr = nullptr;
+            o.nbytes = 0u;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (ptr) {
+            cudaFree(ptr);
+            ptr = nullptr;
+            nbytes = 0u;
+        }
+    }
+    bool alloc(size_t bytes) {
+        if (bytes == 0u) {
+            reset();
+            return true;
+        }
+        if (ptr && nbytes >= bytes) return true;
+        reset();
+        if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+            ptr = nullptr;
+            nbytes = 0u;
+            return false;
+        }
+        nbytes = bytes;
+        return true;
+    }
+};
+
+struct ActiveReq {
+    ds41_req_params_t params{};
+    std::vector<int32_t> prompt;
+    int32_t slot_id = -1;
+    int32_t prefill_done = 0;
+    uint32_t prefill_wait_turns = 0;
+    int32_t next_pos = 0;
+    int32_t last_token = 0;
+    int32_t generated = 0;
+    int32_t prompt_ckpt_len = 0;
+    bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
+    bool cancelled = false;
+    bool exact_prefix_hit_pending_sample = false;
+    uint64_t spec_verify_step = 0; // Pass 8C: monotonic per-request counter for independent verify Philox seeds
+    int32_t last_accepted_drafts = 0; // Pass 12J: strictly-causal prior-step accepted count for DS41_DRAFT_DYN
+    ds41::CedKvStateMachine kv;
+    ds41::SkeletonSamIndex sam;
+    ds41::CopyPredictionDrafter copy_drafter;
+    ds41::CensoredAcceptanceTracker accept_tracker{0.90f, 4.0f, 1.0f};
+    ds41::BlockVerifySurvivalEstimator ew_estimator;
+    ds41::DsparkMarginIrls margin_irls;             // Pass 15B: 6-param online Newton-IRLS margin/conf calibrator
+    ds41::AdaptiveWideCopyPolicy wide_copy_policy;  // Pass 15B: Kaplan-Meier right-censored adaptive wide-copy policy
+    double smdp_mean_emit = 2.5;                    // Pass 15P: causal EWMA mean emitted tokens/step for HJB costates
+    double smdp_var_emit  = 2.0;                    // Pass 15P: causal EWMA variance of emitted tokens/step
+    uint64_t smdp_emit_steps = 0;                   // Pass 15P: count of observed decode steps for HJB stats
+    ds41::gumbel_top8::WrongPathReuseState wpr_state{}; // Pass 15S Wave 1: stale-row target token recycling (TVD=0)
+    ds41::p36c::PrimaryBudget b2_budget{};
+    std::unique_ptr<ds41::routing::History> route_history;
+    ds41::RequestSpecState spec_state{};            // Pass 19A: Per-request isolated BINV=1 speculation state
+    ds41::propcal_p19c::PerRequestPropCal5x4 propcal_p19c{};     // Pass 19C: per-request causal 5x4 (c_B, c_M)[j][H] (BINV=1)
+    ds41::propcal_p19c::PerRequestSamCalibrator sam_cal_p19c{};  // Pass 19C: per-request causal Beta SAM calibrator (BINV=1)
+    // v0.7 Native Vision: rank-0 encoded image span embeddings [vis_positions.size(), 5120] BF16.
+    // Freed immediately once prefill passes vis_positions.back() (zero overhead on text-only!).
+    DeviceVisionSlab      vis_embeds;
+    std::vector<uint32_t> vis_positions;
+    bool                  has_vision = false;
+};
+

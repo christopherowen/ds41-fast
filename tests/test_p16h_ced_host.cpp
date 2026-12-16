@@ -1,5 +1,5 @@
 // ============================================================================
-// tests/test_p16h_ced_host.cpp — Pass 16H CED L20..L39 Tail Crusher Host Tests
+// tests/test_p16h_ced_host.cpp — Pass 16H CED L20..L39 Tail Host Tests
 //   1. Cyclic-4 Direct-MR W2 Band Plan, Token Map Bijection & Distributed Pad Mask
 //   2. L20 Local-1:1 356B Compressed KV Gating (`can_use_local_r1_comp_kv`)
 //   3. Cyclic-4 Fused `wo_a -> a2a_tx` & MXFP8 QKV Unpack Bijection

@@ -243,7 +243,7 @@ static void test_hc_fold_oproj_f32_bf16canon_batch_invariance() {
     constexpr int M_bucket = 6;
     constexpr int M_active = 4;
 
-    // 1. Exact Codex Astra counterexample: dir = e_0, alpha = 0.25, raw FP32 x[0] = 1.00390625f
+    // 1. Exact audit counterexample: dir = e_0, alpha = 0.25, raw FP32 x[0] = 1.00390625f
     //    (rounds to BF16 1.0f; must yield exact 0.75f for BOTH unrounded FP32 and pre-rounded BF16 input).
     std::vector<float> dir_e0(H, 0.0f);
     dir_e0[0] = 1.0f;
