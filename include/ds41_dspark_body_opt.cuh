@@ -24,11 +24,11 @@
 
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
-#include "ds41_pass37d.hpp"
+#include "ds41_dspark_packed_head.hpp"
 #include "ds41_pack.h"
 #include "ds41_decode_fused.cuh"
 #include "ds41_decode_moe_opt.cuh"
-#include "ds41_dspark_diet_p20a_cuda.cuh"
+#include "ds41_dspark_diet_cuda.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

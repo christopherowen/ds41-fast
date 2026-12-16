@@ -12,8 +12,8 @@
 
 #include "ds41_config.h"
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_prefill_w2_p16b_plan.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
 
 #include <cassert>
 #include <cmath>

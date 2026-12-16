@@ -7,8 +7,8 @@
 // ============================================================================
 
 #include "ds41_config.h"
-#include "ds41_engram_dedup_p24d.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
+#include "ds41_engram_dedup.hpp"
+#include "ds41_prefill_w1w3_tiled.cuh"
 
 #include <cassert>
 #include <cstdint>

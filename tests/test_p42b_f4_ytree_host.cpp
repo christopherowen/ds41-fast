@@ -1,6 +1,6 @@
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_ctrl_fastpath.hpp"
-#include "ds41_decode_attn_swa_p17g.hpp"
+#include "ds41_decode_attn_swa.hpp"
 #include "ds41_fork_wire.hpp"
 
 #include <cassert>

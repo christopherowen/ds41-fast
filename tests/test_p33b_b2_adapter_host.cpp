@@ -73,7 +73,7 @@ int main() {
     const auto low = tree_probs(1, .1f, .8, .1, .05);
     const auto high = tree_probs(1, .9f, .8, .1, .05);
     CHECK(low.primary < .5 && high.primary > .7 && high.primary < .8);
-    CHECK(std::system("python3 -B tests/p33b_reference.py") == 0);
+    CHECK(std::system("python3 -B tests/b2_adapter_reference.py") == 0);
     const char* bin = "build/test_p33b_fixture.bin";
     const char* ref = "build/test_p33b_fixture.ref";
     Adapter a;

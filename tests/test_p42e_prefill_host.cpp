@@ -1,5 +1,5 @@
 #include "ds41_prefill_cqsp64_enc.cuh"
-#include "ds41_prefill_w1w3_p24d.cuh"
+#include "ds41_prefill_w1w3_tiled.cuh"
 
 #include <algorithm>
 #include <cassert>

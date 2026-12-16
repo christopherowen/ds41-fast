@@ -33,7 +33,7 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_stochastic_sam.hpp"
-#include "ds41_propcal_p19c.hpp"
+#include "ds41_propcal.hpp"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>

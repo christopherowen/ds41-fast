@@ -20,9 +20,9 @@
 //             counters + `gpu_ready_seq` signaling + staging latency saved!
 // ============================================================================
 
-#include "ds41_dspark_diet_p20a_cuda.cuh"
+#include "ds41_dspark_diet_cuda.cuh"
 #include "ds41_dspark_body_opt.cuh"
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_gpu_direct_ring.hpp"
 
 #include <cuda_bf16.h>

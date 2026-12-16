@@ -5,7 +5,7 @@
 // ============================================================================
 
 #include "ds41_vision_inject.hpp"
-#include "ds41_engram_dedup_p24d.hpp"
+#include "ds41_engram_dedup.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
 #include "ds41_startup_agree.hpp"
 #include "../vision/ds41_vision.hpp"

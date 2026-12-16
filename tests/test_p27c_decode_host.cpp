@@ -6,7 +6,7 @@
 //   4. DSpark mtp.2 demand pruning index mapping & bidirectional KV invariance
 // ============================================================================
 
-#include "ds41_cert_head_p17c.hpp"
+#include "ds41_cert_head_tc.hpp"
 #include "ds41_config.h"
 #include "ds41_z2b_runtime_bridge.cuh"
 

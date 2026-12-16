@@ -1,4 +1,4 @@
-#include "ds41_pass36a.hpp"
+#include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_decode_moe_lpt.cuh"
 #include <algorithm>
 #include <cassert>

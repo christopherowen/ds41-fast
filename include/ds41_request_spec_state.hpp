@@ -22,9 +22,9 @@
 // ============================================================================
 
 #include "ds41_block_verify.hpp"
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 #include "ds41_ot_fork_exact.hpp"
-#include "ds41_p25b_oco_sam_hfd.hpp"
+#include "ds41_oco_sam_hfd.hpp"
 #include "ds41_spec_fork_exact.hpp"
 #include "ds41_stochastic_sam.hpp"
 #include "ds41_tage_ras.hpp"

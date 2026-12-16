@@ -24,7 +24,7 @@
 
 #include "ds41_config.h"
 #include "ds41_pack.h"
-#include "ds41_predraft_compact_p27d.hpp"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_tp4_runtime.hpp"

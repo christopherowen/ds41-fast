@@ -11,7 +11,7 @@
 //     6. DS41TRC1 live trace record binary layout & round-trip.
 // ============================================================================
 
-#include "ds41_res16_adapter_p19e.hpp"
+#include "ds41_res16_adapter.hpp"
 
 #include <array>
 #include <cmath>

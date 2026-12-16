@@ -22,11 +22,11 @@
 //        `dspark_svd_rescore_int8_inplace_kernel` (0 float bit diffs on Y)
 // ============================================================================
 
-#include "ds41_p20bd_l2pf_router_cuda.cuh"
+#include "ds41_router_l2_prefetch_cuda.cuh"
 #include "ds41_z2b_mxfp8_cuda.cuh"
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_dspark_svd_head.cuh"
-#include "ds41_cert_head_p17c_cuda.cuh"
+#include "ds41_cert_head_tc_cuda.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

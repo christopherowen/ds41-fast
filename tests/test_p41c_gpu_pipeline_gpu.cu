@@ -1,5 +1,5 @@
 #define DS41_DSPARK_P17F_ENGINE_ONLY 1
-#include "p41c_pipeline_cases.hpp"
+#include "c1_pipeline_cases.hpp"
 using namespace p41c_test;
 
 static void check_cuda(cudaError_t status) {

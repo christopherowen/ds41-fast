@@ -1,5 +1,5 @@
-#include "p41c_pipeline_cases.hpp"
-#include "ds41_dspark_diet_p20a.hpp"
+#include "c1_pipeline_cases.hpp"
+#include "ds41_dspark_diet.hpp"
 using namespace p41c_test;
 
 // C1 commits verified taps through the padded P17F scatter. Each RoPE

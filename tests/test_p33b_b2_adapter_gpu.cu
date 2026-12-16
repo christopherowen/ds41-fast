@@ -1,7 +1,7 @@
 // GB10: measure incremental K=5 graph cost against the original Bayes scorer.
 // Input is a real DS41C16B export. Synthetic packets exercise the exact live
 // projection/reduction kernels without a model pack, TP4 peers or a trace.
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>

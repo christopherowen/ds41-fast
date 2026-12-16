@@ -35,7 +35,7 @@
 #include "ds41_config.h"
 #include "ds41_pack.h"
 #include "ds41_prefill_attn_opt.cuh"
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 #include "ds41_prefill_tma.cuh"
 

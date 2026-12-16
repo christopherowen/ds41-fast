@@ -1,7 +1,7 @@
 #pragma once
 
 #include <initializer_list>
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 
 namespace ds41::prefill_dual_mb {
 

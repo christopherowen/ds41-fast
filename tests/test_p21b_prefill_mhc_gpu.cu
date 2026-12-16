@@ -3,18 +3,18 @@
 //   BINV=1, & Cold-L2 (64 MiB Flush) Silicon Verification & Benchmark
 //
 // Tests the EXACT production headers:
-//   - include/ds41_prefill_mhc_p21b.cuh   (rt_mhc_presplit_hc_fn_f32_p21b_kernel,
+//   - include/ds41_prefill_mhc_direct_ag.cuh   (rt_mhc_presplit_hc_fn_f32_p21b_kernel,
 //                                          rt_mhc_p21b_128t_kernel<0,1,2>)
 //   - include/ds41_prefill_mhc_opt.cuh    (baseline p13e / skip_h4b)
 //   - include/ds41_prefill_attn_opt.cuh   (strided shared_w1w3, Router BF16)
 //   - include/ds41_prefill_tma.cuh        (strided TMA shared_w1w3)
-//   - include/ds41_prefill_w1w3_p16a.cuh  (packed [A|B] CSR hist/scan/scatter)
+//   - include/ds41_prefill_w1w3_warp_tma.cuh  (packed [A|B] CSR hist/scan/scatter)
 //   - include/ds41_prefill_moe_tma.cuh    (Zero-Unpack direct moe_ag_buf W1W3 TMA)
 // ============================================================================
 
 #include "ds41_config.h"
 #include "ds41_pack.h"
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_tma.cuh"
 #include "ds41_prefill_attn_opt.cuh"
 #include "ds41_prefill_moe_tma.cuh"
@@ -173,7 +173,7 @@ __device__ __forceinline__ uint8_t dev_float_to_fp8_e4m3(float v) {
 // Include production Pass 13E baseline mHC kernels + Pass 21B kernels + Pass 16A CSR kernels!
 #include "ds41_prefill_mhc_opt.cuh"
 #define DS41_PREFILL_MHC_P21B_DEFINE_KERNELS
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 
 // Baseline standalone FP64 pre-mix kernel (exact copy of runtime's `rt_mhc_project_and_pre_mix_fused_hilo_kernel`)
 template <bool OnTheFlyF32 = false>
@@ -457,7 +457,7 @@ __global__ void ref_sp_unpack_moe_ag_kernel(
 }
 
 // Include production Pass 16A CSR kernels (both unpacked and new packed Zero-Unpack kernels!)
-#include "ds41_prefill_w1w3_p16a.cuh"
+#include "ds41_prefill_w1w3_warp_tma.cuh"
 
 __global__ void l2_flush_kernel(uint4* buf, size_t n_u4, uint32_t seed) {
     const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;

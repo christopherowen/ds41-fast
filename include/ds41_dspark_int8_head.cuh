@@ -45,12 +45,12 @@
 #include <new>
 
 #include "ds41_cuda_primitives.cuh"
-#include "ds41_pass37d.hpp"
+#include "ds41_dspark_packed_head.hpp"
 #include "ds41_pb_cert_bv.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_engram_draft_prefetch.hpp"
-#include "ds41_propcal_p19c.hpp"
-#include "ds41_res16_adapter_p19e.hpp"
+#include "ds41_propcal.hpp"
+#include "ds41_res16_adapter.hpp"
 
 namespace ds41::runtime::dspark_int8 {
 

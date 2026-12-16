@@ -21,7 +21,7 @@
 // ============================================================================
 
 #include "ds41_config.h"
-#include "ds41_pass37b.hpp"
+#include "ds41_prefill_w2_reuse_policy.hpp"
 #include "ds41_pack.h"
 
 #include <algorithm>

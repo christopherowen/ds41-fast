@@ -4,8 +4,8 @@
 //   CUDA-Graph Safe, < 40 us Overhead Proof!)
 // ============================================================================
 
-#include "ds41_dspark_p17f.cuh"
-#include "ds41_hybrid_toprace_p23b.hpp"
+#include "ds41_dspark_fast_body.cuh"
+#include "ds41_hybrid_toprace.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

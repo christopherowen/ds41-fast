@@ -11,7 +11,7 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_dspark_svd_head.cuh"
-#include "ds41_predraft_compact_p27d.hpp"
+#include "ds41_predraft_compact.hpp"
 #include "ds41_spec.hpp"
 
 namespace {

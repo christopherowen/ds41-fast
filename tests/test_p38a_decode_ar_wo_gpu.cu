@@ -1,7 +1,7 @@
 // Synthetic GB10 graph replay. No NIC, model pack or remote processes.
-#include "ds41_pass38a.hpp"
+#include "ds41_decode_ar_overlap.hpp"
 #include "ds41_decode_fused.cuh"
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include <cassert>
 #include <initializer_list>
 #include <vector>

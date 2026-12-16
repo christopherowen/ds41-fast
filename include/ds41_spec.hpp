@@ -1,6 +1,6 @@
 #pragma once
 #include "ds41_config.h"
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

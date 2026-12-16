@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_kv_layout.hpp"
 #include "ds41_sampler.hpp"
 #include <cstddef>

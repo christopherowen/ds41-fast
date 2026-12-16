@@ -1,7 +1,7 @@
 // One GB10, no NIC or model files. Time one fresh routed band, including
 // the counter reset. GB/s counts useful packed W2 bytes, not DRAM counters.
 #include "w2_gpu_fixture.cuh"
-#include "ds41_prefill_w2_p42a_resw2.cuh"
+#include "ds41_prefill_w2_resw2.cuh"
 
 namespace {
 namespace res = ds41::prefill_p42a;

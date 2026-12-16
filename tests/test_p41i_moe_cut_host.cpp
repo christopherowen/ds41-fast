@@ -7,7 +7,7 @@
 #include <vector>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "41I line %d failed: %s\n", __LINE__, #x); std::exit(1); } } while (0)
-#include "p41_trc2.hpp"
+#include "trc2_trace_fixture.hpp"
 
 namespace {
 using namespace ds41;

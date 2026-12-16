@@ -36,13 +36,13 @@
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_cdfp16_rs.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_tma.cuh"
 #include "ds41_prefill_moe_tma.cuh"
-#include "ds41_prefill_w1w3_p24d.cuh"
-#include "ds41_engram_dedup_p24d.hpp"
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_engram_dedup.hpp"
 
 namespace ds41::runtime {
 
@@ -188,7 +188,7 @@ __device__ __forceinline__ void dev_expand_8fp4_to_mxf8f6f4_b(uint32_t packed8, 
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
 #include "ds41_prefill_ldmatrix_moe.cuh"
-#include "ds41_prefill_w1w3_p16a.cuh"
+#include "ds41_prefill_w1w3_warp_tma.cuh"
 
 // Exact copy of production act_quant + engram_gate_add for end-to-end Engram 0-ULP GPU verification
 __global__ void test_act_quant_mxfp8_bf16_kernel(

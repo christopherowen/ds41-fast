@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ds41_gumbel_top8_switch.hpp"
-#include "ds41_dspark_diet_p20a.hpp"
+#include "ds41_dspark_diet.hpp"
 
 namespace ds41::ytree_p28a {
 

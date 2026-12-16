@@ -25,7 +25,7 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_hfd_fastweights.hpp"
-#include "ds41_p25b_oco_sam_hfd.hpp"
+#include "ds41_oco_sam_hfd.hpp"
 #include "ds41_request_spec_state.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_top16_bayes_weights.hpp"

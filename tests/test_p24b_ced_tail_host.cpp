@@ -17,24 +17,24 @@
 //   2. Pillar 2 — Pass 21B mHC Carry State (`include/ds41_mhc_behind_ar.hpp`):
 //      - `MhcLayerCarryState` defaults, `attn_mhc_sinkhorn_done` & 2-bank ping-pong
 //        `attn_hc_bank` reset invariants for Cyclic-4 `delta_sp_r > 0` race freedom
-//   3. Pillar 3 — Pass 24B 3-CTA/SM Direct-MR Banded CED W2 (`include/ds41_ced_w2_p24b.cuh`):
+//   3. Pillar 3 — Pass 24B 3-CTA/SM Direct-MR Banded CED W2 (`include/ds41_ced_w2_tiled.cuh`):
 //      - `should_use_ced_w2_direct_mr_p24b` across full CED triangle M=2414..1
 //        (ON for L20..L36 M=2414..382, OFF for L37..L39 M<=255, OFF for M>2560,
 //         OFF when disabled or bad shapes/band_cols)
 //      - Ticket-table bound `band_cols / kP24bNCta <= 20` & tile bound `<= 4096`
 //   4. Pillar 4 — `M = 4097..4608` Direct-MR 5-Band Cliff Elimination
-//      (`include/ds41_prefill_w2_p16b_plan.hpp`):
+//      (`include/ds41_prefill_w2_direct_mr_plan.hpp`):
 //      - `M = 4096, 4103 (PF_4K!), 4125 (PF_8K Half-B!), 4352, 4608` stay on
 //        5 bands x 1024 cols (`sub_nt = 4`, <= 18.0 MiB L2-hot, <= 4.5 MiB/peer)
 //      - `M = 4609, 8192, 9344, 16384` stay on 10 bands x 512 cols (exact L2 cap)
 //      - Exhaustive odd-M padding + Cyclic-4 mapping invariants across M=382..4608!
 // ============================================================================
 
-#include "ds41_ced_w2_p24b.cuh"
+#include "ds41_ced_w2_tiled.cuh"
 #include "ds41_config.h"
 #include "ds41_mhc_behind_ar.hpp"
 #include "ds41_prefill_cqsp64_enc.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 
 #include <cstdint>
 #include <cstdio>

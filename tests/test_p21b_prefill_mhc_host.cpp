@@ -3,7 +3,7 @@
 // parity vs FP64 (including high-dynamic-range & near-subnormal inputs), FP32->3xBF16 split
 // exact reconstruction, and Zero-Unpack Direct MoE-AG [A|B] row/offset layout math.
 
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 
 #include <cmath>

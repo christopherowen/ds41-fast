@@ -2241,7 +2241,7 @@ inline void launch_prefetch_l2_weights_p13c(
 // Pass 41F. Keep the P17E epilogues and the separate P15I CSR launch so the
 // runtime can start shared W2 on the auxiliary stream as soon as this grid ends.
 #include "ds41_decode_fused.cuh"
-#include "ds41_p20bd_l2pf_router.hpp"
+#include "ds41_router_l2_prefetch.hpp"
 
 namespace ds41::decode_fused {
 namespace detail {

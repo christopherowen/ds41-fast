@@ -26,10 +26,10 @@
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_prefill_attn_opt.cuh"
-#include "ds41_prefill_compute_p15k.cuh"
+#include "ds41_prefill_sp_a2a_kernels.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_csa2_longctx.cuh"
 #include "ds41_decode_moe_opt.cuh"
@@ -316,7 +316,7 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e4m3(
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
 #include "ds41_prefill_ldmatrix_moe.cuh"
-#include "ds41_prefill_w2_p16b.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
 
 // Exact copy of Pass 16H `rt_moe_split_sparse_dense_w1w3_kernel` (1 CTA, 384 threads)
 __global__ void test_moe_split_sparse_dense_w1w3_kernel(

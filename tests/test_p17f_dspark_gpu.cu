@@ -24,7 +24,7 @@
 //      Z2B @ M_d=5, checking `> 0.10 ms` gating criterion).
 // ============================================================================
 
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_dspark_body_opt.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_z2b_mxfp8_cuda.cuh"

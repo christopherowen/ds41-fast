@@ -9,7 +9,7 @@
 #include "ds41_config.h"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_sharded_reads.cuh"
 
 #include <cstdio>

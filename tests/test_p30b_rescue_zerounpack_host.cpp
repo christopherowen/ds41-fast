@@ -1,11 +1,11 @@
-#include "ds41_engram_dedup_p24d.hpp"
+#include "ds41_engram_dedup.hpp"
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_p25b_oco_sam_hfd.hpp"
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_oco_sam_hfd.hpp"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
-#include "ds41_prefill_w2_p16l_plan.hpp"
-#include "ds41_ytree_cont_p28a.hpp"
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_ytree_cont.hpp"
 
 #include <cassert>
 #include <cmath>

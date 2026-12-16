@@ -5,7 +5,7 @@
 #undef DS41_P37D_RAW_HEAD
 #undef DS41_P37D_ROLLOUT
 #include "ds41_decode_fused.cuh"
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_z2b_mxfp8.cuh"
 #include <algorithm>
 #include <cstdio>

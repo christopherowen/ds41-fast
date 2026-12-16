@@ -18,7 +18,7 @@
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_top16_bayes_weights.hpp"
-#include "ds41_ytree_cont_p28a.hpp"
+#include "ds41_ytree_cont.hpp"
 
 #include <algorithm>
 #include <array>

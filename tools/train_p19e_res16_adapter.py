@@ -64,7 +64,7 @@ try:
 except ImportError:
     ds_pack = None
 
-# Exact format constants matching `include/ds41_res16_adapter_p19e.hpp`
+# Exact format constants matching `include/ds41_res16_adapter.hpp`
 FILE_MAGIC_V1 = b"DS41R16A"
 FILE_VERSION_V1 = 1
 FILE_MAGIC_V2 = b"DS41R16B"

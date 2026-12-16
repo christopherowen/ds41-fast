@@ -1,6 +1,6 @@
 #include "ds41_decode_moe_lpt.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
-#include "ds41_corpus_suffix_p28b.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_corpus_suffix.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 
 #include <algorithm>

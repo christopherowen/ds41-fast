@@ -17,7 +17,7 @@
 
 #include "ds41_config.h"
 #include "ds41_prefill_cyclic4_ced.cuh"
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #include "ds41_prefill_tma.cuh"
 
 #include <cstdint>

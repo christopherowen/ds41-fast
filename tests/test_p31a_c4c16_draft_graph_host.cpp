@@ -1,5 +1,5 @@
 #include "ds41_decode_graph.hpp"
-#include "ds41_predraft_compact_p27d.hpp"
+#include "ds41_predraft_compact.hpp"
 
 #include <cassert>
 #include <cstdio>

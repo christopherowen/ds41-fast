@@ -20,8 +20,8 @@
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_kv_layout.hpp"
 #include "ds41_longctx_decode.hpp"
-#include "ds41_pass37c.hpp"
-#include "ds41_decode_attn_swa_p17g.hpp"
+#include "ds41_longctx_radix_cand.hpp"
+#include "ds41_decode_attn_swa.hpp"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>

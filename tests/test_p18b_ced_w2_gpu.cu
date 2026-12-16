@@ -8,12 +8,12 @@
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_cdfp16_rs.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_decode_moe_opt.cuh"
-#include "ds41_ced_w2_p18b.cuh"
+#include "ds41_ced_w2_slotbuf.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -81,7 +81,7 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e2m1_bid(
     ds41::decode_moe_opt::detail::mma_m16n8k32_e4m3_e2m1_bid<BID>(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, sfa, sfb);
 }
 
-#include "ds41_prefill_w2_p16b.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
 
 // Split active experts into sparse (`m_cnt <= sparse_max_m`) and dense tiles (`m_cnt > sparse_max_m`)
 __global__ void split_sparse_dense_k(

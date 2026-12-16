@@ -24,7 +24,7 @@
 
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_request_spec_state.hpp"
-#include "ds41_res16_adapter_p19e.hpp"
+#include "ds41_res16_adapter.hpp"
 #include "ds41_top16_bayes_weights.hpp"
 
 #include <array>

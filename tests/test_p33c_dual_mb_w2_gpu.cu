@@ -4,7 +4,7 @@
 #include "w2_gpu_fixture.cuh"
 #include "ds41_decode_moe_opt.cuh"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
+#include "ds41_prefill_w1w3_tiled.cuh"
 #include <array>
 #include <chrono>
 #include <thread>

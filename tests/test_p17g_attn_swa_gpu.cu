@@ -18,7 +18,7 @@
 
 #include "ds41_config.h"
 #include "ds41_csa2_longctx.cuh"
-#include "ds41_decode_attn_swa_p17g.hpp"
+#include "ds41_decode_attn_swa.hpp"
 #include "ds41_pack.h"
 
 #include <cuda_bf16.h>

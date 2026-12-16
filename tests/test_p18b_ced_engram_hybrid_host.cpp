@@ -14,11 +14,11 @@
 //      hazard verifier, and Direct-MR Half-A / Half-B odd-M padding invariants
 // ============================================================================
 
-#include "ds41_ced_w2_p18b.cuh"
+#include "ds41_ced_w2_slotbuf.cuh"
 #include "ds41_engram_hot_cache.hpp"
 #include "ds41_engram_uring.hpp"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 
 #include <atomic>
 #include <cassert>

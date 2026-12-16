@@ -1,5 +1,5 @@
 #include "ds41_config.h"
-#include "ds41_decode_attn_swa_p17g.hpp"
+#include "ds41_decode_attn_swa.hpp"
 #include "ds41_decode_graph.hpp"
 
 #include <cstdio>

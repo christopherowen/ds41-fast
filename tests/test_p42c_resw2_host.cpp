@@ -1,4 +1,4 @@
-#include "ds41_prefill_w2_p42a_resw2.cuh"
+#include "ds41_prefill_w2_resw2.cuh"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 
 #include <algorithm>

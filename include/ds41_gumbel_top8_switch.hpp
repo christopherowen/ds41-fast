@@ -43,8 +43,8 @@
 #include "ds41_c1_dinkelbach.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_top16_bayes_weights.hpp"
-#include "ds41_ytree_cont_p28a.hpp"
-#include "ds41_joint_survival_p29e.hpp"
+#include "ds41_ytree_cont.hpp"
+#include "ds41_joint_survival.hpp"
 
 #include <algorithm>
 #include <cmath>

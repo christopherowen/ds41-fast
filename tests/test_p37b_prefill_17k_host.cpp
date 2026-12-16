@@ -1,9 +1,9 @@
-#include "ds41_pass37b.hpp"
-#include "ds41_ced_w2_p24b.cuh"
+#include "ds41_prefill_w2_reuse_policy.hpp"
+#include "ds41_ced_w2_tiled.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
-#include "ds41_prefill_w2_p16l_plan.hpp"
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
 
 #include <algorithm>
 #include <cassert>

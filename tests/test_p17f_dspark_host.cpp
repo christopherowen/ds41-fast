@@ -1,4 +1,4 @@
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_decode_graph.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 

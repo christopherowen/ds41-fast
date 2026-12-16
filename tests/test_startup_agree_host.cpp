@@ -1,4 +1,4 @@
-#include "ds41_ced_w2_p24b.cuh"
+#include "ds41_ced_w2_tiled.cuh"
 #include "ds41_decode_graph.hpp"
 #include "ds41_dspark_svd_head.cuh"
 #include "ds41_startup_agree.hpp"

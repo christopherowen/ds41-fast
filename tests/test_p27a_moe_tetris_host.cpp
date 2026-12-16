@@ -21,7 +21,7 @@
 
 #include "ds41_config.h"
 #include "ds41_gumbel_top8_switch.hpp"
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 #include "ds41_request_spec_state.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_smdp_rls_control.hpp"

@@ -1,6 +1,6 @@
 #include "ds41_dspark_gumbel_1ag.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
-#include "ds41_prefill_w2_p24a_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
 
 #include <cassert>
 #include <cstdio>

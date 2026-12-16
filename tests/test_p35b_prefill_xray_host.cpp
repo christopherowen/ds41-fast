@@ -1,7 +1,7 @@
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_pass35b.hpp"
+#include "ds41_prefill_w2_staging.hpp"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
+#include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
 
 #include <array>

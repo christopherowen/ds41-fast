@@ -18,7 +18,7 @@
 //      protection, simplex/distinctness invariants, and multi-depth fork lift.
 // ============================================================================
 
-#include "ds41_hybrid_toprace_p23b.hpp"
+#include "ds41_hybrid_toprace.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_startup_agree.hpp"
 

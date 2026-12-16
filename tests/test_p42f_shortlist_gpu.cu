@@ -1,5 +1,5 @@
 // Standalone CUDA graph replay. Four simulated shards share a device.
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_dspark_gumbel_1ag.cuh"
 #include <cassert>
 #include <cstdio>

@@ -2,7 +2,7 @@
 // Standalone, no model or NIC. Only the producer side of Direct-MR is timed.
 #include "ds41_decode_moe_lpt.cuh"
 #include "ds41_decode_fused.cuh"
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>

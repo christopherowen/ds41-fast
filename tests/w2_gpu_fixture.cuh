@@ -4,10 +4,10 @@
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_cdfp16_rs.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
-#include "ds41_prefill_w2_p24a_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -152,8 +152,8 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e2m1_bid(
 }
 
 // Include EXACT production headers under test!
-#include "ds41_prefill_w2_p16b.cuh"
-#include "ds41_prefill_w2_p24a.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
+#include "ds41_prefill_w2_l2reuse.cuh"
 
 } // namespace ds41::runtime
 

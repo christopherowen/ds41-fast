@@ -1,7 +1,7 @@
-#include "ds41_pass41h.hpp"
+#include "ds41_prefill_compact_queues.hpp"
 #include "ds41_prefill_pingpong.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
-#include "ds41_ced_w2_p24b.cuh"
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_ced_w2_tiled.cuh"
 
 #include "ds41_prefill_csr_scan_ab.cuh"
 

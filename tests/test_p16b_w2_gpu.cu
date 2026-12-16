@@ -15,7 +15,7 @@
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -274,7 +274,7 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e4m3(
 
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
-#include "ds41_prefill_w2_p16b.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
 
 __global__ void fill_fp8_kernel(uint8_t* ptr, size_t n, uint32_t seed) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;

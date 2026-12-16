@@ -19,8 +19,8 @@
 //      - DSpark compatibility policy accepts both split_nibble=false and true.
 // ============================================================================
 
-#include "ds41_p20bd_l2pf_router.hpp"
-#include "ds41_cert_head_p17c.hpp"
+#include "ds41_router_l2_prefetch.hpp"
+#include "ds41_cert_head_tc.hpp"
 
 #include <cmath>
 #include <cstdint>

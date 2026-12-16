@@ -6,13 +6,13 @@
 // Pass 7B: 0-ULP exact prefill compute kernels (M >= 129 only)
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
-#include "ds41_prefill_w2_p16b.cuh"
-#include "ds41_prefill_w2_p24a.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
+#include "ds41_prefill_w2_l2reuse.cuh"
 #include "ds41_prefill_fused.cuh"
 #include "ds41_prefill_w2_dual_mb.cuh"
 #include "ds41_prefill_mhc64.cuh"
 #define DS41_PREFILL_MHC_P21B_DEFINE_KERNELS 1
-#include "ds41_prefill_mhc_p21b.cuh"
+#include "ds41_prefill_mhc_direct_ag.cuh"
 #undef DS41_PREFILL_MHC_P21B_DEFINE_KERNELS
 
 // Shared by block-SP, cyclic-4 and both ping-pong paths. Return true only
@@ -49,7 +49,7 @@ inline bool launch_ffn_mhc_p21b(
 }
 
 #include "ds41_prefill_ldmatrix_moe.cuh"
-#include "ds41_prefill_w1w3_p16a.cuh"
+#include "ds41_prefill_w1w3_warp_tma.cuh"
 
 // Pass 15Q: Zero-overhead stream-scoped Persisting L2 AccessPolicyWindow guard
 // (Device limit is managed once per prefill on Ds41Tp4Runtime and reset after prefill sync

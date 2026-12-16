@@ -16,8 +16,8 @@
 // ============================================================================
 
 #include "ds41_dspark_int8_head.cuh"
-#include "ds41_dspark_p17f.cuh"
-#include "ds41_res16_adapter_p19e.hpp"
+#include "ds41_dspark_fast_body.cuh"
+#include "ds41_res16_adapter.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

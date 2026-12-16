@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ds41_gumbel_top8_switch.hpp"
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 
 namespace ds41::routing {
 

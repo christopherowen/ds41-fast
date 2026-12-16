@@ -12,9 +12,9 @@
 #include "ds41_cdfp16_rs.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
-#include "ds41_prefill_w2_p16l_cuda.cuh"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_cuda.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -271,7 +271,7 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e4m3(
 
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
-#include "ds41_prefill_w2_p16b.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
 
 // Synthetic GPU Direct-MR scatter+encode kernel (mirrors Slot-5 epilogue for arbitrary adversarial tensors)
 static __global__ void p16l_synth_scatter_band_kernel(

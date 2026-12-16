@@ -1,8 +1,8 @@
 #include "ds41_gpu_direct_ring.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
+#include "ds41_prefill_w1w3_tiled.cuh"
 #include "ds41_prefill_w2_dual_mb_plan.hpp"
-#include "ds41_prefill_w2_p24a_plan.hpp"
-#include "ds41_ced_w2_p24b.cuh"
+#include "ds41_prefill_w2_l2reuse_plan.hpp"
+#include "ds41_ced_w2_tiled.cuh"
 
 #include <algorithm>
 #include <array>

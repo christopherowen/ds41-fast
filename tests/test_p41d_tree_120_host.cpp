@@ -1,12 +1,12 @@
 #include "ds41_ytree_markov.hpp"
-#include "ds41_res16_adapter_p19e.hpp"
+#include "ds41_res16_adapter.hpp"
 #include <cstdio>
 #include <fstream>
 #include <random>
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "41D line %d failed: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
-#include "p41_trc2.hpp"
+#include "trc2_trace_fixture.hpp"
 
 namespace {
 using namespace ds41;

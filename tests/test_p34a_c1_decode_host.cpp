@@ -1,6 +1,6 @@
 #include "ds41_c1_decode.hpp"
 #include "ds41_decode_moe_lpt.cuh"
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 
 #include <array>
 #include <cassert>

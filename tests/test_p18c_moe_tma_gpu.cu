@@ -17,9 +17,9 @@
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
 #include "ds41_cdfp16_rs.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
 #include "ds41_prefill_tma.cuh"
 #include "ds41_prefill_moe_tma.cuh"
 
@@ -186,8 +186,8 @@ __device__ __forceinline__ void dev_expand_8fp4_to_mxf8f6f4_b(uint32_t packed8, 
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
 #include "ds41_prefill_ldmatrix_moe.cuh"
-#include "ds41_prefill_w1w3_p16a.cuh"
-#include "ds41_prefill_w2_p16b.cuh"
+#include "ds41_prefill_w1w3_warp_tma.cuh"
+#include "ds41_prefill_w2_direct_mr.cuh"
 
 __global__ void flush_l2_kernel(uint4* buf, size_t n_u4) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;

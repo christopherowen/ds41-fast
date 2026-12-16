@@ -1,7 +1,7 @@
 #include "ds41_block_verify.hpp"
-#include "ds41_p20bd_l2pf_router.hpp"
-#include "ds41_predraft_compact_p27d.hpp"
-#include "ds41_prefill_w1w3_p24d.cuh"
+#include "ds41_router_l2_prefetch.hpp"
+#include "ds41_predraft_compact.hpp"
+#include "ds41_prefill_w1w3_tiled.cuh"
 
 #include <algorithm>
 #include <cassert>

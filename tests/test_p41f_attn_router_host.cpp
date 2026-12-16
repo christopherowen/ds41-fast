@@ -1,6 +1,6 @@
-#include "ds41_decode_attn_swa_p17g.hpp"
+#include "ds41_decode_attn_swa.hpp"
 #include "ds41_decode_moe_lpt.cuh"
-#include "ds41_p20bd_l2pf_router.hpp"
+#include "ds41_router_l2_prefetch.hpp"
 #include <cassert>
 #include <cstdio>
 #include <cstring>

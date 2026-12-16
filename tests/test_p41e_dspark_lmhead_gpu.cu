@@ -1,7 +1,7 @@
 // Standalone sm_121a differential tests. All encoding, allocation, transfers
 // and correctness checks are outside the CUDA event timing intervals.
 #include "ds41_dspark_body_opt.cuh"
-#include "ds41_dspark_p17f.cuh"
+#include "ds41_dspark_fast_body.cuh"
 #include "ds41_pb_cert_bv_cuda.cuh"
 
 #include <algorithm>

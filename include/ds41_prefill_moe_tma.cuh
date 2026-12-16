@@ -151,8 +151,8 @@ inline bool check_contiguous_expert_stack(
 #include "ds41_cdfp16_rs.hpp"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
-#include "ds41_prefill_w2_p16b_plan.hpp"
-#include "ds41_prefill_w2_p16l_plan.hpp"
+#include "ds41_prefill_w2_direct_mr_plan.hpp"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
 
 #include <cuda.h>
 #include <cudaTypedefs.h>

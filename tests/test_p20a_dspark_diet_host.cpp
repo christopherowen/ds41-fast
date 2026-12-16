@@ -13,7 +13,7 @@
 //     5. Direct-MR QKV & 1-Wave gating + `DsparkFullGraphKey` `p20a_flags` hashing
 // ============================================================================
 
-#include "ds41_dspark_diet_p20a.hpp"
+#include "ds41_dspark_diet.hpp"
 #include "ds41_decode_graph.hpp"
 
 #include <cmath>

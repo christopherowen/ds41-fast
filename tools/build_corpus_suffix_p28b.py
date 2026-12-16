@@ -199,7 +199,7 @@ def build_csuf_nodes(
     max_nodes: int = MAX_NODES_HARD,
     vocab_size: int = 0,
 ) -> Tuple[List[Tuple[int, int, int, int, int, int, int]], int, int]:
-    """Build flat BFS-ordered SuffixNode tuples matching include/ds41_corpus_suffix_p28b.hpp."""
+    """Build flat BFS-ordered SuffixNode tuples matching include/ds41_corpus_suffix.hpp."""
     max_depth = max(1, min(MAX_DEPTH_HARD, int(max_depth)))
     min_store_count = max(1, int(min_store_count))
     min_docs = max(1, int(min_docs))

@@ -34,7 +34,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_sharded_reads.cuh"
-#include "ds41_pass36a.hpp"
+#include "ds41_decode_stage_telemetry.hpp"
 #include "ds41_pack.h"
 #include "ds41_wormhole_roce.hpp"
 

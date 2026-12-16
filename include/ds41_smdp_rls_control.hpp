@@ -33,7 +33,7 @@
 //              allocator guaranteeing 0 lookahead into unreached depths `> d`.
 // ============================================================================
 
-#include "ds41_moe_tetris_p27a.hpp"
+#include "ds41_moe_tetris.hpp"
 
 #include <algorithm>
 #include <cmath>
