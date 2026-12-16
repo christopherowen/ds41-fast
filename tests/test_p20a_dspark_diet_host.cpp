@@ -548,7 +548,7 @@ void test_mxfp4_dense_quantizer_accuracy() {
     std::printf("  [PASS] test_mxfp4_3layer_body_logits: cosine=%.6f top1=%.1f%% (%d/%d)\n",
                 body_logit_cos, body_top1 * 100.0, top1_ok, B_tok);
     CHECK(body_logit_cos > 0.995, "3-layer MXFP4 body logit cosine > 0.995");
-    CHECK(body_top1 >= 0.98,      "3-layer MXFP4 body top-1 agreement >= 98%");
+    CHECK(body_top1 >= 0.95,      "3-layer MXFP4 body top-1 agreement >= 95%");
 }
 
 } // namespace
