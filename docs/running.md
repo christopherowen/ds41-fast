@@ -1,0 +1,193 @@
+# Running ds41-fast v0.6 on four DGX Sparks
+
+This guide builds the CUDA library and Rust frontend once, packs the complete text model, and runs a single TP4 server. Only rank 0 listens for HTTP on `127.0.0.1:8199`. Ranks 1–3 run in worker mode.
+
+## Verified NVIDIA DGX Spark stack
+
+| Component | Version or configuration |
+| --- | --- |
+| Hardware | 4 × NVIDIA DGX Spark GB10, one TP4 rank per node |
+| OS | NVIDIA DGX OS 7.5.0 (Ubuntu 24.04.3 LTS, ARM64) |
+| Kernel | 6.17.0-1032-nvidia |
+| GPU driver | 595.91.07 |
+| CUDA Toolkit | 13.0.88 (nvcc V13.0.88, sm_121a) |
+| RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
+| Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
+
+The v0.6 transport requires a **200G RoCE switch** for the full mesh of six rank pairs. Switchless four-Spark ring transport is planned for v0.7.
+
+## From Hugging Face to the first request
+
+Run the build and deployment blocks in order in one Bash session at the repository root on **rank 0**. Start with empty model and pack directories for a new revision. Use the same software stack on all four nodes. Set up noninteractive SSH from rank 0 to all four aliases, including itself. The examples use `spark-01` through `spark-04` in rank order.
+
+Budget about **510 GB** for 48 source shards. Allow another **600 GB** for all four packs and auxiliary tables on rank 0, plus **150 GB** on each worker for its share. These are planning allowances. Check actual disk use before distributing.
+
+### 1. Build on GB10
+
+Install the CUDA toolkit and Rust toolchain from the table first. Install `rsync`, `curl`, `util-linux`, `rdma-core` and `ibverbs-utils` on every node. The host tests use Clang by default.
+
+```bash
+set -euo pipefail
+umask 077
+sudo apt-get update
+sudo apt-get install -y build-essential clang libibverbs-dev python3-venv \
+  rsync curl util-linux rdma-core ibverbs-utils
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install huggingface_hub numpy torch safetensors tokenizers
+mkdir -p receipts "$HOME/ds41-run"
+python3 -m pip freeze > receipts/python.txt
+if [[ -e .git ]]; then git rev-parse HEAD > receipts/source-revision.txt; fi
+make test-all
+python3 -B scripts/test_cluster_4x.py
+make cuda-check
+make -B lib-cuda
+cargo build --locked --release --manifest-path front/Cargo.toml
+install -m 755 front/target/release/ds41-serve "$HOME/ds41-run/"
+install -m 644 build/libds41_fast.so "$HOME/ds41-run/"
+(cd "$HOME/ds41-run" && sha256sum ds41-serve libds41_fast.so) > receipts/runtime.sha256
+```
+
+### 2. Pin the checkpoint and pack all four ranks
+
+The first run records the resolved Hugging Face commit. Reuse that file to repeat the run. To select a specific snapshot, set `HF_REVISION` to its full commit hash before this step. Keep embedding weights replicated.
+
+```bash
+REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
+MODEL="$HOME/models/${REPO##*/}"
+PACK="$HOME/models/ds41-pack-tp4"
+if [[ -z ${HF_REVISION:-} && -s receipts/hf-revision.txt ]]; then
+  HF_REVISION=$(cat receipts/hf-revision.txt)
+fi
+if [[ -z ${HF_REVISION:-} ]]; then
+  HF_REVISION=$(python3 -c 'from huggingface_hub import model_info; import sys; print(model_info(sys.argv[1]).sha)' "$REPO")
+fi
+[[ $HF_REVISION =~ ^[0-9a-f]{40}$ ]] || exit 1
+printf '%s\n' "$HF_REVISION" > receipts/hf-revision.txt
+hf download "$REPO" --revision "$HF_REVISION" --local-dir "$MODEL"
+test "$(find "$MODEL" -maxdepth 1 -name 'model-*-of-00048.safetensors' | wc -l)" -eq 48
+python3 pack/pack_model_1214.py --model-dir "$MODEL" \
+  --all-ranks --world-size 4 --out-dir "$PACK"
+python3 pack/export_aux_tables_1214.py --model-dir "$MODEL" \
+  --world-size 4 --out-dir "$PACK" --split-engram --cert-int8
+cp "$MODEL/tokenizer.json" "$PACK/tokenizer.json"
+python3 -B pack/export_engram_hash_1214.py --tokenizer "$PACK/tokenizer.json" --out-dir "$PACK"
+du -sh "$MODEL" "$PACK"
+```
+
+### 3. Distribute and verify each rank
+
+Rank 0 keeps the full pack. Each worker receives the same executable, shared library, tokenizer, Engram hash metadata and manifests, plus its own weights, both Engram tables and certified INT8 head. Use a fresh destination for each release.
+
+```bash
+hosts=(spark-01 spark-02 spark-03 spark-04)
+for r in 0 1 2 3; do
+  host=${hosts[r]}
+  files=(pack_manifest.json tokenizer.json engram_manifest.json cert_int8_manifest.json
+         engram_hash_meta_1214.bin "rank$r.ds41" "engram_L1_rank$r.bin" "engram_L14_rank$r.bin"
+         "ds41_cert_int8_head_rank$r.bin")
+  (cd "$PACK" && sha256sum "${files[@]}") > "receipts/rank$r.sha256"
+  if (( r > 0 )); then
+    ssh "$host" 'mkdir -p ds41-run models/ds41-pack-tp4'
+    rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} "$host:ds41-run/"
+    (cd "$PACK" && rsync -a "${files[@]}" "$host:models/ds41-pack-tp4/")
+  fi
+  ssh "$host" 'cd models/ds41-pack-tp4 && sha256sum -c -' < "receipts/rank$r.sha256"
+done
+```
+
+### 4. Configure RoCE and launch
+
+Copy the template once. Replace the documentation addresses `198.51.100.11` through `198.51.100.14` with the nodes’ RoCE addresses. Match the SSH aliases above and set `DS41_VERBS` to your device names and GID index. The engine uses the first GID index for both devices. Each rank binds its RoCE handshake listeners to its own address in `DS41_PEERS`. Rank 0 also binds the control listeners to its RoCE address.
+
+```bash
+if [[ ! -e cluster.conf ]]; then cp scripts/cluster.conf.example cluster.conf; fi
+"${EDITOR:-vi}" cluster.conf
+scripts/cluster_4x_start.sh --config cluster.conf --dry-run
+scripts/cluster_4x_start.sh --config cluster.conf
+curl -fsS http://127.0.0.1:8199/health_generate
+curl -fsS http://127.0.0.1:8199/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
+```
+
+## What to check before measuring
+
+The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.
+
+Inspect all four logs before collecting results.
+
+```bash
+for r in 0 1 2 3; do
+  ssh "${hosts[r]}" "grep -E 'attached Engram|Engram runtime ready|max_prefill_chunk|READY engine' .cache/ds41-fast-cluster/rank$r.log"
+done
+```
+
+- Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
+- Check for `ds41-fast-sm121a-v0.6-tp4`, `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
+- Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
+- If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
+
+## Configuration reference
+
+Use [the example config](../scripts/cluster.conf.example) for the v0.6 release. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
+
+| Setting | Release recipe | Meaning |
+| --- | --- | --- |
+| `DS41_MAX_SLOTS` | 64 | Simultaneous slots, allowed range 1–64 |
+| `DS41_KV_TOKENS` | 20971520 | Lossless pool per rank, allowed range 1024–33554432 |
+| `DS41_MAX_MODEL_LEN` | 1048576 | Prompt plus generation, allowed range 1024–1048576 and at most the pool size |
+| `DS41_BATCH_INVARIANT_EXACT` | 1 | Batch-invariant execution (BINV) |
+| `DS41_KV_PACKED_ONLY` | 1 | Native packed KV without extra BF16 shadows |
+| `DS41_CDFP16_RS`, `DS41_W2_DIRECT_MR_CDFP16` | 0, 0 | Disable both CDFP16 communication paths |
+| `DS41_ENGRAM_CACHE_MIB` | 8192 | Requested cache per node, subject to the memory floor |
+| `DS41_ENGRAM_SAFETY_FLOOR_MIB` | 4096 | Reserve after runtime allocation that allows the full 8 GiB cache with the release KV pool |
+| `DS41_SPEC_MEM` | 0 | Disable persistent learned continuations |
+| `DS41_SPEC_K`, `DS41_SPEC_VERIFY_MODE` | 5, gumbel | DSpark qualification settings in the template |
+| `DS41_DSPARK_GUMBEL_1AG` | 0 | Experimental C1 Shared-Gumbel rollout. Set to 1 on all four ranks to gather 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
+| `DS41_PREFILL_CHUNK`, `DS41_PREFILL_HYBRID_16K_W1W3` | 16384, 1 | Enable the large-prompt hybrid prefill path |
+
+The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. GLP steering is unsupported.
+
+Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The v0.6 engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
+
+The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional memory compaction before launch. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
+
+## Qualify and measure
+
+Run on rank 0 with profiling disabled and no other clients. Keep the four SSH targets in the command so the suite checks RDMA counters. Use the fixed-seed harness for C1. The full suite measures C2, C4, C8, C16, C32 and C64 decode, cold prefill and long-context decode. Use `--concurrencies 32,64` to limit the concurrent decode sweep to those two levels.
+
+```bash
+rdma_hosts=$(IFS=,; echo "${hosts[*]}")
+python3 tools/bench_full_suite.py --mode qualify --check-rdma-hosts "$rdma_hosts" \
+  --output-json receipts/qualify.json
+python3 tools/bench_c1_fixed_seed.py --out receipts/c1.json
+python3 tools/bench_full_suite.py --mode full --check-rdma-hosts "$rdma_hosts" \
+  --output-json receipts/full.json
+```
+
+Stop the cluster from rank 0 when finished, including after a failed benchmark.
+
+```bash
+scripts/cluster_4x_stop.sh --config cluster.conf
+```
+
+### Reading results
+
+Use the [benchmark table](../README.md#-performance) only after qualification passes. Require all requests to succeed and zero `packet_seq_err` deltas. Without the host list, the RDMA check is skipped. The full suite includes the long-context cases. To rerun those alone, use `--mode longctx` with a separate output file.
+
+The C1 harness uses T=1, thinking enabled, a 256-token limit and seeds 42–49 for prose and 142–145 for code. The full suite salts cold prompts on each run. Its solo and C8 determinism checks compare response digests. For an exactness comparison, restart with `DS41_SPEC_K=0` in the template and compare identical prompts and seeds against K=5. Verifying target logits and committed KV requires separate runtime captures.
+
+Keep configs, logs and raw receipts private. They may contain paths, SSH aliases, URLs and prompt data. Review and sanitize any excerpts before sharing.
+
+## Offline checks and mock server
+
+Run `make test-host`, `make test-pack`, `make test-sim` and `make test-front` separately to isolate failures. Confirm that the pack round-trip fixture was generated. The C++ pack reader test can skip a missing fixture. For a local HTTP smoke test on Linux, run the following command and query `http://127.0.0.1:18899/health` from another terminal. On macOS use the `.dylib` extension.
+
+```bash
+make all
+cargo run --manifest-path front/Cargo.toml -- --allow-scaffold \
+  --lib build/libds41_mock.so --bind 127.0.0.1:18899
+```
+
+Use the mock only for frontend checks. It provides no model performance results.

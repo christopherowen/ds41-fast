@@ -1,0 +1,132 @@
+#pragma once
+
+#include "ds41_config.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ds41::glp {
+
+// ============================================================================
+// Opt-in Weightless GLP (GGUF Layer Projection) Reader, Writer & CPU Reference
+//
+// Clean-room implementation for DeepSeek-V4.1-Flash-1214 (40 layers, H=5120).
+// - Off by default (`enabled == false`, `cache_namespace_id == 0`).
+// - `alpha == 0.0f` is a bit-exact 0-ULP no-op on every row.
+// - Non-zero steering uses full-file SHA-256 + canonical IEEE-754 alpha bits
+//   to compute a strictly non-zero prefix-cache namespace ID so GLP runs NEVER
+//   collide with the stock lossless prefix cache (or with a different alpha).
+// ============================================================================
+
+inline constexpr uint32_t kGgufMagic = 0x46554747u; // "GGUF" LE
+inline constexpr uint32_t kGgufVersion = 3u;
+inline constexpr uint32_t kGlpMinVersion = 1u;
+inline constexpr uint32_t kGlpMaxVersion = 2u;
+inline constexpr uint32_t kGgmlTypeF32 = 0u;
+inline constexpr int kExpectedHiddenSize = ds41::kHiddenSize; // 5120
+inline constexpr int kMaxLayers = ds41::kNumLayers;           // 40
+inline constexpr double kUnitNormTolerance = 1e-3;
+inline constexpr uint64_t kStockCacheNamespaceId = 0ULL;
+
+struct GlpLayerDirection {
+    int layer_index = -1;
+    std::string tensor_name;
+    double l2_norm = 0.0;
+    std::vector<float> direction; // length == kExpectedHiddenSize (5120)
+};
+
+struct GlpFile {
+    bool enabled = false;
+    uint32_t gguf_version = 0;
+    uint32_t glp_version = 0;
+    std::string mode;
+    std::string base_model;
+    float file_alpha = 0.0f;
+    float effective_alpha = 0.0f;
+    std::array<uint8_t, 32> file_sha256{};
+    std::string file_sha256_hex;
+    std::array<uint8_t, 32> effective_digest{};
+    std::string effective_digest_hex;
+    uint64_t cache_namespace_id = kStockCacheNamespaceId;
+    std::string cache_namespace_tag = "stock";
+    std::vector<GlpLayerDirection> layers; // sorted ascending by layer_index
+
+    const GlpLayerDirection* find_layer(int layer_idx) const noexcept {
+        for (const auto& entry : layers) {
+            if (entry.layer_index == layer_idx) return &entry;
+        }
+        return nullptr;
+    }
+
+    bool is_noop() const noexcept {
+        return !enabled || effective_alpha == 0.0f;
+    }
+};
+
+struct SyntheticGlpSpec {
+    uint32_t gguf_version = kGgufVersion;
+    uint32_t glp_version = 2;
+    std::string mode = "project";
+    std::string base_model = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+    float alpha = 1.0f;
+    uint32_t alignment = 32;
+    bool write_hidden_size_meta = true;
+    uint32_t hidden_size_meta = static_cast<uint32_t>(kExpectedHiddenSize);
+    bool auto_normalize = false;
+    std::vector<std::pair<int, std::vector<float>>> layer_dirs;
+};
+
+// Self-contained FIPS 180-4 SHA-256 helpers (zero external crypto dependencies)
+std::array<uint8_t, 32> sha256_bytes(const uint8_t* data, size_t len);
+std::string sha256_to_hex(const std::array<uint8_t, 32>& digest);
+
+// Computes the effective prefix-cache namespace ID from (file_sha256_hex, effective_alpha).
+// Guaranteed strictly non-zero (!= kStockCacheNamespaceId) so GLP never collides with stock.
+uint64_t compute_glp_cache_namespace(
+    const std::string& file_sha256_hex,
+    float effective_alpha,
+    std::array<uint8_t, 32>* out_effective_digest = nullptr,
+    std::string* out_effective_hex = nullptr,
+    std::string* out_namespace_tag = nullptr
+);
+
+// Fail-closed binary reader for GGUF v3 GLP v1/v2 steering files.
+// On any validation error, resets `out` to disabled stock state and returns false.
+bool load_glp_gguf(
+    const std::string& path,
+    GlpFile& out,
+    std::string* err = nullptr,
+    bool has_alpha_override = false,
+    float alpha_override = 0.0f
+);
+
+// Clean synthetic GGUF v3 GLP writer for offline unit & parity testing.
+bool write_synthetic_glp_gguf(
+    const std::string& path,
+    const SyntheticGlpSpec& spec,
+    std::string* err = nullptr
+);
+
+// CPU reference rank-1 projection:
+//   - If alpha == 0.0f: exact no-op (zero memory reads/writes, 0-ULP bit-exact identity).
+//   - Otherwise: FP64 dot = sum(row[h] * dir[h]), then row[h] -= alpha * dot * dir[h].
+void apply_glp_row_cpu(float* row, const float* dir, int H, float alpha);
+
+// Applies `apply_glp_row_cpu` to rows [0, active_m); rows >= active_m are untouched.
+void apply_glp_rows_cpu(float* x, const float* dir, int active_m, int H, float alpha);
+
+} // namespace ds41::glp
+
+namespace ds41 {
+using glp::GlpFile;
+using glp::GlpLayerDirection;
+using glp::SyntheticGlpSpec;
+using glp::apply_glp_row_cpu;
+using glp::apply_glp_rows_cpu;
+using glp::load_glp_gguf;
+using glp::write_synthetic_glp_gguf;
+} // namespace ds41

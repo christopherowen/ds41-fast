@@ -1,0 +1,549 @@
+#include "ds41_ced_w2_p24b.cuh"
+#include "ds41_decode_graph.hpp"
+#include "ds41_dspark_svd_head.cuh"
+#include "ds41_startup_agree.hpp"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+static int g_tests_run = 0;
+
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
+            std::exit(1);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+static ds41::StartupAgreement make_valid_base(bool with_glp = true) {
+    ds41::StartupAgreement a{};
+    a.abi_version       = 1u;
+    a.world_size        = 4u;
+    a.max_slots         = 16u;
+    a.kv_pool_tokens    = 524288u;
+    a.max_graph_m       = 64u;
+    a.flags             = ds41::STARTUP_FLAG_REUSE_EXACT |
+                          ds41::STARTUP_FLAG_SKELETON_SAM |
+                          ds41::STARTUP_FLAG_CONF_ALLOC |
+                          ds41::STARTUP_FLAG_PREFILL_REPL |
+                          ds41::STARTUP_FLAG_SHARDED_EMBED |
+                          (with_glp ? ds41::STARTUP_FLAG_GLP_ENABLED : 0u);
+    a.reserved          = 0ULL;
+    a.pack_digest_u64   = 0x1122334455667788ULL;
+    a.glp_digest_u64    = with_glp ? 0xAABBCCDDEEFF0011ULL : 0ULL;
+    a.binary_digest_u64 = 0xCAFEBABE12345678ULL;
+    a.engram_digest_u64 = 0x9988776655443322ULL;
+    return a;
+}
+
+static std::array<ds41::StartupAgreement, 4> make_cluster(bool with_glp = true) {
+    const ds41::StartupAgreement base = make_valid_base(with_glp);
+    return {base, base, base, base};
+}
+
+static void assert_fails_with(const std::array<ds41::StartupAgreement, 4>& ranks,
+                              const char* must_contain_1,
+                              const char* must_contain_2 = nullptr) {
+    std::string err = "stale_error_must_be_overwritten";
+    const bool ok = ds41::verify_cluster_agreement(ranks.data(), 4, &err);
+    CHECK(!ok);
+    CHECK(!err.empty());
+    CHECK(err.find(must_contain_1) != std::string::npos);
+    if (must_contain_2 != nullptr) {
+        CHECK(err.find(must_contain_2) != std::string::npos);
+    }
+    // Also verify null err_out behaves identically without crashing
+    CHECK(!ds41::verify_cluster_agreement(ranks.data(), 4, nullptr));
+    ++g_tests_run;
+}
+
+int main() {
+    // 1. Compile-time layout guarantees
+    static_assert(sizeof(ds41::StartupAgreement) == 64, "must be 64 bytes");
+    static_assert(std::is_trivially_copyable_v<ds41::StartupAgreement>, "must be trivially copyable");
+
+    // 2. Identical 4-rank pass (with GLP enabled and with GLP disabled)
+    {
+        auto c_glp = make_cluster(true);
+        std::string err = "should_be_cleared";
+        CHECK(ds41::verify_cluster_agreement(c_glp.data(), 4, &err));
+        CHECK(err.empty());
+        CHECK(ds41::verify_cluster_agreement(c_glp.data(), 4, nullptr));
+        const uint64_t d0 = ds41::startup_agreement_digest_u64(c_glp[0]);
+        for (int r = 1; r < 4; ++r) {
+            CHECK(ds41::startup_agreement_digest_u64(c_glp[r]) == d0);
+        }
+        ++g_tests_run;
+
+        auto c_noglp = make_cluster(false);
+        CHECK(ds41::verify_cluster_agreement(c_noglp.data(), 4, &err));
+        CHECK(err.empty());
+        CHECK(ds41::startup_agreement_digest_u64(c_noglp[0]) != d0);
+        ++g_tests_run;
+    }
+
+    // 3. Invalid arguments fail closed
+    {
+        std::string err;
+        CHECK(!ds41::verify_cluster_agreement(nullptr, 4, &err));
+        CHECK(err.find("null") != std::string::npos);
+
+        auto c = make_cluster(true);
+        CHECK(!ds41::verify_cluster_agreement(c.data(), 0, &err));
+        CHECK(err.find("world_size") != std::string::npos);
+
+        CHECK(!ds41::verify_cluster_agreement(c.data(), -1, &err));
+        CHECK(err.find("world_size") != std::string::npos);
+
+        CHECK(!ds41::verify_cluster_agreement(c.data(), ds41::kStartupAgreementMaxWorldSize + 1, &err));
+        CHECK(err.find("world_size") != std::string::npos);
+        ++g_tests_run;
+    }
+
+    // 4. Every single cross-rank numerical / topology / pack / GLP / binary / engram mismatch
+    {
+        auto c = make_cluster(true);
+        c[1].abi_version = 2u;
+        assert_fails_with(c, "rank 1", "abi_version");
+    }
+    {
+        auto c = make_cluster(true);
+        c[2].world_size = 2u;
+        assert_fails_with(c, "rank 2", "world_size");
+    }
+    {
+        auto c = make_cluster(true);
+        c[3].max_slots = 32u;
+        assert_fails_with(c, "rank 3", "max_slots");
+    }
+    {
+        auto c = make_cluster(true);
+        c[1].kv_pool_tokens = 1048576u;
+        assert_fails_with(c, "rank 1", "kv_pool_tokens");
+    }
+    {
+        auto c = make_cluster(true);
+        c[2].max_graph_m = 128u;
+        assert_fails_with(c, "rank 2", "max_graph_m");
+    }
+    {
+        auto c = make_cluster(true);
+        c[3].pack_digest_u64 ^= 0x1ULL;
+        assert_fails_with(c, "rank 3", "pack_digest_u64");
+    }
+    {
+        auto c = make_cluster(true);
+        c[2].glp_digest_u64 ^= 0x8000000000000000ULL;
+        assert_fails_with(c, "rank 2", "glp_digest_u64");
+    }
+    {
+        auto c = make_cluster(true);
+        c[1].binary_digest_u64 ^= 0xFFULL;
+        assert_fails_with(c, "rank 1", "binary_digest_u64");
+    }
+    {
+        using ds41::ced_w2_p24b::startup_digest;
+        auto c = make_cluster();
+        const auto seed = c[0].binary_digest_u64;
+        for (auto& rank : c) rank.binary_digest_u64 = startup_digest(seed, true, 577, 2560, 768, false);
+        CHECK(ds41::verify_cluster_agreement(c.data(), 4, nullptr));
+        for (auto mismatch : {startup_digest(seed, false, 577, 2560, 768, false),
+                              startup_digest(seed, true, 320, 2560, 768, false),
+                              startup_digest(seed, true, 577, 4096, 768, false),
+                              startup_digest(seed, true, 577, 2560, 512, false),
+                              startup_digest(seed, true, 577, 2560, 768, true),
+                              startup_digest(seed, true, 577, 2560, 768, false, true)}) {
+            c[2].binary_digest_u64 = mismatch;
+            assert_fails_with(c, "rank 2", "binary_digest_u64");
+        }
+    }
+    {
+        auto c = make_cluster(true);
+        c[3].engram_digest_u64 ^= 0x10ULL;
+        assert_fails_with(c, "rank 3", "engram_digest_u64");
+    }
+    {
+        auto c = make_cluster(true);
+        c[2].reserved = 1ULL;
+        assert_fails_with(c, "rank 2", "reserved");
+    }
+
+    // 5. Every single feature flag bit mismatch fails closed and names the exact flag
+    struct FlagCase {
+        uint32_t bit;
+        const char* name;
+    };
+    const FlagCase kFlagCases[] = {
+        {ds41::STARTUP_FLAG_REUSE_EXACT,      "reuse_exact"},
+        {ds41::STARTUP_FLAG_SKELETON_SAM,     "skeleton_sam"},
+        {ds41::STARTUP_FLAG_CONF_ALLOC,       "conf_alloc"},
+        {ds41::STARTUP_FLAG_PREFILL_REPL,     "prefill_repl"},
+        {ds41::STARTUP_FLAG_SHARDED_EMBED,    "sharded_embed"},
+        {ds41::STARTUP_FLAG_GLP_ENABLED,      "glp_enabled"},
+        {ds41::STARTUP_FLAG_SHARD_ENGRAM_WKV, "shard_engram_wkv"},
+        {ds41::STARTUP_FLAG_SHARD_QKV,        "shard_qkv"},
+        {ds41::STARTUP_FLAG_SHARD_MAIN_PROJ,  "shard_main_proj"},
+        {ds41::STARTUP_FLAG_SPEC_GCOUPLE,     "spec_gcouple"},
+        {ds41::STARTUP_FLAG_BV_GPU_MERGE,     "bv_gpu_merge"},
+        {ds41::STARTUP_FLAG_ENGRAM_PRIO_L1,   "engram_prio_l1"},
+        {ds41::STARTUP_FLAG_DRAFT_DYN,        "draft_dyn"},
+        {ds41::STARTUP_FLAG_BATCH_INVARIANT,  "batch_invariant"},
+        {ds41::STARTUP_FLAG_SP_WO_A2A,        "sp_wo_a2a"},
+        {ds41::STARTUP_FLAG_GSAMPLE_TOP8,     "gsample_top8"},
+        {ds41::STARTUP_FLAG_KV_PACKED_ONLY,   "kv_packed_only"},
+    };
+    for (size_t i = 0; i < sizeof(kFlagCases) / sizeof(kFlagCases[0]); ++i) {
+        auto c = make_cluster(true);
+        const int bad_rank = static_cast<int>((i % 3) + 1);
+        c[static_cast<size_t>(bad_rank)].flags ^= kFlagCases[i].bit;
+        std::string err;
+        CHECK(!ds41::verify_cluster_agreement(c.data(), 4, &err));
+        CHECK(err.find("flags mismatch") != std::string::npos);
+        CHECK(err.find(kFlagCases[i].name) != std::string::npos);
+        ++g_tests_run;
+    }
+
+    // 6. Per-rank invariant failures (even when all 4 ranks agree on a broken value!)
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.abi_version = 0u;
+        assert_fails_with(c, "abi_version=0");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.world_size = 2u;
+        assert_fails_with(c, "does not match expected world_size=4");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.max_slots = 0u;
+        assert_fails_with(c, "max_slots=0");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.kv_pool_tokens = 0u;
+        assert_fails_with(c, "kv_pool_tokens=0");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.max_graph_m = 0u;
+        assert_fails_with(c, "max_graph_m=0");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.flags |= (1u << 31);
+        assert_fails_with(c, "unknown flags bits");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.reserved = 0xDEADBEEFULL;
+        assert_fails_with(c, "non-zero reserved");
+    }
+    {
+        auto c = make_cluster(true);
+        for (auto& r : c) r.glp_digest_u64 = 0ULL; // glp_enabled=1 but digest=0
+        assert_fails_with(c, "glp_enabled flag set but glp_digest_u64=0");
+    }
+    {
+        auto c = make_cluster(false);
+        for (auto& r : c) r.glp_digest_u64 = 0x1234ULL; // glp_enabled=0 but digest!=0
+        assert_fails_with(c, "glp_enabled flag is clear");
+    }
+
+    // 7. Multiple simultaneous mismatches across multiple ranks all reported
+    {
+        auto c = make_cluster(true);
+        c[1].pack_digest_u64 ^= 1ULL;
+        c[2].max_slots = 8u;
+        c[3].engram_digest_u64 ^= 2ULL;
+        std::string err;
+        CHECK(!ds41::verify_cluster_agreement(c.data(), 4, &err));
+        CHECK(err.find("rank 1 pack_digest_u64") != std::string::npos);
+        CHECK(err.find("rank 2 max_slots") != std::string::npos);
+        CHECK(err.find("rank 3 engram_digest_u64") != std::string::npos);
+        ++g_tests_run;
+    }
+
+    // 8. Pass 9D runtime config digest catches DS41_SHARD_* and exact DS41_SPEC_GCOUPLE mismatches
+    {
+        const uint64_t d_base = ds41::startup_runtime_config_digest_u64(true, true, true, 32, 1.0);
+        CHECK(d_base == ds41::startup_runtime_config_digest_u64(true, true, true, 32, 1.0));
+        CHECK(d_base != ds41::startup_runtime_config_digest_u64(false, true, true, 32, 1.0));
+        CHECK(d_base != ds41::startup_runtime_config_digest_u64(true, false, true, 32, 1.0));
+        CHECK(d_base != ds41::startup_runtime_config_digest_u64(true, true, false, 32, 1.0));
+        CHECK(d_base != ds41::startup_runtime_config_digest_u64(true, true, true, 64, 1.0));
+        CHECK(d_base != ds41::startup_runtime_config_digest_u64(true, true, true, 32, 0.5));
+        CHECK(d_base != ds41::startup_runtime_config_digest_u64(true, true, true, 32, 0.0));
+        CHECK(ds41::startup_runtime_config_digest_u64(true, true, true, 32, -0.0) ==
+              ds41::startup_runtime_config_digest_u64(true, true, true, 32, 0.0));
+        auto c = make_cluster(true);
+        for (auto& r : c) r.binary_digest_u64 = d_base;
+        c[2].binary_digest_u64 = ds41::startup_runtime_config_digest_u64(true, true, true, 32, 0.5);
+        assert_fails_with(c, "rank 2", "binary_digest_u64");
+        ++g_tests_run;
+    }
+
+    // 9. Pass 13/14D/15: bv_gpu_merge, w2_l2_budget_mib, engram_prio_l1, draft_dyn, draft_max_k,
+    //    batch_invariant_exact, sp_wo_a2a, sp_min_m, decode_rsag_min_bytes, Pass 15 flags, and proto_rev (14 vs 15) fail closed!
+    {
+        static_assert(ds41::kStartupProtocolRev == 15ULL, "Pass 15 Grand Wire protocol revision must be 15");
+        const uint64_t d_ref = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0,
+            /*ced_prefill=*/true, /*ced_exact_trim=*/true, /*dspark_win_kv=*/true,
+            /*max_batch_tokens=*/4096,
+            /*bv_gpu_merge=*/true,
+            /*w2_l2_budget_mib=*/0,
+            /*engram_prio_l1=*/true,
+            /*draft_dyn=*/true,
+            /*draft_max_k=*/7,
+            /*batch_invariant_exact=*/1,
+            /*proto_rev=*/ds41::kStartupProtocolRev,
+            /*sp_wo_a2a=*/true,
+            /*sp_min_m=*/640,
+            /*decode_rsag_min_bytes=*/65536ULL);
+
+        // P0-1: Mismatched DS41_BV_GPU_MERGE (1 vs 0) fails closed
+        const uint64_t d_bv_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            /*bv_gpu_merge=*/false, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        CHECK(d_ref != d_bv_off);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[1].binary_digest_u64 = d_bv_off;
+            assert_fails_with(c, "rank 1", "binary_digest_u64");
+        }
+
+        // P0-2: Mismatched DS41_W2_L2_BUDGET_MIB (0 vs 16, and 16 vs 8) fails closed
+        const uint64_t d_w2_16 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, /*w2_l2_budget_mib=*/16, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        const uint64_t d_w2_8 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, /*w2_l2_budget_mib=*/8, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        CHECK(d_ref != d_w2_16);
+        CHECK(d_w2_16 != d_w2_8);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[2].binary_digest_u64 = d_w2_16;
+            assert_fails_with(c, "rank 2", "binary_digest_u64");
+        }
+
+        // P0-3: Mixed Pass 14D (proto_rev=14) vs Pass 15 (proto_rev=15) binary fails closed
+        const uint64_t d_rev14 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, /*proto_rev=*/14ULL, true, 640, 65536ULL);
+        CHECK(d_ref != d_rev14);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[3].binary_digest_u64 = d_rev14;
+            assert_fails_with(c, "rank 3", "binary_digest_u64");
+        }
+
+        // Pass 15 Grand Wire collective/spec flags fail closed on any rank mismatch
+        const uint64_t d_pdl_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            /*pdl_fused_epilogue=*/false);
+        const uint64_t d_dspark_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, /*dspark_body_opt=*/false);
+        const uint64_t d_sb_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, /*prefill_superbatch=*/false);
+        const uint64_t d_fork_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, /*spec_fork=*/false);
+        const uint64_t d_cal_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, /*proposal_calibrate=*/false);
+        const uint64_t d_smem_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, /*spec_mem=*/false);
+        const uint64_t d_b18_0 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, true, /*b18_policy=*/0);
+        const uint64_t d_ov_diff = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, true, 3, /*dspark_override_digest=*/0x15F0C0FFEEULL);
+        const uint64_t d_top8_on = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, true, 3, 0ULL, /*gsample_top8=*/true, 0xABCDULL);
+        const uint64_t d_top8_cfg = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, true, 3, 0ULL, /*gsample_top8=*/true, 0xABCEULL);
+        CHECK(d_ref != d_top8_on);
+        CHECK(d_top8_on != d_top8_cfg);
+        CHECK(d_ref != d_pdl_off);
+        CHECK(d_ref != d_dspark_off);
+        CHECK(d_ref != d_sb_off);
+        CHECK(d_ref != d_fork_off);
+        CHECK(d_ref != d_cal_off);
+        CHECK(d_ref != d_smem_off);
+        CHECK(d_ref != d_b18_0);
+        CHECK(d_ref != d_ov_diff);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[2].binary_digest_u64 = d_ov_diff;
+            assert_fails_with(c, "rank 2", "binary_digest_u64");
+        }
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.flags |= ds41::STARTUP_FLAG_PDL_EPILOGUE | ds41::STARTUP_FLAG_SPEC_FORK;
+            c[2].flags &= ~ds41::STARTUP_FLAG_PDL_EPILOGUE;
+            assert_fails_with(c, "rank 2", "pdl_epilogue");
+        }
+
+        // Additional collective/numerics-critical knobs: engram_prio_l1, draft_dyn, draft_max_k, batch_invariant_exact,
+        // sp_wo_a2a, sp_min_m, and decode_rsag_min_bytes
+        const uint64_t d_prio_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, /*engram_prio_l1=*/false, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        const uint64_t d_dyn_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, /*draft_dyn=*/false, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        const uint64_t d_dmax_5 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, /*draft_max_k=*/5, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        const uint64_t d_bi_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, /*batch_invariant_exact=*/0, ds41::kStartupProtocolRev, true, 640, 65536ULL);
+        const uint64_t d_a2a_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, /*sp_wo_a2a=*/false, 640, 65536ULL);
+        const uint64_t d_spmin_256 = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, /*sp_min_m=*/256, 65536ULL);
+        const uint64_t d_rsag_163k = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, /*decode_rsag_min_bytes=*/163841ULL);
+        CHECK(d_ref != d_prio_off);
+        CHECK(d_ref != d_dyn_off);
+        CHECK(d_ref != d_dmax_5);
+        CHECK(d_ref != d_bi_off);
+        CHECK(d_ref != d_a2a_off);
+        CHECK(d_ref != d_spmin_256);
+        CHECK(d_ref != d_rsag_163k);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[1].binary_digest_u64 = d_a2a_off;
+            assert_fails_with(c, "rank 1", "binary_digest_u64");
+        }
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[2].binary_digest_u64 = d_spmin_256;
+            assert_fails_with(c, "rank 2", "binary_digest_u64");
+        }
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.binary_digest_u64 = d_ref;
+            c[3].binary_digest_u64 = d_rsag_163k;
+            assert_fails_with(c, "rank 3", "binary_digest_u64");
+        }
+        ++g_tests_run;
+    }
+
+    // Pass 15S: DS41SVD2 header validation, fast-head digest, DsparkFullGraphKey & startup agreement flags
+    {
+        namespace svd = ds41::runtime::dspark_svd;
+        svd::Svd256FileHeader hdr{};
+        std::memcpy(hdr.magic, "DS41SVD2", 8);
+        hdr.version       = 1u;
+        hdr.vocab_size    = 129280u;
+        hdr.hidden_size   = 5120u;
+        hdr.rank_svd      = 256u;
+        hdr.world_size    = 4u;
+        hdr.vt_offset     = 256ULL;
+        hdr.uq_offset     = 2621696ULL;
+        hdr.uscale_offset = 35717376ULL;
+        hdr.total_bytes   = 36241408ULL;
+
+        CHECK(svd::validate_svd256_header(hdr, 5120, 0, 32320, 36241408ULL));
+        CHECK(svd::validate_svd256_header(hdr, 5120, 96960, 32320, 36241408ULL));
+        // Out-of-bounds local slice or bad magic/version/truncation must fail closed
+        CHECK(!svd::validate_svd256_header(hdr, 5120, 96961, 32320, 36241408ULL));
+        CHECK(!svd::validate_svd256_header(hdr, 5120, 0, 32320, 35717376ULL));
+        CHECK(!svd::validate_svd256_header(hdr, 4096, 0, 32320, 36241408ULL));
+        auto bad_magic = hdr;
+        bad_magic.magic[7] = '1';
+        CHECK(!svd::validate_svd256_header(bad_magic, 5120, 0, 32320, 36241408ULL));
+
+        CHECK(svd::canonicalize_svd_rescore_k(-1)  == 0);
+        CHECK(svd::canonicalize_svd_rescore_k(0)   == 0);
+        CHECK(svd::canonicalize_svd_rescore_k(32)  == 64);
+        CHECK(svd::canonicalize_svd_rescore_k(128) == 128);
+        CHECK(svd::canonicalize_svd_rescore_k(200) == 256);
+        CHECK(svd::canonicalize_svd_rescore_k(999) == 512);
+
+        const uint64_t fdig = svd::header_digest_u64(hdr);
+        const uint64_t h_off  = svd::dspark_fast_head_config_digest_u64(false, false, 0, 0ULL);
+        const uint64_t h_i4   = svd::dspark_fast_head_config_digest_u64(true,  false, 0, 0ULL);
+        const uint64_t h_s0   = svd::dspark_fast_head_config_digest_u64(false, true,  0, fdig);
+        const uint64_t h_s256 = svd::dspark_fast_head_config_digest_u64(false, true, 256, fdig);
+        const uint64_t h_s256b = svd::dspark_fast_head_config_digest_u64(false, true, 256, fdig ^ 1ULL);
+        CHECK(h_off != h_i4);
+        CHECK(h_off != h_s0);
+        CHECK(h_s0  != h_s256);
+        CHECK(h_s256 != h_s256b);
+
+        const uint64_t d_off = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, true, 3, 0ULL, false, 0ULL, h_off);
+        const uint64_t d_svd = ds41::startup_runtime_config_digest_u64(
+            true, true, true, 96, 1.0, true, true, true, 4096,
+            true, 0, true, true, 7, 1, ds41::kStartupProtocolRev, true, 640, 65536ULL,
+            true, true, true, true, true, true, 3, 0ULL, false, 0ULL, h_s256);
+        CHECK(d_off != d_svd);
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) {
+                r.flags |= ds41::STARTUP_FLAG_DSPARK_SVD_HEAD;
+                r.binary_digest_u64 = d_svd;
+            }
+            c[2].flags &= ~ds41::STARTUP_FLAG_DSPARK_SVD_HEAD;
+            assert_fails_with(c, "rank 2", "dspark_svd_head");
+        }
+        {
+            auto c = make_cluster(true);
+            for (auto& r : c) r.flags |= ds41::STARTUP_FLAG_DSPARK_INT4_HEAD;
+            c[1].flags &= ~ds41::STARTUP_FLAG_DSPARK_INT4_HEAD;
+            assert_fails_with(c, "rank 1", "dspark_int4_head");
+        }
+
+        // DsparkFullGraphKey distinguishes SVD mode, rescore_k, and INT4 mode
+        ds41::runtime::DsparkFullGraphKey k1{}, k2{};
+        k1.B = 16; k1.K = 5; k1.blk = 5; k1.use_int8 = 1;
+        k2 = k1;
+        k2.use_svd = 1; k2.svd_rescore_k = 256;
+        CHECK(!(k1 == k2));
+        ds41::runtime::DsparkFullGraphKeyHash hasher{};
+        CHECK(hasher(k1) != hasher(k2));
+        auto k3 = k2;
+        k3.svd_rescore_k = 128;
+        CHECK(!(k2 == k3));
+        CHECK(hasher(k2) != hasher(k3));
+        ++g_tests_run;
+    }
+
+    std::printf("PASS: test_startup_agree_host (%d test cases, sizeof(StartupAgreement)=%zu)\n",
+                g_tests_run, sizeof(ds41::StartupAgreement));
+    return 0;
+}

@@ -1,0 +1,508 @@
+#include "ds41_glp.hpp"
+#include "ds41_sharded_embed.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+#define REQUIRE(cond)                                                                           \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);              \
+            std::abort();                                                                       \
+        }                                                                                       \
+    } while (0)
+
+namespace {
+
+static std::string tmp_path(const std::string& name) {
+    return "/tmp/ds41_test_" + name + ".gguf";
+}
+
+static std::vector<float> make_unit_dir(int H, uint32_t seed) {
+    std::vector<float> v(static_cast<size_t>(H));
+    uint32_t s = seed;
+    double nsq = 0.0;
+    for (int i = 0; i < H; ++i) {
+        s = s * 1664525u + 1013904223u;
+        float val = (static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f) - 1.0f;
+        v[i] = val;
+        nsq += static_cast<double>(val) * static_cast<double>(val);
+    }
+    const double inv = 1.0 / std::sqrt(nsq);
+    for (int i = 0; i < H; ++i) {
+        v[i] = static_cast<float>(static_cast<double>(v[i]) * inv);
+    }
+    return v;
+}
+
+static void test_sharded_embed() {
+    using Embed = ds41::ShardedEmbedTable;
+
+    // 1. Exact DeepSeek-V4.1-Flash-1214 TP4 geometry & RAM savings
+    static_assert(Embed::kVocabSize == 129280);
+    static_assert(Embed::kHiddenSize == 5120);
+    static_assert(Embed::kWorldSize == 4);
+    static_assert(Embed::kRowsPerRank == 32320);
+    static_assert(Embed::kFullBytesBf16 == 1323827200ULL);
+    static_assert(Embed::kRankBytesBf16 == 330956800ULL);
+    static_assert(Embed::kSavedBytesPerRank == 992870400ULL);
+
+    // 2. Boundary mapping & fail-closed OOB checks
+    REQUIRE(Embed::is_valid_token(0));
+    REQUIRE(Embed::is_valid_token(129279));
+    REQUIRE(!Embed::is_valid_token(-1));
+    REQUIRE(!Embed::is_valid_token(129280));
+
+    REQUIRE(Embed::owner_rank(0) == 0 && Embed::local_row(0) == 0);
+    REQUIRE(Embed::owner_rank(32319) == 0 && Embed::local_row(32319) == 32319);
+    REQUIRE(Embed::owner_rank(32320) == 1 && Embed::local_row(32320) == 0);
+    REQUIRE(Embed::owner_rank(64639) == 1 && Embed::local_row(64639) == 32319);
+    REQUIRE(Embed::owner_rank(64640) == 2 && Embed::local_row(64640) == 0);
+    REQUIRE(Embed::owner_rank(96959) == 2 && Embed::local_row(96959) == 32319);
+    REQUIRE(Embed::owner_rank(96960) == 3 && Embed::local_row(96960) == 0);
+    REQUIRE(Embed::owner_rank(129279) == 3 && Embed::local_row(129279) == 32319);
+    REQUIRE(Embed::owner_rank(-1) == -1 && Embed::local_row(-1) == -1);
+    REQUIRE(Embed::owner_rank(129280) == -1 && Embed::local_row(129280) == -1);
+
+    for (int r = 0; r < 4; ++r) {
+        REQUIRE(Embed::global_token_id(r, 0) == r * 32320);
+        REQUIRE(Embed::global_token_id(r, 32319) == r * 32320 + 32319);
+    }
+    REQUIRE(Embed::global_token_id(-1, 0) == -1);
+    REQUIRE(Embed::global_token_id(4, 0) == -1);
+    REQUIRE(Embed::global_token_id(0, 32320) == -1);
+
+    // 3. Full 129,280-vocab TP4 4-rank gather parity (0-ULP bit-exact vs replicated table)
+    constexpr int kTestVocab = Embed::kVocabSize; // full 129,280 vocab!
+    constexpr int kTestH = 64;
+    std::vector<uint16_t> full_table(static_cast<size_t>(kTestVocab) * kTestH);
+    for (int tok = 0; tok < kTestVocab; ++tok) {
+        for (int h = 0; h < kTestH; ++h) {
+            uint16_t bits = static_cast<uint16_t>((tok * 131u + h * 17u) ^ 0xA55Au);
+            // Inject tricky BF16 bit patterns (-0.0, subnormal, max finite)
+            if (h == 0 && (tok % 4 == 0)) bits = 0x8000u; // -0.0 BF16
+            if (h == 1 && (tok % 4 == 1)) bits = 0x0001u; // smallest subnormal
+            if (h == 2 && (tok % 4 == 2)) bits = 0x7F7Fu; // max finite BF16
+            full_table[static_cast<size_t>(tok) * kTestH + h] = bits;
+        }
+    }
+
+    std::array<Embed, 4> shards;
+    for (int r = 0; r < 4; ++r) {
+        REQUIRE(shards[r].init_from_replicated(r, full_table.data(), kTestVocab, kTestH, 4));
+        REQUIRE(shards[r].is_ready());
+        REQUIRE(shards[r].rows_per_rank() == 32320);
+    }
+    std::array<const Embed*, 4> rank_ptrs = {&shards[0], &shards[1], &shards[2], &shards[3]};
+
+    const std::vector<int32_t> query_tokens = {
+        0, 1, 42, 32319, 32320, 32321, 50000, 64639,
+        64640, 80000, 96959, 96960, 111111, 128799, 129264, 129279
+    };
+    std::vector<uint16_t> gathered(query_tokens.size() * kTestH, 0xFFFFu);
+    REQUIRE(Embed::gather_tp4_bf16(rank_ptrs, query_tokens.data(), query_tokens.size(), gathered.data()));
+
+    for (size_t i = 0; i < query_tokens.size(); ++i) {
+        const uint16_t* ref = full_table.data() + static_cast<size_t>(query_tokens[i]) * kTestH;
+        const uint16_t* got = gathered.data() + i * kTestH;
+        REQUIRE(std::memcmp(ref, got, kTestH * sizeof(uint16_t)) == 0);
+    }
+
+    // 4. Production hidden dim (H = 5120) local slice lookup + copy/move safety + OOB fail-closed
+    constexpr int kProdH = Embed::kHiddenSize;
+    std::vector<uint16_t> small_vocab_full(static_cast<size_t>(4 * 8) * kProdH);
+    for (size_t i = 0; i < small_vocab_full.size(); ++i) {
+        small_vocab_full[i] = static_cast<uint16_t>((i * 257u + 13u) & 0xFFFFu);
+    }
+    Embed r2;
+    REQUIRE(r2.init_from_replicated(2, small_vocab_full.data(), 32, kProdH, 4));
+    Embed r2_moved(std::move(r2));
+    REQUIRE(r2_moved.is_ready());
+    std::vector<uint16_t> row_out(kProdH, 0xBEEFu);
+    bool owned = false;
+    // Token 17 -> rank 2, local row 1
+    REQUIRE(r2_moved.lookup_local_bf16(17, row_out.data(), &owned));
+    REQUIRE(owned);
+    REQUIRE(std::memcmp(row_out.data(), small_vocab_full.data() + 17 * kProdH, kProdH * sizeof(uint16_t)) == 0);
+
+    // Non-owner token 3 -> rank 0: returns true, owned=false, zeros row_out
+    std::fill(row_out.begin(), row_out.end(), 0xBEEFu);
+    REQUIRE(r2_moved.lookup_local_bf16(3, row_out.data(), &owned));
+    REQUIRE(!owned);
+    for (uint16_t v : row_out) REQUIRE(v == 0u);
+
+    // OOB token -> fail-closed: returns false AND zeros output buffer!
+    std::fill(row_out.begin(), row_out.end(), 0xBEEFu);
+    REQUIRE(!r2_moved.lookup_local_bf16(-1, row_out.data(), &owned));
+    REQUIRE(!owned);
+    for (uint16_t v : row_out) REQUIRE(v == 0u);
+
+    std::fill(row_out.begin(), row_out.end(), 0xBEEFu);
+    REQUIRE(!r2_moved.lookup_local_bf16(32, row_out.data(), &owned));
+    REQUIRE(!owned);
+    for (uint16_t v : row_out) REQUIRE(v == 0u);
+
+    // OOB in 4-rank gather -> fail-closed zero + false
+    std::vector<int32_t> bad_batch = {0, 32320, 129280};
+    std::vector<uint16_t> bad_out(bad_batch.size() * kTestH, 0xCAFEu);
+    REQUIRE(!Embed::gather_tp4_bf16(rank_ptrs, bad_batch.data(), bad_batch.size(), bad_out.data()));
+    for (uint16_t v : bad_out) REQUIRE(v == 0u);
+
+    // 5. Astra 6.3 P0-14 regressions: self-view aliasing, dst/shard overlap, and batch overflow
+    {
+        // 5a. init_view() MUST reject pointers aliasing owned_ storage BEFORE clearing owned_!
+        const uint16_t* owned_row0 = r2_moved.local_row_ptr(16); // rank 2, local row 0
+        const uint16_t* owned_row3 = r2_moved.local_row_ptr(19); // rank 2, local row 3
+        REQUIRE(owned_row0 != nullptr && owned_row3 != nullptr);
+        REQUIRE(!r2_moved.init_view(2, owned_row0, 32, kProdH, 4));
+        REQUIRE(!r2_moved.init_view(2, owned_row3, 32, kProdH, 4));
+        // Existing owned_ storage must remain completely intact after rejected self-view!
+        REQUIRE(r2_moved.is_ready());
+        std::vector<uint16_t> verify_row(kProdH, 0u);
+        bool verify_owned = false;
+        REQUIRE(r2_moved.lookup_local_bf16(17, verify_row.data(), &verify_owned) && verify_owned);
+        REQUIRE(std::memcmp(verify_row.data(), small_vocab_full.data() + 17 * kProdH, kProdH * sizeof(uint16_t)) == 0);
+
+        // 5b. lookup_local_bf16 & lookup_local_batch_bf16 MUST reject dst overlapping shard memory
+        //     WITHOUT corrupting or zeroing shard memory!
+        std::vector<uint16_t> view_backing(static_cast<size_t>(8) * 16u);
+        for (size_t i = 0; i < view_backing.size(); ++i) {
+            view_backing[i] = static_cast<uint16_t>(0x3000u + i);
+        }
+        const std::vector<uint16_t> view_snapshot = view_backing;
+        Embed view_tbl;
+        REQUIRE(view_tbl.init_view(0, view_backing.data(), 32, 16, 4));
+        // Exact overlap on row 0
+        REQUIRE(!view_tbl.lookup_local_bf16(0, view_backing.data()));
+        // Partial overlap inside shard
+        REQUIRE(!view_tbl.lookup_local_bf16(1, view_backing.data() + 5));
+        // Even with OOB token_id, overlapping dst MUST NOT memset/corrupt shard!
+        REQUIRE(!view_tbl.lookup_local_bf16(-1, view_backing.data()));
+        REQUIRE(view_backing == view_snapshot);
+
+        // Batch overlap (exact and tail overlap)
+        const int32_t batch_toks[2] = {0, 1};
+        REQUIRE(!view_tbl.lookup_local_batch_bf16(batch_toks, 2u, view_backing.data()));
+        REQUIRE(!view_tbl.lookup_local_batch_bf16(batch_toks, 2u, view_backing.data() + 16));
+        REQUIRE(view_backing == view_snapshot);
+
+        // 5c. Batch overflow in n_tokens * hidden_size * sizeof(uint16_t) MUST be rejected!
+        std::vector<uint16_t> small_dst(64u, 0xAAAAu);
+        const size_t ovf_n = (std::numeric_limits<size_t>::max() / (16u * sizeof(uint16_t))) + 1u;
+        REQUIRE(!view_tbl.lookup_local_batch_bf16(batch_toks, ovf_n, small_dst.data()));
+        REQUIRE(!view_tbl.lookup_local_batch_bf16(batch_toks, std::numeric_limits<size_t>::max(), small_dst.data()));
+
+        // 5d. gather_tp4_bf16 rejects overflow and overlapping output buffer!
+        const size_t gather_ovf = (std::numeric_limits<size_t>::max() / (static_cast<size_t>(kTestH) * sizeof(uint16_t))) + 1u;
+        REQUIRE(!Embed::gather_tp4_bf16(rank_ptrs, query_tokens.data(), gather_ovf, gathered.data()));
+        std::array<std::vector<uint16_t>, 4> rank_view_backing;
+        std::array<Embed, 4> view_shards;
+        for (int r = 0; r < 4; ++r) {
+            rank_view_backing[r].assign(8u * 16u, static_cast<uint16_t>(0x1111u + r));
+            REQUIRE(view_shards[r].init_view(r, rank_view_backing[r].data(), 32, 16, 4));
+        }
+        std::array<const Embed*, 4> view_ptrs = {&view_shards[0], &view_shards[1], &view_shards[2], &view_shards[3]};
+        REQUIRE(!Embed::gather_tp4_bf16(view_ptrs, batch_toks, 2u, rank_view_backing[2].data()));
+    }
+
+    std::printf("[PASS] ShardedEmbedTable: 129280x5120 TP4 sharding (+%.3f GB/rank freed), 0-ULP gather parity, fail-closed OOB & P0-14 alias/overflow guards!\n",
+                static_cast<double>(Embed::kSavedBytesPerRank) / 1e9);
+}
+
+static void test_sha256_nist() {
+    auto d0 = ds41::glp::sha256_bytes(nullptr, 0);
+    REQUIRE(ds41::glp::sha256_to_hex(d0) ==
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+
+    const char* abc = "abc";
+    auto d1 = ds41::glp::sha256_bytes(reinterpret_cast<const uint8_t*>(abc), 3);
+    REQUIRE(ds41::glp::sha256_to_hex(d1) ==
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    std::printf("[PASS] Self-contained FIPS 180-4 SHA-256 matches NIST test vectors!\n");
+}
+
+static void test_glp_roundtrip_and_namespace() {
+    constexpr int H = ds41::glp::kExpectedHiddenSize;
+    auto d0 = make_unit_dir(H, 101u);
+    auto d14 = make_unit_dir(H, 202u);
+    auto d39 = make_unit_dir(H, 303u);
+
+    // Default stock state is disabled with namespace ID == 0
+    ds41::GlpFile stock;
+    REQUIRE(!stock.enabled);
+    REQUIRE(stock.is_noop());
+    REQUIRE(stock.cache_namespace_id == ds41::glp::kStockCacheNamespaceId);
+    REQUIRE(stock.cache_namespace_id == 0ULL);
+
+    // Write GLP v2 and GLP v1 synthetic GGUF v3 files (unsorted layer order to verify canonical sort)
+    const std::string path_v2 = tmp_path("valid_v2");
+    ds41::SyntheticGlpSpec spec_v2;
+    spec_v2.glp_version = 2;
+    spec_v2.alpha = 0.75f;
+    spec_v2.layer_dirs = {{39, d39}, {0, d0}, {14, d14}};
+    std::string err;
+    REQUIRE(ds41::write_synthetic_glp_gguf(path_v2, spec_v2, &err));
+
+    ds41::GlpFile loaded_v2;
+    REQUIRE(ds41::load_glp_gguf(path_v2, loaded_v2, &err));
+    REQUIRE(loaded_v2.enabled);
+    REQUIRE(!loaded_v2.is_noop());
+    REQUIRE(loaded_v2.gguf_version == 3u);
+    REQUIRE(loaded_v2.glp_version == 2u);
+    REQUIRE(loaded_v2.mode == "project");
+    REQUIRE(loaded_v2.file_alpha == 0.75f);
+    REQUIRE(loaded_v2.effective_alpha == 0.75f);
+    REQUIRE(loaded_v2.file_sha256_hex.size() == 64);
+    REQUIRE(loaded_v2.effective_digest_hex.size() == 64);
+    REQUIRE(loaded_v2.cache_namespace_id != 0ULL);
+    REQUIRE(loaded_v2.layers.size() == 3);
+    REQUIRE(loaded_v2.layers[0].layer_index == 0);
+    REQUIRE(loaded_v2.layers[1].layer_index == 14);
+    REQUIRE(loaded_v2.layers[2].layer_index == 39);
+    REQUIRE(std::memcmp(loaded_v2.find_layer(0)->direction.data(), d0.data(), H * sizeof(float)) == 0);
+    REQUIRE(std::memcmp(loaded_v2.find_layer(14)->direction.data(), d14.data(), H * sizeof(float)) == 0);
+    REQUIRE(std::memcmp(loaded_v2.find_layer(39)->direction.data(), d39.data(), H * sizeof(float)) == 0);
+    REQUIRE(loaded_v2.find_layer(1) == nullptr);
+
+    // Also verify GLP v1 loads cleanly
+    const std::string path_v1 = tmp_path("valid_v1");
+    ds41::SyntheticGlpSpec spec_v1 = spec_v2;
+    spec_v1.glp_version = 1;
+    REQUIRE(ds41::write_synthetic_glp_gguf(path_v1, spec_v1, &err));
+    ds41::GlpFile loaded_v1;
+    REQUIRE(ds41::load_glp_gguf(path_v1, loaded_v1, &err));
+    REQUIRE(loaded_v1.enabled && loaded_v1.glp_version == 1u);
+    REQUIRE(loaded_v1.file_sha256_hex != loaded_v2.file_sha256_hex);
+    REQUIRE(loaded_v1.cache_namespace_id != loaded_v2.cache_namespace_id);
+    REQUIRE(loaded_v1.cache_namespace_id != 0ULL);
+
+    // Namespace isolation across alpha overrides (including alpha=0 vs stock vs alpha=1.0)
+    ds41::GlpFile loaded_a0, loaded_neg0, loaded_a1;
+    REQUIRE(ds41::load_glp_gguf(path_v2, loaded_a0, &err, true, 0.0f));
+    REQUIRE(ds41::load_glp_gguf(path_v2, loaded_neg0, &err, true, -0.0f));
+    REQUIRE(ds41::load_glp_gguf(path_v2, loaded_a1, &err, true, 1.0f));
+
+    REQUIRE(loaded_a0.is_noop());
+    REQUIRE(loaded_a0.cache_namespace_id != 0ULL); // NEVER collides with stock (0)!
+    REQUIRE(loaded_a0.cache_namespace_id == loaded_neg0.cache_namespace_id); // -0.0f == +0.0f
+    REQUIRE(loaded_a0.cache_namespace_id != loaded_v2.cache_namespace_id);
+    REQUIRE(loaded_a0.cache_namespace_id != loaded_a1.cache_namespace_id);
+    REQUIRE(loaded_v2.cache_namespace_id != loaded_a1.cache_namespace_id);
+    REQUIRE(loaded_a0.file_sha256_hex == loaded_a1.file_sha256_hex);
+    REQUIRE(loaded_a0.effective_digest_hex != loaded_a1.effective_digest_hex);
+
+    std::printf("[PASS] GLP GGUF v3 (v1/v2) round-trip + SHA-256 + (sha256, alpha) namespace isolation!\n");
+}
+
+static void test_glp_cpu_projection() {
+    constexpr int H = ds41::glp::kExpectedHiddenSize;
+    auto dir = make_unit_dir(H, 777u);
+
+    constexpr int M_total = 6;
+    constexpr int M_active = 3;
+    std::vector<float> orig(static_cast<size_t>(M_total) * H);
+    for (int m = 0; m < M_total; ++m) {
+        for (int h = 0; h < H; ++h) {
+            orig[static_cast<size_t>(m) * H + h] =
+                std::sin(static_cast<float>(m * 31 + h) * 0.013f) * 3.5f;
+        }
+    }
+    // Inject -0.0f and subnormal to verify bit-exact identity at alpha == 0
+    orig[0] = -0.0f;
+    orig[1] = std::numeric_limits<float>::denorm_min();
+
+    // 1. alpha == 0.0f and -0.0f MUST be 0-ULP bit-exact no-op
+    std::vector<float> buf0 = orig;
+    ds41::apply_glp_rows_cpu(buf0.data(), dir.data(), M_total, H, 0.0f);
+    REQUIRE(std::memcmp(buf0.data(), orig.data(), orig.size() * sizeof(float)) == 0);
+    ds41::apply_glp_row_cpu(buf0.data(), dir.data(), H, -0.0f);
+    REQUIRE(std::memcmp(buf0.data(), orig.data(), orig.size() * sizeof(float)) == 0);
+
+    // 2. alpha == 1.0f on active_m = 3: removes full projection along dir, leaves padded rows untouched
+    std::vector<float> buf1 = orig;
+    ds41::apply_glp_rows_cpu(buf1.data(), dir.data(), M_active, H, 1.0f);
+    for (int m = 0; m < M_active; ++m) {
+        const float* row_in = orig.data() + static_cast<size_t>(m) * H;
+        const float* row_out = buf1.data() + static_cast<size_t>(m) * H;
+        double dot_in = 0.0;
+        double dot_out = 0.0;
+        double max_err = 0.0;
+        for (int h = 0; h < H; ++h) {
+            dot_in += static_cast<double>(row_in[h]) * static_cast<double>(dir[h]);
+            dot_out += static_cast<double>(row_out[h]) * static_cast<double>(dir[h]);
+        }
+        REQUIRE(std::abs(dot_in) > 1e-2); // non-trivial projection actually occurred
+        REQUIRE(std::abs(dot_out) < 1e-4); // orthogonal to dir after alpha=1.0 projection
+        for (int h = 0; h < H; ++h) {
+            double expected = static_cast<double>(row_in[h]) - dot_in * static_cast<double>(dir[h]);
+            max_err = std::max(max_err, std::abs(static_cast<double>(row_out[h]) - expected));
+        }
+        REQUIRE(max_err < 1e-5);
+    }
+    // Padded rows [3..5] must be bit-identical
+    REQUIRE(std::memcmp(buf1.data() + static_cast<size_t>(M_active) * H,
+                        orig.data() + static_cast<size_t>(M_active) * H,
+                        static_cast<size_t>(M_total - M_active) * H * sizeof(float)) == 0);
+
+    // 3. alpha == 0.5f cuts projection along dir in half
+    std::vector<float> buf_half = orig;
+    ds41::apply_glp_row_cpu(buf_half.data(), dir.data(), H, 0.5f);
+    double dot_orig = 0.0, dot_half = 0.0;
+    for (int h = 0; h < H; ++h) {
+        dot_orig += static_cast<double>(orig[h]) * static_cast<double>(dir[h]);
+        dot_half += static_cast<double>(buf_half[h]) * static_cast<double>(dir[h]);
+    }
+    REQUIRE(std::abs(dot_half - 0.5 * dot_orig) < 1e-4);
+
+    std::printf("[PASS] GLP CPU reference: alpha=0 bit-exact identity, alpha=1.0/0.5 accuracy, padded-row isolation!\n");
+}
+
+static void expect_reject(const std::string& path, const char* label) {
+    ds41::GlpFile out;
+    out.enabled = true;
+    out.cache_namespace_id = 12345ULL;
+    std::string err;
+    const bool ok = ds41::load_glp_gguf(path, out, &err);
+    REQUIRE(!ok);
+    REQUIRE(!err.empty());
+    REQUIRE(!out.enabled);
+    REQUIRE(out.cache_namespace_id == 0ULL);
+    std::printf("  [OK-REJECT] %-24s -> %s\n", label, err.c_str());
+}
+
+static void test_glp_invalid_files() {
+    constexpr int H = ds41::glp::kExpectedHiddenSize;
+    auto valid_dir = make_unit_dir(H, 999u);
+    std::string err;
+
+    // 1. Missing file
+    expect_reject("/tmp/ds41_does_not_exist_ever.gguf", "missing_file");
+
+    // 2. Bad magic
+    {
+        const std::string p = tmp_path("bad_magic");
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write("BADF\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 24);
+        ofs.close();
+        expect_reject(p, "bad_magic");
+    }
+
+    // 3. Bad GGUF version (2)
+    {
+        const std::string p = tmp_path("bad_gguf_ver");
+        ds41::SyntheticGlpSpec s;
+        s.gguf_version = 2;
+        s.layer_dirs = {{0, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "bad_gguf_version");
+    }
+
+    // 4. Bad GLP version (3)
+    {
+        const std::string p = tmp_path("bad_glp_ver");
+        ds41::SyntheticGlpSpec s;
+        s.glp_version = 3;
+        s.layer_dirs = {{0, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "bad_glp_version");
+    }
+
+    // 5. Bad GLP mode
+    {
+        const std::string p = tmp_path("bad_mode");
+        ds41::SyntheticGlpSpec s;
+        s.mode = "add";
+        s.layer_dirs = {{0, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "bad_mode");
+    }
+
+    // 6. Layer index out of [0..39] (layer 40)
+    {
+        const std::string p = tmp_path("bad_layer_40");
+        ds41::SyntheticGlpSpec s;
+        s.layer_dirs = {{40, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "layer_out_of_range");
+    }
+
+    // 7. Duplicate layer index
+    {
+        const std::string p = tmp_path("dup_layer");
+        ds41::SyntheticGlpSpec s;
+        s.layer_dirs = {{7, valid_dir}, {7, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "duplicate_layer");
+    }
+
+    // 8. Wrong vector dimension (4096 != 5120)
+    {
+        const std::string p = tmp_path("bad_dim");
+        ds41::SyntheticGlpSpec s;
+        s.write_hidden_size_meta = false;
+        s.layer_dirs = {{5, make_unit_dir(4096, 11u)}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "wrong_vector_dim");
+    }
+
+    // 9. NaN in direction
+    {
+        const std::string p = tmp_path("nan_dir");
+        auto nan_dir = valid_dir;
+        nan_dir[123] = std::numeric_limits<float>::quiet_NaN();
+        ds41::SyntheticGlpSpec s;
+        s.layer_dirs = {{3, nan_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "nan_direction");
+    }
+
+    // 10. Unnormalized direction (norm == 2.0)
+    {
+        const std::string p = tmp_path("unnorm_dir");
+        auto unnorm = valid_dir;
+        for (float& v : unnorm) v *= 2.0f;
+        ds41::SyntheticGlpSpec s;
+        s.layer_dirs = {{3, unnorm}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "unnormalized_direction");
+    }
+
+    // 11. Truncated payload
+    {
+        const std::string p = tmp_path("truncated");
+        ds41::SyntheticGlpSpec s;
+        s.layer_dirs = {{0, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        std::ifstream ifs(p, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        ifs.close();
+        bytes.resize(bytes.size() - 16);
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        ofs.close();
+        expect_reject(p, "truncated_payload");
+    }
+
+    std::printf("[PASS] GLP fail-closed validation rejected all 11 invalid file cases!\n");
+}
+
+} // namespace
+
+int main() {
+    test_sharded_embed();
+    test_sha256_nist();
+    test_glp_roundtrip_and_namespace();
+    test_glp_cpu_projection();
+    test_glp_invalid_files();
+    std::printf("=== ALL HOST GLP & SHARDED EMBED TESTS PASSED ===\n");
+    return 0;
+}

@@ -1,0 +1,463 @@
+#ifndef DS41_MHC_BEHIND_AR_HPP
+#define DS41_MHC_BEHIND_AR_HPP
+
+// ============================================================================
+// Pass 17B: On-the-Fly FP32 -> 3xBF16 mHC Split + mHC-Behind-AR Overlap
+//
+// Clean-room host/device policy, bit-exact reference math, and RAII execution
+// guards for `ds41-fast` (`BINV=1`, 0-ULP bit-exact, CUDA-Graph safe, 4-rank
+// lockstep exact):
+//
+//   Part 1 (`DS41_MHC_ONTHEFLY_FP32=1`, default ON):
+//     Reads raw FP32 `hc_fn` (1.97 MB/sublayer) directly instead of pre-expanded
+//     3xBF16 `d_hc_{attn,ffn}_hilo_` (2.95 MB/sublayer) and computes the exact
+//     3-term BF16 split `(hi, mid, lo)` in registers:
+//       hi  = rne_bf16(w)
+//       r1  = w - f32(hi)
+//       mid = rne_bf16(r1)
+//       lo  = rne_bf16(r1 - f32(mid))
+//     - 0-ULP bit-identical to pre-split 3xBF16 (`rt_split_pack_hc_fn_f32_kernel`)
+//     - -78.64 MB/step DRAM read reduction across 80 sublayers
+//     - -235.93 MB (-225.0 MiB) RAM saved per Spark (skips pre-split allocation)
+//
+//   Part 2 (`DS41_MHC_BEHIND_AR=1`, default ON):
+//     Defers all 80 decode mHC projections (`M = 1..128`) into the single-stream
+//     RoCE AllReduce window (RIGHT AFTER Ring `signal_ready` / Wormhole TX waves
+//     in flight, and RIGHT BEFORE Ring `wait` + L2PF + fused mHC epilogue):
+//       1. Dedicated 512 KiB `d_mhc_split_scratch_` (`128 x 24 x 40 x 4 B = 480 KiB`)
+//          + 128 B cache-line-aligned self-resetting `d_mhc_arrive_ctr_`
+//          + independent `d_mhc_rsqrt_` (`h4_a`) / `d_mhc_rsqrt_b_` (`h4_b`).
+//       2. Splits `attn_precomputed` into `MhcLayerCarryState { attn_input_ready,
+//          attn_mhc_coeff_ready }`.
+//       3. Respects Engram & segment/exit boundaries (`L0->L1`, `L13->L14`,
+//          `L39->final`): projects `h4_a` strictly AFTER Engram mutation.
+//       4. `DeferredMhcTask` + `ArOverlapArmGuard` guarantee EXACTLY-ONCE
+//          execution across RSAG, 1-hop, PDL (`out_executed=true/false`),
+//          Wormhole (low-M & high-M), non-ring fallback, eager, and CUDA Graphs.
+//       5. Runs mHC FIRST in the AR window, leaving remaining wait slack for L2PF.
+// ============================================================================
+
+#include "ds41_config.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <utility>
+
+namespace ds41::mhc_behind_ar {
+
+// ============================================================================
+// Memory & Bandwidth Accounting Constants (H = 5120, 40 layers = 80 sublayers)
+// ============================================================================
+
+inline constexpr int    kMhcSplitScratchMaxM  = 128;
+inline constexpr int    kMhcSplitScratchCols  = 24;
+inline constexpr int    kMhcSplitScratchK     = 40;
+inline constexpr size_t kMhcSplitScratchElems =
+    static_cast<size_t>(kMhcSplitScratchMaxM) *
+    static_cast<size_t>(kMhcSplitScratchCols) *
+    static_cast<size_t>(kMhcSplitScratchK); // 122,880 floats
+inline constexpr size_t kMhcSplitScratchMinBytes =
+    kMhcSplitScratchElems * sizeof(float); // 491,520 B (480 KiB)
+inline constexpr size_t kMhcSplitScratchAllocBytes = 512u * 1024u; // 524,288 B (512 KiB)
+inline constexpr size_t kMhcArriveCtrAllocBytes    = 128u;         // 1 cache line (128 B aligned)
+
+inline constexpr size_t kRawFp32HcFnBytesPerSublayer =
+    static_cast<size_t>(24) * static_cast<size_t>(ds41::kHcMult) *
+    static_cast<size_t>(ds41::kHiddenSize) * sizeof(float); // 1,966,080 B
+inline constexpr size_t kPreSplitHiloBytesPerSublayer =
+    static_cast<size_t>(24) * static_cast<size_t>(ds41::kHcMult) *
+    static_cast<size_t>(ds41::kHiddenSize) * 3u * sizeof(uint16_t); // 2,949,120 B
+inline constexpr size_t kNumSublayers40L = static_cast<size_t>(ds41::kNumLayers) * 2u; // 80
+inline constexpr size_t kPreSplitHiloBytes40L =
+    kPreSplitHiloBytesPerSublayer * kNumSublayers40L; // 235,929,600 B (235.93 MB / 225.0 MiB)
+inline constexpr size_t kBandwidthSavedBytesPerStep40L =
+    (kPreSplitHiloBytesPerSublayer - kRawFp32HcFnBytesPerSublayer) * kNumSublayers40L; // 78,643,200 B
+
+static_assert(kMhcSplitScratchMinBytes == 491520u, "128*24*40*4 must be 491,520 B");
+static_assert(kMhcSplitScratchAllocBytes >= kMhcSplitScratchMinBytes, "512 KiB scratch must cover 128x24x40x4B");
+static_assert(kPreSplitHiloBytes40L == 235929600u, "Pre-split 3xBF16 buffer is 235,929,600 B");
+static_assert(kBandwidthSavedBytesPerStep40L == 78643200u, "BW savings per step is 78,643,200 B");
+
+// ============================================================================
+// Environment Variable Gates (both default ON = 1)
+// ============================================================================
+
+inline bool parse_env_default_on(const char* name) noexcept {
+    const char* v = std::getenv(name);
+    if (!v || v[0] == '\0') return true;
+    return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+}
+
+inline bool env_mhc_onthefly_fp32() noexcept {
+    return parse_env_default_on("DS41_MHC_ONTHEFLY_FP32");
+}
+
+// Single-wave decode only. Boundary layers without a fused consumer
+// keep a normal completion dependency. Never infer PDL from M alone.
+inline constexpr bool can_overlap_wait_preload(int rows, bool fused_consumer,
+                                              bool pdl, bool enabled) noexcept {
+    return enabled && fused_consumer && pdl && rows >= 1 && rows <= 8;
+}
+
+inline bool env_mhc_behind_ar() noexcept {
+    return parse_env_default_on("DS41_MHC_BEHIND_AR");
+}
+
+// The paired FP32 path already requires BINV's 40 splits, 1..8 rows and
+// fused Sinkhorn. Keep this scheduling experiment opt-in until GPU A/B.
+inline constexpr bool use_p41a_split40(int rows, int hidden, bool binv, bool enabled) noexcept {
+    return enabled && binv && rows >= 1 && rows <= 8 && hidden == 5120;
+}
+
+// Order within each split is block 0 streams 0..3, then block 1 streams
+// 0..3. The four consecutive K16 operations within each step stay ordered.
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline constexpr int split40_step_offset(int split, int step) noexcept {
+    return (step & 3) * 5120 + split * 128 + (step >> 2) * 64;
+}
+
+// ============================================================================
+// Host Bit-Exact FP32 -> 3xBF16 RNE Split Reference (matches Blackwell cvt.rn)
+// ============================================================================
+
+inline uint16_t f32_to_bf16_rne_bits(float x) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &x, sizeof(u));
+    // Preserve NaN payload (quiet NaN)
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    // IEEE-754 Round-to-Nearest-Even from FP32 -> BF16
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t rounding_bias = 0x7FFFu + lsb;
+    return static_cast<uint16_t>((u + rounding_bias) >> 16);
+}
+
+inline float bf16_bits_to_f32(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline void split_f32_to_3xbf16_bits(float w, uint16_t& hi_out, uint16_t& mid_out, uint16_t& lo_out) noexcept {
+    const uint16_t hi = f32_to_bf16_rne_bits(w);
+    const float r1 = w - bf16_bits_to_f32(hi);
+    const uint16_t mid = f32_to_bf16_rne_bits(r1);
+    const float r2 = r1 - bf16_bits_to_f32(mid);
+    const uint16_t lo = f32_to_bf16_rne_bits(r2);
+    hi_out  = hi;
+    mid_out = mid;
+    lo_out  = lo;
+}
+
+// Canonical XOR-swizzled uint4 index inside pre-split `hc_fn_hilo[H/64, 4, 3, 24, 64]`
+// (each uint4 holds 8 BF16s). Matches `rt_split_pack_hc_fn_f32_kernel` 1:1.
+inline size_t hilo_swizzled_u4_index(int d_blk, int stream_r, int term, int nr, int c8) noexcept {
+    const size_t base_r = (static_cast<size_t>(d_blk) * 4u + static_cast<size_t>(stream_r)) * (3u * 24u * 8u);
+    const int swz_c = c8 ^ (nr & 7);
+    return base_r + (static_cast<size_t>(term) * 24u + static_cast<size_t>(nr)) * 8u + static_cast<size_t>(swz_c);
+}
+
+// ============================================================================
+// Split Layer Carry State (Safety Spec #2 & #3)
+//   Replaces single `bool attn_precomputed` so Step 3 of Layer L can prepare
+//   Layer L+1's Attention input (`d_x_norm_`, `d_act_fp8_`, `d_act_scale_`,
+//   and `d_mhc_rsqrt_` for `d_h4_a_`) WITHOUT eagerly running Layer L+1's
+//   Attention mHC projection (`d_pre_mix_b_`, `d_hc_post_`, `d_hc_comb_`).
+// ============================================================================
+
+struct MhcLayerCarryState {
+    bool attn_input_ready       = false; // x_norm / act_fp8 / act_scale (+ d_mhc_rsqrt_ in small-M) ready
+    bool attn_mhc_coeff_ready   = false; // d_pre_mix_b_ / d_hc_post_ / d_hc_comb_ (or prefill mix_sp) ready
+    bool attn_mhc_sinkhorn_done = false; // Pass 24B: Step 3 fused Sinkhorn already populated pm_b/post/comb!
+    int  attn_hc_bank           = 0;     // Pass 24B: 0 or 1 ping-pong bank for Cyclic-4 d_hc_post_/d_hc_comb_!
+
+    void reset() noexcept {
+        attn_input_ready       = false;
+        attn_mhc_coeff_ready   = false;
+        attn_mhc_sinkhorn_done = false;
+        attn_hc_bank           = 0;
+    }
+
+    // Safety Spec #3: Engram mutates `d_h4_a_` on layers 1 & 14 -> BOTH input and
+    // mHC coefficients MUST be invalidated so `h4_a` is projected strictly AFTER Engram.
+    void invalidate_for_engram() noexcept {
+        reset();
+    }
+
+    static constexpr MhcLayerCarryState none() noexcept {
+        return MhcLayerCarryState{false, false};
+    }
+    static constexpr MhcLayerCarryState fully_precomputed() noexcept {
+        return MhcLayerCarryState{true, true};
+    }
+    static constexpr MhcLayerCarryState input_only_deferred_mhc() noexcept {
+        return MhcLayerCarryState{true, false};
+    }
+};
+
+// ============================================================================
+// Pure Eligibility Policy for Deferring mHC Projection Behind RoCE AllReduce
+// ============================================================================
+
+struct MhcBehindArPolicyInput {
+    bool env_enabled           = true;
+    bool force_prefill_kernels = false;
+    bool sp_active             = false;
+    int  M                     = 0;
+    int  M_q                   = 0;
+    int  H                     = ds41::kHiddenSize;
+    int  world_size            = 1;
+    bool ar_overlap_supported  = false;
+    bool hc_fn_is_f32          = false;
+    bool norm_is_bf16          = false;
+    bool has_dedicated_scratch = false;
+};
+
+inline bool can_defer_mhc_behind_ar(const MhcBehindArPolicyInput& in) noexcept {
+    if (!in.env_enabled) return false;
+    if (in.force_prefill_kernels || in.sp_active) return false;
+    if (in.M <= 0 || in.M > kMhcSplitScratchMaxM || in.M_q != in.M) return false;
+    if ((in.H & 63) != 0 || in.H < 2560) return false;
+    if (in.world_size != ds41::kWorldSize) return false;
+    if (!in.ar_overlap_supported) return false;
+    if (!in.hc_fn_is_f32 || !in.norm_is_bf16) return false;
+    if (!in.has_dedicated_scratch) return false;
+    return true;
+}
+
+// ============================================================================
+// Exactly-Once Deferred Task & RAII AR-Window Arm Guard (Safety Spec #4)
+//   Guarantees:
+//     1. The deferred mHC projection runs AT MOST ONCE (idempotent `ran_` latch).
+//     2. `ensure_ran(stream)` runs it IMMEDIATELY if no Ring/Wormhole AR window
+//        invoked it (e.g. `out_executed=false` -> non-ring fallback, W=1, etc.).
+//     3. `ArOverlapArmGuard` ALWAYS clears `set_next_ar_overlap_fn(nullptr)` on
+//        scope exit (normal OR error return), preventing dangling stack captures.
+// ============================================================================
+
+template <typename StreamT>
+class DeferredMhcTask {
+public:
+    DeferredMhcTask() = default;
+
+    void arm(std::function<void(StreamT)> fn) {
+        fn_     = std::move(fn);
+        armed_  = static_cast<bool>(fn_);
+        ran_    = false;
+        calls_  = 0;
+    }
+
+    bool is_armed() const noexcept { return armed_; }
+    bool has_run() const noexcept  { return ran_; }
+    int  run_count() const noexcept { return calls_; }
+
+    // Invoked from inside the AR window (after signal_ready, before wait) OR fallback.
+    void invoke_once(StreamT stream) {
+        if (!armed_ || ran_) return;
+        ran_ = true;
+        ++calls_;
+        if (fn_) fn_(stream);
+    }
+
+    // Must be called strictly BEFORE any consumer reads `d_hc_post_`, `d_hc_comb_`, `d_pre_mix_*`.
+    void ensure_ran(StreamT stream) {
+        if (armed_ && !ran_) {
+            invoke_once(stream);
+        }
+    }
+
+    // Returns a lightweight callback suitable for `comm_.set_next_ar_overlap_fn`.
+    // Safe only while this `DeferredMhcTask` is alive (enforced by `ArOverlapArmGuard`).
+    std::function<void(StreamT)> make_callback() {
+        if (!armed_ || ran_) return nullptr;
+        return [this](StreamT s) { this->invoke_once(s); };
+    }
+
+private:
+    std::function<void(StreamT)> fn_{};
+    bool armed_ = false;
+    bool ran_   = false;
+    int  calls_ = 0;
+};
+
+template <typename StreamT>
+class ArOverlapArmGuard {
+public:
+    using SetterFn = std::function<void(std::function<void(StreamT)>)>;
+
+    ArOverlapArmGuard(const SetterFn* setter, std::function<void(StreamT)> cb)
+        : setter_(setter), armed_(false) {
+        if (setter_ && *setter_ && cb) {
+            (*setter_)(std::move(cb));
+            armed_ = true;
+        }
+    }
+
+    ArOverlapArmGuard(const ArOverlapArmGuard&) = delete;
+    ArOverlapArmGuard& operator=(const ArOverlapArmGuard&) = delete;
+
+    void disarm() noexcept {
+        if (armed_ && setter_ && *setter_) {
+            (*setter_)(nullptr);
+        }
+        armed_ = false;
+    }
+
+    ~ArOverlapArmGuard() noexcept {
+        disarm();
+    }
+
+private:
+    const SetterFn* setter_;
+    bool armed_;
+};
+
+} // namespace ds41::mhc_behind_ar
+
+#endif // DS41_MHC_BEHIND_AR_HPP
+
+// Included a second time inside the runtime's anonymous namespace, after
+// ds41_mhc_split40.cuh. Use the same device primitives and Sinkhorn as the
+// reference kernel without exposing them to unrelated CUDA translation units.
+#ifdef DS41_P41A_SPLIT40_IMPL
+#undef DS41_P41A_SPLIT40_IMPL
+
+// Reference rt_mhc_project_hilo_tc_split40_kernel<1,true,true> reads
+// 1,966,080 B of FP32 weights per sublayer, splits in registers and runs
+// eight cp.async commit/wait + CTA barriers. One warp accumulates three
+// independent 32-MMA chains. All threads fence, then a CTA barrier, one
+// atomicAdd and a final CTA barrier elect the Sinkhorn CTA.
+//
+// P41A keeps 3 x 40 CTAs. Stage all steps once (8 KiB A + 24 KiB B)
+// and give each chain a warp. Three CTA barriers cover input, residuals
+// and last-CTA election. Warp zero publishes the same [row, column, split]
+// floats with one acq_rel arrival. Both paths reset the counter and run
+// dev_mhc_split_sinkhorn_warp16<40,true> once per row: ten ordered sums
+// of four, rsqrt/scale/bias, pre/post sigmoids, 4x4 softmax and 20
+// Sinkhorn iterations. The next kernel sees the same pre/post/comb buffers.
+__global__ __launch_bounds__(128, 2) void rt_mhc_split40_terms_kernel(
+    const __nv_bfloat16* __restrict__ h4, const float* __restrict__ weights,
+    float* __restrict__ splits, int rows, uint32_t* __restrict__ counter,
+    const float* rsqrt_vals, const void* scale, uint32_t scale_dtype,
+    const void* bias, uint32_t bias_dtype, float* pre, float* post, float* comb
+) {
+    constexpr int width = 4 * 5120;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int split = blockIdx.z, col = blockIdx.x * 8;
+    __shared__ uint4 a[8][8][8];
+    __shared__ uint4 b[3][8][8][8];
+    __shared__ float2 residual[2][32];
+
+    const uint64_t ef = dev_evict_first_pol(), el = dev_evict_last_pol();
+    // Two warps per A step. Zero pad rows up to 8, and supply zero
+    // registers for the unused lower half of each m16n8k16 A fragment.
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int step = 2 * i + (tid >> 6);
+        const int row = (tid >> 3) & 7, c = tid & 7;
+        uint4* dst = &a[step][row][c ^ row];
+        if (row < rows) {
+            const int off = ds41::mhc_behind_ar::split40_step_offset(split, step);
+            dev_cp_async_16b_pol(dst, h4 + row * width + off + 8 * c, el);
+        } else {
+            *dst = make_uint4(0, 0, 0, 0);
+        }
+    }
+    dev_cp_async_commit();
+
+    const int r = tid >> 4, j = tid & 15;
+    float4 w[8];
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        const int off = ds41::mhc_behind_ar::split40_step_offset(split, step);
+        w[step] = dev_ld_f4_cg_pol(
+            reinterpret_cast<const float4*>(weights + (col + r) * width + off) + j, ef);
+    }
+    #pragma unroll
+    for (int step = 0; step < 8; ++step) {
+        uint2 hi, mid, lo;
+        dev_mhc_split_pair3_f32(w[step].x, w[step].y, hi.x, mid.x, lo.x);
+        dev_mhc_split_pair3_f32(w[step].z, w[step].w, hi.y, mid.y, lo.y);
+        const int swz = (j >> 1) ^ r;
+        reinterpret_cast<uint2*>(&b[0][step][r][swz])[j & 1] = hi;
+        reinterpret_cast<uint2*>(&b[1][step][r][swz])[j & 1] = mid;
+        reinterpret_cast<uint2*>(&b[2][step][r][swz])[j & 1] = lo;
+    }
+    dev_cp_async_wait0();
+    __syncthreads();
+
+    float x = 0, y = 0;
+    if (warp < 3) {
+        float pad0 = 0, pad1 = 0;
+        const int row = lane & 7;
+        #pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const int c = (half * 4 + (lane >> 3)) ^ row;
+                uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                dev_ldmatrix_x4(a0, a1, a2, a3, &a[step][row][c]);
+                dev_ldmatrix_x4(b0, b1, b2, b3, &b[warp][step][row][c]);
+                dev_mma_m16n8k16_bf16(x, y, pad0, pad1, a0, 0, a1, 0, b0, b1);
+                dev_mma_m16n8k16_bf16(x, y, pad0, pad1, a2, 0, a3, 0, b2, b3);
+            }
+        }
+        if (warp != 0) residual[warp - 1][lane] = make_float2(x, y);
+    }
+    __syncthreads();
+    int last = 0;
+    if (warp == 0) {
+        const int row = lane >> 2, c = col + 2 * (lane & 3);
+        if (row < rows) {
+            const float2 m = residual[0][lane], l = residual[1][lane];
+            const int idx = (row * 24 + c) * 40 + split;
+            splits[idx] = x + (m.x + l.x);
+            splits[idx + 40] = y + (m.y + l.y);
+        }
+        // Only warp zero stores splits. Order all its stores before the
+        // leader's release, and acquire every prior CTA's publication.
+        __syncwarp();
+        if (lane == 0) {
+            uint32_t prev;
+            asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;"
+                         : "=r"(prev) : "l"(counter) : "memory");
+            last = prev + 1u == gridDim.x * gridDim.z;
+            if (last) *counter = 0;
+        }
+    }
+    const int run_sinkhorn = __syncthreads_or(last);
+    const int row = tid >> 4;
+    if (run_sinkhorn && row < rows) {
+        dev_mhc_split_sinkhorn_warp16<40, true>(row, lane & 15, splits, rsqrt_vals,
+            scale, scale_dtype, bias, bias_dtype, pre, post, comb);
+    }
+}
+
+inline void launch_p41a_or_paired(
+    cudaStream_t stream, bool binv,
+    const __nv_bfloat16* h4, const void* weights, float* splits, int rows, int hidden,
+    uint32_t* counter, const float* rsqrt_vals, const void* scale, uint32_t scale_dtype,
+    const void* bias, uint32_t bias_dtype, float* pre, float* post, float* comb
+) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("DS41_P41A_MHC_TERMS");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!ds41::mhc_behind_ar::use_p41a_split40(rows, hidden, binv, enabled) || !counter || !rsqrt_vals) {
+        rt_mhc_project_hilo_tc_split40_kernel<1, true, true><<<dim3(3, 1, 40), 128, 0, stream>>>(
+            h4, weights, splits, rows, hidden, counter, rsqrt_vals,
+            scale, scale_dtype, bias, bias_dtype, pre, post, comb);
+        return;
+    }
+    rt_mhc_split40_terms_kernel<<<dim3(3, 1, 40), 128, 0, stream>>>(
+        h4, static_cast<const float*>(weights), splits, rows, counter, rsqrt_vals,
+        scale, scale_dtype, bias, bias_dtype, pre, post, comb);
+}
+#endif // DS41_P41A_SPLIT40_IMPL

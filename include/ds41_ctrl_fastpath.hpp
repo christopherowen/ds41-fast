@@ -1,0 +1,510 @@
+#pragma once
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace ds41::ctrl {
+
+// ============================================================================
+// Pass 16J Target 2: Control-Plane Latency Crusher
+//
+// 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
+//    - 64 x 4096 B receive ring on each worker (256 KiB per link).
+//    - Payloads <= 4080 B go over RoCE RDMA_WRITE_WITH_IMM (~2 us vs ~120 us TCP),
+//      with payloads <= 256 B sent via IBV_SEND_INLINE (zero NIC DMA read).
+//    - Credit window of 48 (< 64) prevents ring overwrite without per-cmd ACK;
+//      reset to 0 after every synchronous 4-rank collective, or drained via
+//      CMD_CTRL_TCP_SYNC(flags=1) if >= 48 non-collective control commands queue.
+// 2. Strict FIFO ordering between RDMA control messages and oversize (>4080 B)
+//    TCP control messages via `RdmaCtrlSyncState` + `CMD_CTRL_TCP_SYNC`.
+// 3. Single-`recv` buffered TCP reader (`CtrlRxBuffer`) eliminating 6-9 syscalls
+//    per control command on TCP fallback / large prefill commands.
+// ============================================================================
+
+inline constexpr uint32_t kRdmaCtrlRingSlots       = 64u;
+inline constexpr uint32_t kRdmaCtrlRingMask        = kRdmaCtrlRingSlots - 1u;
+inline constexpr size_t   kRdmaCtrlSlotBytes       = 4096u;
+inline constexpr size_t   kRdmaCtrlMaxPayloadBytes = 4080u;
+inline constexpr uint32_t kRdmaCtrlCreditWindow    = 48u;
+inline constexpr uint32_t kCtrlSyncAckMagic        = 0x53594E43u; // "SYNC"
+
+static_assert((kRdmaCtrlRingSlots & (kRdmaCtrlRingSlots - 1u)) == 0u,
+              "kRdmaCtrlRingSlots must be a power of 2");
+static_assert(kRdmaCtrlCreditWindow < kRdmaCtrlRingSlots,
+              "kRdmaCtrlCreditWindow must be strictly smaller than ring capacity");
+static_assert(kRdmaCtrlMaxPayloadBytes <= kRdmaCtrlSlotBytes,
+              "kRdmaCtrlMaxPayloadBytes must fit inside a ring slot");
+
+inline bool parse_rdma_ctrl_str(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return true; // default ON for W=4 RoCE
+    if (std::strcmp(raw, "0") == 0 ||
+        std::strcmp(raw, "off") == 0 ||
+        std::strcmp(raw, "OFF") == 0 ||
+        std::strcmp(raw, "false") == 0 ||
+        std::strcmp(raw, "FALSE") == 0) {
+        return false;
+    }
+    return std::atoi(raw) != 0 ||
+           std::strcmp(raw, "on") == 0 ||
+           std::strcmp(raw, "ON") == 0 ||
+           std::strcmp(raw, "true") == 0 ||
+           std::strcmp(raw, "TRUE") == 0;
+}
+
+inline bool rdma_ctrl_enabled_from_env() noexcept {
+    return parse_rdma_ctrl_str(std::getenv("DS41_RDMA_CTRL"));
+}
+
+inline uint32_t rdma_ctrl_slot_index(uint32_t seq) noexcept {
+    return seq & kRdmaCtrlRingMask;
+}
+
+inline size_t rdma_ctrl_slot_offset(uint32_t seq) noexcept {
+    return static_cast<size_t>(rdma_ctrl_slot_index(seq)) * kRdmaCtrlSlotBytes;
+}
+
+// Wrap-safe comparison: returns true iff `cur_seq` is strictly behind `target_seq` (mod 2^32).
+inline bool seq_is_behind(uint32_t cur_seq, uint32_t target_seq) noexcept {
+    return static_cast<int32_t>(cur_seq - target_seq) < 0;
+}
+
+// Zero-copy slice reader for RDMA control packets (and unit tests).
+class SliceByteReader {
+public:
+    SliceByteReader(const uint8_t* data, size_t len) noexcept
+        : data_(data), len_(len), pos_(0u) {}
+
+    bool read_exact(void* dst, size_t n) noexcept {
+        if (n == 0u) return true;
+        if (!data_ || !dst || n > len_ - pos_) return false;
+        std::memcpy(dst, data_ + pos_, n);
+        pos_ += n;
+        return true;
+    }
+
+    size_t remaining() const noexcept { return len_ - pos_; }
+    size_t consumed() const noexcept { return pos_; }
+
+private:
+    const uint8_t* data_ = nullptr;
+    size_t         len_  = 0u;
+    size_t         pos_  = 0u;
+};
+
+// Reusable 64 KiB buffered TCP reader: coalesces up to 64 KiB per `recv()` syscall
+// so multi-field control commands require 1 syscall instead of 6-9.
+class CtrlRxBuffer {
+public:
+    static constexpr size_t kBufCap = 65536u;
+
+    CtrlRxBuffer() : buf_(kBufCap, 0u) {}
+
+    void reset() noexcept {
+        head_ = 0u;
+        tail_ = 0u;
+    }
+
+    size_t available() const noexcept { return tail_ - head_; }
+    bool has_buffered() const noexcept { return head_ < tail_; }
+
+    // Inject bytes directly (useful for host unit testing without sockets).
+    bool feed_bytes(const void* src, size_t n) noexcept {
+        if (n == 0u) return true;
+        if (!src) return false;
+        compact_if_needed(n);
+        if (n > buf_.size() - tail_) {
+            buf_.resize(tail_ + n);
+        }
+        std::memcpy(buf_.data() + tail_, src, n);
+        tail_ += n;
+        return true;
+    }
+
+#if defined(__linux__) || defined(__APPLE__)
+    // Non-blocking drain into internal buffer.
+    // Returns: >0 bytes available (including previously buffered), 0 if EAGAIN/would-block, -1 on EOF/error.
+    int try_fill_nonblocking(int fd) noexcept {
+        if (has_buffered()) return static_cast<int>(available());
+        head_ = 0u;
+        tail_ = 0u;
+        if (fd < 0) return -1;
+        for (;;) {
+            ssize_t r = ::recv(fd, buf_.data(), buf_.size(), MSG_DONTWAIT);
+            if (r > 0) {
+                tail_ = static_cast<size_t>(r);
+                return static_cast<int>(r);
+            }
+            if (r == 0) return -1; // peer closed
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+            return -1;
+        }
+    }
+
+    // Blocking read of exactly `n` bytes from buffered socket.
+    bool read_exact(int fd, void* dst, size_t n) noexcept {
+        if (n == 0u) return true;
+        if (!dst) return false;
+        uint8_t* out = static_cast<uint8_t*>(dst);
+        size_t need = n;
+
+        if (has_buffered()) {
+            const size_t take = (available() < need) ? available() : need;
+            std::memcpy(out, buf_.data() + head_, take);
+            head_ += take;
+            out += take;
+            need -= take;
+            if (head_ == tail_) {
+                head_ = 0u;
+                tail_ = 0u;
+            }
+        }
+        if (need == 0u) return true;
+        if (fd < 0) return false;
+
+        // Large payload (> 16 KiB): read directly into destination to avoid extra copy.
+        if (need >= 16384u) {
+            while (need > 0u) {
+                ssize_t r = ::recv(fd, out, need, 0);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                out += static_cast<size_t>(r);
+                need -= static_cast<size_t>(r);
+            }
+            return true;
+        }
+
+        // Small/medium payload: opportunistically read a full chunk into buffer to coalesce
+        // all remaining fields (and potentially back-to-back commands) in a single syscall!
+        while (need > 0u) {
+            head_ = 0u;
+            tail_ = 0u;
+            ssize_t r = ::recv(fd, buf_.data(), buf_.size(), 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            tail_ = static_cast<size_t>(r);
+            const size_t take = (tail_ < need) ? tail_ : need;
+            std::memcpy(out, buf_.data(), take);
+            head_ = take;
+            out += take;
+            need -= take;
+            if (head_ == tail_) {
+                head_ = 0u;
+                tail_ = 0u;
+            }
+        }
+        return true;
+    }
+#endif
+
+    // Read strictly from already-buffered bytes (used in host tests without a socket).
+    bool read_buffered_only(void* dst, size_t n) noexcept {
+        if (n == 0u) return true;
+        if (!dst || available() < n) return false;
+        std::memcpy(dst, buf_.data() + head_, n);
+        head_ += n;
+        if (head_ == tail_) {
+            head_ = 0u;
+            tail_ = 0u;
+        }
+        return true;
+    }
+
+private:
+    void compact_if_needed(size_t incoming) noexcept {
+        if (head_ == tail_) {
+            head_ = 0u;
+            tail_ = 0u;
+            return;
+        }
+        if (incoming > buf_.size() - tail_ && head_ > 0u) {
+            const size_t rem = tail_ - head_;
+            std::memmove(buf_.data(), buf_.data() + head_, rem);
+            head_ = 0u;
+            tail_ = rem;
+        }
+    }
+
+    std::vector<uint8_t> buf_;
+    size_t head_ = 0u;
+    size_t tail_ = 0u;
+};
+
+// Adapter pairing a `CtrlRxBuffer` + socket fd behind the same `read_exact(dst, n)` interface
+// as `SliceByteReader`, so RDMA and TCP control paths share ONE command parser!
+#if defined(__linux__) || defined(__APPLE__)
+class TcpBufferedByteReader {
+public:
+    TcpBufferedByteReader(CtrlRxBuffer& buf, int fd) noexcept : buf_(buf), fd_(fd) {}
+    bool read_exact(void* dst, size_t n) noexcept { return buf_.read_exact(fd_, dst, n); }
+private:
+    CtrlRxBuffer& buf_;
+    int fd_ = -1;
+};
+#endif
+
+// Strict FIFO ordering & credit-window sync state between RDMA ctrl and TCP ctrl on workers.
+struct RdmaCtrlSyncState {
+    uint32_t rdma_rx_seq       = 0u;
+    bool     tcp_sync_pending  = false;
+    uint32_t tcp_sync_target   = 0u;
+    bool     tcp_sync_want_ack = false;
+
+    void reset() noexcept {
+        rdma_rx_seq       = 0u;
+        tcp_sync_pending  = false;
+        tcp_sync_target   = 0u;
+        tcp_sync_want_ack = false;
+    }
+
+    // True when worker may read from TCP control socket (i.e., not currently waiting
+    // for earlier RDMA control messages to catch up to a TCP sync barrier).
+    bool can_read_tcp() const noexcept {
+        return !tcp_sync_pending;
+    }
+
+    // Called when worker reads `CMD_CTRL_TCP_SYNC(target_seq, want_ack)` from TCP.
+    // Returns true if the sync barrier is ALREADY satisfied (`rdma_rx_seq >= target_seq`),
+    // setting `*send_ack_now = want_ack`.
+    // Returns false if worker must drain RDMA messages until `rdma_rx_seq == target_seq`.
+    bool on_tcp_sync_marker(uint32_t target_seq, bool want_ack, bool* send_ack_now) noexcept {
+        if (send_ack_now) *send_ack_now = false;
+        if (!seq_is_behind(rdma_rx_seq, target_seq)) {
+            tcp_sync_pending  = false;
+            tcp_sync_want_ack = false;
+            if (send_ack_now) *send_ack_now = want_ack;
+            return true;
+        }
+        tcp_sync_pending  = true;
+        tcp_sync_target   = target_seq;
+        tcp_sync_want_ack = want_ack;
+        return false;
+    }
+
+    // Called immediately after worker consumes one RDMA control message at `rdma_rx_seq`.
+    // Advances `rdma_rx_seq`. If a pending TCP sync barrier is now satisfied, clears it
+    // and sets `*send_ack_now = tcp_sync_want_ack`.
+    void on_rdma_consumed(bool* send_ack_now) noexcept {
+        if (send_ack_now) *send_ack_now = false;
+        ++rdma_rx_seq;
+        if (tcp_sync_pending && !seq_is_behind(rdma_rx_seq, tcp_sync_target)) {
+            const bool ack = tcp_sync_want_ack;
+            tcp_sync_pending  = false;
+            tcp_sync_want_ack = false;
+            if (send_ack_now) *send_ack_now = ack;
+        }
+    }
+};
+
+// Helper determining whether Rank 0 should route a control packet over RDMA or TCP.
+struct CtrlSendPlan {
+    bool use_rdma              = false;
+    bool need_credit_sync_ack  = false; // must drain RDMA credit window over TCP before RDMA send
+    bool prepend_tcp_sync      = false; // must prepend CMD_CTRL_TCP_SYNC(rdma_tx_seq, flags=0) to TCP send
+};
+
+inline CtrlSendPlan plan_ctrl_send(
+    bool rdma_active,
+    size_t payload_bytes,
+    uint32_t unacked_rdma_ctrl,
+    bool force_tcp
+) noexcept {
+    CtrlSendPlan plan{};
+    if (!rdma_active) {
+        return plan;
+    }
+    if (!force_tcp && payload_bytes > 0u && payload_bytes <= kRdmaCtrlMaxPayloadBytes) {
+        plan.use_rdma = true;
+        plan.need_credit_sync_ack = (unacked_rdma_ctrl >= kRdmaCtrlCreditWindow);
+        return plan;
+    }
+    // Routing via TCP while RDMA ctrl is active: prepend zero-ACK sync barrier if any
+    // RDMA control messages may still be in flight ahead of this TCP command.
+    plan.use_rdma = false;
+    plan.prepend_tcp_sync = (unacked_rdma_ctrl > 0u);
+    return plan;
+}
+
+// ============================================================================
+// Pass 27D: Control-Plane Coalescing (`DS41_CTRL_COALESCE_TRUNC=1`, default ON)
+//
+// Piggybacks step t's pending `CMD_TRUNCATE_SLOT` (and optional inline
+// `finish_fork`) onto step t+1's `CMD_DRAFT_DSPARK` (or `CMD_FORWARD` when
+// drafting is skipped), eliminating 1 RoCE control round-trip + 1 worker
+// wakeup per steady-state decode step.
+//
+// Strict Fail-Closed Safety Invariant:
+//   - Rank 0 MUST explicitly flush any pending deferred truncate BEFORE any
+//     EOS/finish, cancel, exact-prefix sample, prefill, slot eviction/reset/
+//     checkpoint/adopt, idle wait (`active_reqs == 0`), or shutdown.
+//   - Workers (Ranks 1..3) MUST apply the piggybacked `finish_fork` +
+//     `trunc_items` AT THE VERY TOP of `CmdDraftDspark` / `CmdForward` BEFORE
+//     executing any draft, prepare_fork, history update, prefetch, snapshot,
+//     or forward_tokens, preserving 100% canonical lockstep order with Rank 0!
+// ============================================================================
+
+inline bool parse_ctrl_coalesce_trunc_str(const char* raw) noexcept {
+    if (!raw || raw[0] == '\0') return true; // default ON
+    if (std::strcmp(raw, "0") == 0 ||
+        std::strcmp(raw, "off") == 0 ||
+        std::strcmp(raw, "OFF") == 0 ||
+        std::strcmp(raw, "false") == 0 ||
+        std::strcmp(raw, "FALSE") == 0) {
+        return false;
+    }
+    return std::atoi(raw) != 0 ||
+           std::strcmp(raw, "on") == 0 ||
+           std::strcmp(raw, "ON") == 0 ||
+           std::strcmp(raw, "true") == 0 ||
+           std::strcmp(raw, "TRUE") == 0;
+}
+
+inline bool ctrl_coalesce_trunc_enabled_from_env() noexcept {
+    return parse_ctrl_coalesce_trunc_str(std::getenv("DS41_CTRL_COALESCE_TRUNC"));
+}
+
+// 4-byte wire header for piggybacked inline truncate trailers inside
+// `CMD_DRAFT_DSPARK` (flag `kDraftFlagInlineTruncate`) or `CMD_FORWARD`
+// (flag `kFwdFlagInlineTruncate`).
+struct InlineTruncateWireHdr {
+    uint16_t count = 0u; // number of WireTruncateItem structs following
+    uint16_t flags = 0u; // bit 0: has_finish_fork (WireForkCmd precedes items)
+};
+static_assert(sizeof(InlineTruncateWireHdr) == 4, "InlineTruncateWireHdr must be 4 bytes");
+
+inline constexpr uint16_t kInlineTruncFlagHasFinishFork = 1u;
+
+// Strict fail-closed eligibility predicate for deferring `broadcast_truncate_slots`
+// at the end of a decode step on Rank 0.
+inline bool should_defer_truncate_broadcast(
+    bool coalesce_enabled,
+    int  remaining_active_reqs,
+    bool any_finished_this_step,
+    bool any_pending_finish_queue,
+    bool any_cancelled_req,
+    bool any_pending_prefill_req,
+    bool any_exact_prefix_hit_req
+) noexcept {
+    if (!coalesce_enabled) return false;
+    if (remaining_active_reqs <= 0) return false;
+    if (any_finished_this_step || any_pending_finish_queue) return false;
+    if (any_cancelled_req || any_pending_prefill_req || any_exact_prefix_hit_req) return false;
+    return true;
+}
+
+template <typename TruncItemT, typename ForkCmdT>
+struct CoalescedTruncateState {
+    std::vector<TruncItemT> items;
+    bool                    has_fork = false;
+    ForkCmdT                fork_cmd{};
+
+    bool has_pending() const noexcept {
+        return has_fork || !items.empty();
+    }
+
+    void clear() noexcept {
+        items.clear();
+        has_fork = false;
+        fork_cmd = ForkCmdT{};
+    }
+
+    // Stages pending truncate + optional finish_fork. Fail-closed: returns false if
+    // previous deferred state was not flushed/consumed yet!
+    bool stage(const TruncItemT* in_items, int count, const ForkCmdT* in_fork) {
+        if (has_pending()) return false;
+        if (count < 0 || (count > 0 && !in_items)) return false;
+        if (count == 0 && !in_fork) return true;
+        if (count > 0) {
+            items.assign(in_items, in_items + count);
+        } else {
+            items.clear();
+        }
+        if (in_fork) {
+            has_fork = true;
+            fork_cmd = *in_fork;
+        } else {
+            has_fork = false;
+            fork_cmd = ForkCmdT{};
+        }
+        return true;
+    }
+
+    size_t inline_payload_bytes() const noexcept {
+        if (!has_pending()) return 0u;
+        return sizeof(InlineTruncateWireHdr) +
+               (has_fork ? sizeof(ForkCmdT) : 0u) +
+               items.size() * sizeof(TruncItemT);
+    }
+
+    // Writes the inline trailer to `dst` (which must hold at least `inline_payload_bytes()`).
+    // Returns bytes written.
+    size_t write_inline_trailer(uint8_t* dst) const noexcept {
+        if (!has_pending() || !dst) return 0u;
+        InlineTruncateWireHdr thdr{};
+        thdr.count = static_cast<uint16_t>(items.size());
+        thdr.flags = has_fork ? kInlineTruncFlagHasFinishFork : 0u;
+        uint8_t* p = dst;
+        std::memcpy(p, &thdr, sizeof(thdr));
+        p += sizeof(thdr);
+        if (has_fork) {
+            std::memcpy(p, &fork_cmd, sizeof(ForkCmdT));
+            p += sizeof(ForkCmdT);
+        }
+        if (!items.empty()) {
+            const size_t ib = items.size() * sizeof(TruncItemT);
+            std::memcpy(p, items.data(), ib);
+            p += ib;
+        }
+        return static_cast<size_t>(p - dst);
+    }
+
+    // Parses an inline trailer from any reader implementing `bool read_exact(void*, size_t)`.
+    template <typename ReaderT>
+    static bool read_inline_trailer(
+        ReaderT& reader,
+        std::vector<TruncItemT>& out_items,
+        bool& out_has_fork,
+        ForkCmdT& out_fork,
+        uint32_t max_items
+    ) {
+        out_items.clear();
+        out_has_fork = false;
+        out_fork = ForkCmdT{};
+
+        InlineTruncateWireHdr thdr{};
+        if (!reader.read_exact(&thdr, sizeof(thdr))) return false;
+        const bool has_f = (thdr.flags & kInlineTruncFlagHasFinishFork) != 0u;
+        const uint32_t cnt = static_cast<uint32_t>(thdr.count);
+        if ((cnt == 0u && !has_f) || cnt > max_items) return false;
+        if (has_f) {
+            if (!reader.read_exact(&out_fork, sizeof(ForkCmdT))) return false;
+            out_has_fork = true;
+        }
+        if (cnt > 0u) {
+            out_items.resize(cnt);
+            if (!reader.read_exact(out_items.data(), static_cast<size_t>(cnt) * sizeof(TruncItemT))) {
+                out_items.clear();
+                out_has_fork = false;
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+} // namespace ds41::ctrl

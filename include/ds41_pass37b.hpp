@@ -1,0 +1,84 @@
+#pragma once
+
+#include "ds41_config.h"
+#include <cstdlib>
+
+namespace ds41::p37b {
+
+inline bool enabled(const char* name, bool fallback = false) noexcept {
+    const char* s = std::getenv(name);
+    return s && *s ? std::atoi(s) != 0 : fallback;
+}
+
+inline bool reuse_w2_weights() noexcept {
+    static const bool on = enabled("DS41_W2_P24A_WEIGHT_REUSE");
+    return on;
+}
+
+// GB10: M32/M64 tails help sparse CED experts, but slow the M=16384
+// encoder. Keep the two schedules independently switchable.
+inline int sized_w1w3_override() noexcept {
+    static const int forced = [] {
+        const char* s = std::getenv("DS41_W1W3_P24D_SIZED");
+        return s && *s ? int(std::atoi(s) != 0) : -1;
+    }();
+    return forced;
+}
+
+inline bool sized_w1w3() noexcept {
+    return sized_w1w3_override() > 0;
+}
+
+inline bool ced_sized_w1w3() noexcept {
+    static const bool on = enabled("DS41_CED_W1W3_P24D_SIZED", true);
+    return on;
+}
+
+#ifdef __CUDACC__
+#define DS41_P37B_HD __host__ __device__
+#else
+#define DS41_P37B_HD
+#endif
+
+// P13C's mapped kernel has exactly 16 rows. The rest of the CED sparse
+// bucket belongs to M32. A negative cutoff denotes ordinary encoder work.
+DS41_P37B_HD constexpr int p13_rows(int cutoff) noexcept {
+    return cutoff < 0 ? 0 : cutoff < 16 ? cutoff : 16;
+}
+
+DS41_P37B_HD constexpr int m32_rows(int cutoff) noexcept {
+    return cutoff < 0 || cutoff > 32 ? 32 : cutoff;
+}
+
+DS41_P37B_HD constexpr int tail_tile(int rows, int cutoff) noexcept {
+    if (rows <= p13_rows(cutoff)) return 0;
+    const int tail = (rows - 1) % 96 + 1;
+    return tail <= m32_rows(cutoff) ? 32 : tail <= 64 ? 64 : 96;
+}
+
+// Bound each compact queue independently by the M * top-k routed rows.
+// Each M96 item covers >=65 rows. Each M64/M32 tail belongs to a distinct
+// expert with >m32_rows / >p13_rows total rows, even after full M96 tiles.
+constexpr int ced_grid_blocks(int m, int n_tiles, int tile, int cutoff, int limit) noexcept {
+    if (cutoff < 0) return limit;
+    if (tile == 32 && cutoff == 0) return 0;
+    const int min_rows = tile == 96 ? 65 : 1 + (tile == 64 ? m32_rows(cutoff) : p13_rows(cutoff));
+    const int blocks = (m * kTopK / min_rows) * n_tiles;
+    return blocks < limit ? blocks : limit;
+}
+
+// One tail per expert and N tile per queue, plus one count word in
+// a spare work item. The M96 queue stays at the original base.
+constexpr int tail_stride(int n) noexcept { return kNumRoutedExperts * n + 1; }
+constexpr int queue_capacity(int main_limit, int n) noexcept {
+    return main_limit + 2 * tail_stride(n);
+}
+
+struct SwaSpan { int first, count; };
+constexpr SwaSpan swa_span(int first_query, int queries) noexcept {
+    const int start = first_query >= kSwaWindow ? first_query - (kSwaWindow - 1) : 0;
+    return {start, queries > 0 ? first_query + queries - start : 0};
+}
+
+#undef DS41_P37B_HD
+} // namespace ds41::p37b
