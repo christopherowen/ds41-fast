@@ -586,7 +586,54 @@ test-front: $(BUILD)/libds41_mock.$(SHLIB_EXT)
 
 test-all: test-host test-pack test-sim test-front
 
-.PHONY: all clean test-host test-pack test-sim test-front test-all cuda-check lib-cuda
+ASAN_BUILD := $(BUILD)/asan
+ASAN_FLAGS := -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude
+
+$(ASAN_BUILD):
+	mkdir -p $(ASAN_BUILD)
+
+$(ASAN_BUILD)/test_kv_database_host: tests/test_kv_database_host.cpp include/ds41_kv_database.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_kv_database_host.cpp -o $@
+
+$(ASAN_BUILD)/test_kv_nvme_l2_host: tests/test_kv_nvme_l2_host.cpp include/ds41_kv_nvme_l2.hpp include/ds41_kv_state.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_kv_nvme_l2_host.cpp -o $@
+
+$(ASAN_BUILD)/test_glp_and_embed_host: tests/test_glp_and_embed_host.cpp src/ds41_glp.cpp include/ds41_glp.hpp include/ds41_sharded_embed.hpp include/ds41_spec.hpp include/ds41_startup_agree.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_glp_and_embed_host.cpp src/ds41_glp.cpp -o $@
+
+$(ASAN_BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp -lpthread -o $@
+
+$(ASAN_BUILD)/test_spec_oracle_host: tests/test_spec_oracle_host.cpp include/ds41_config.h include/ds41_spec.hpp include/ds41_spec_oracle.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_spec_oracle_host.cpp -o $@
+
+$(ASAN_BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_spec_fork_exact.hpp include/ds41_block_verify.hpp include/ds41_sampler.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_spec_fork_exact.cpp -o $@
+
+$(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_ced_w2_tiled.cuh | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_startup_agree_host.cpp -o $@
+
+$(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_default_flags_parity_host.cpp -o $@
+
+$(ASAN_BUILD)/test_core: tests/test_core.cpp src/cpu_ref_layer.cpp include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_core.cpp src/cpu_ref_layer.cpp -o $@
+
+ASAN_BINS := \
+	$(ASAN_BUILD)/test_kv_database_host \
+	$(ASAN_BUILD)/test_kv_nvme_l2_host \
+	$(ASAN_BUILD)/test_glp_and_embed_host \
+	$(ASAN_BUILD)/test_v07_vision_host \
+	$(ASAN_BUILD)/test_spec_oracle_host \
+	$(ASAN_BUILD)/test_spec_fork_exact \
+	$(ASAN_BUILD)/test_startup_agree_host \
+	$(ASAN_BUILD)/test_default_flags_parity_host \
+	$(ASAN_BUILD)/test_core
+
+test-asan: $(ASAN_BINS)
+	@for bin in $(ASAN_BINS); do echo "==> $$bin"; "$$bin" || exit 1; done
+
+.PHONY: all clean test-host test-pack test-sim test-front test-all test-asan cuda-check lib-cuda
 
 # Target for GB10 / spark-01 or spark-02 nvcc verification (CUDA 13+ sm_121a)
 NVCC ?= /usr/local/cuda/bin/nvcc
