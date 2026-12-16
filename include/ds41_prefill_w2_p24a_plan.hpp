@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_w2_p24a_plan.hpp — Pass 24A Blackwell sm_121a W2 Crusher
+// include/ds41_prefill_w2_p24a_plan.hpp — Pass 24A Blackwell sm_121a W2 Planner
 //   Host+Device Env Controls, Direct-MR L2 Persisting Window Planner,
 //   0-ULP Fused Shared-W2 Eligibility Guard, and 1-Band-Ahead Early TX Reserve
 //   Schedule Verifier
@@ -32,7 +32,7 @@ inline constexpr uint32_t kP24aRingSlots     = 3u;  // Matches ds41::comm::kGpuD
 // Environment Controls (independent kill switches for every P24A component!)
 // ============================================================================
 
-// Master gate for Pass 24A W2 Crusher kernel (default ON = 1; 0 reverts to P16B).
+// Master gate for Pass 24A W2 kernel (default ON = 1; 0 reverts to P16B).
 inline bool env_w2_p24a_enabled() noexcept {
     const char* v = std::getenv("DS41_W2_P24A");
     if (!v || v[0] == '\0') return true;

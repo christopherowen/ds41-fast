@@ -4,8 +4,8 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.6.0** ·
-[Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
+**Current version · v0.7.0** (2026-12-16) ·
+[Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Architecture](docs/architecture.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
 
@@ -15,11 +15,11 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 - **100% lossless** original `DeepSeek-V4.1-Flash-1214` weights — lossless speculative decoding (`BINV=1`), byte-identical determinism under load, **1,533.2 (Grade A · 98.4%)** `RealMark` quick, **71/75** `qeval`
 - **1M tokens** of context per request, backed by a **20,971,520-token** shared lossless KV pool, **64** concurrent slots, and **8 GiB/rank** Engram cache (4.68–5.25 GiB free RAM per node post-peak)
 - **OpenAI & Anthropic APIs** (`/v1/chat/completions` and `/v1/messages`, including Claude Code `/v1/messages?beta=true`) with streaming, thinking control, and tool calling
-- **Text only** over a **200G RoCE switch** today — native Vision, optional Weightless GLP (ablit), and [switchless ring](docs/switchless-ring.md) planned for v0.7
+- **Opt-in [native Vision](docs/vision.md)** (`--vision`) and **[Weightless GLP steering](docs/glp.md)** (`--glp`) — no repacking from v0.6.0, and zero overhead while off (the default). Needs a **200G RoCE switch**; a [switchless ring](docs/switchless-ring.md) is still planned and community-guided
 
 ## 📊 Performance
 
-Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and profiling off.
+Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and profiling off. Unless marked v0.7.0, figures come from the v0.6.0 release run.
 
 ### speedbench
 
@@ -43,13 +43,31 @@ Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example c
 
 | Check | Result | Scope |
 | :--- | :--- | :--- |
-| RealMark (quick) | **1,533.2&nbsp;·&nbsp;98.4%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, `47.8 s`, 0% leak |
+| RealMark (quick) | **1,533.2&nbsp;·&nbsp;98.4%&nbsp;(A)** | 1 lane, 3 tool-calling tasks, 21K ctx, thinking off, 47.8&nbsp;s, 0% leak |
 | qeval (75 tasks) | **71/75&nbsp;(94.7%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;13/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
 | Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
 | RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |
 | Needle retrieval | **PASS&nbsp;(118K&nbsp;&&nbsp;457K)** | 118,752&nbsp;tok&nbsp;(14.5k&nbsp;t/s) and 459,951&nbsp;tok&nbsp;(14.3k&nbsp;t/s) |
 | C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.68–5.25&nbsp;GiB free RAM post-peak |
 | SSE & disconnect | **PASS** | `[DONE]` + usage, mid-stream abort reaps slot to 0 |
+
+**v0.7.0 live checks** on four Sparks, with RDMA `delta=0` on 16/16 counters in every mode:
+
+| Mode | Result | Free RAM per node |
+| :--- | :--- | ---: |
+| Default (Vision and GLP off) | **PASS&nbsp;(6/6)** `qualify`, 0&nbsp;B extra VRAM, 0 extra kernels | 5.80–6.64&nbsp;GiB |
+| `--vision` | **PASS** OpenAI PNG OCR and shapes · Anthropic JPEG in 0.74&nbsp;s · 9.5K-token context with a late PNG in 2.03&nbsp;s | 5.27–6.37&nbsp;GiB |
+| `--vision`, text-only requests | **0-ULP** match vs stock | — |
+| `--glp` | **PASS** alpha 0.0 is a 0-ULP no-op · alpha 1.0 steering active, alone and with `--vision` | 5.2–6.3&nbsp;GiB |
+
+Vision adds 0.00&nbsp;MiB of weight RAM and a 211.30&nbsp;MiB workspace.
+
+**Two separate claims:**
+
+- **Internal determinism** means the engine agrees with itself. With `BINV=1`, results are `0-ULP` identical at any batch size or concurrency.
+- **Reference parity** means the engine agrees with DeepSeek's official `inference/model.py`. The evidence is an [operator test on real checkpoint tensors](tests/test_real_1214_golden_layer.cu), a [40-layer PyTorch reference](tools/golden_teacher_1214.py), and the RealMark and qeval task scores above.
+
+[Quality](docs/quality.md) explains what each one proves.
 
 ### sparkDash
 
@@ -96,6 +114,8 @@ See [quality checks](docs/quality.md) for the method and [historical benchmarks]
 ## 🚀 From Hugging Face to the first request
 
 Run every block in order, in one Bash session, at the repository root on **rank 0**.
+
+**Upgrading from v0.6.0?** Keep your packs. [Rebuild and deploy the binary and library](docs/running.md#upgrading-from-v060), then relaunch.
 
 **Before you start:**
 
@@ -209,6 +229,14 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
 
 Rank 0 serves HTTP on `127.0.0.1:8199` only. Workers have no HTTP listener. Before benchmarking, [check the Engram attachments and effective settings](docs/running.md#what-to-check-before-measuring) on every rank.
 
+To turn on the opt-in features, stop the cluster and add flags to the launch command:
+
+| Flag | Enables |
+| :--- | :--- |
+| `--vision` | [PNG and JPEG input](docs/vision.md) |
+| `--glp FILE` | [Steering](docs/glp.md) from a GGUF vector file you supply |
+| `--glp-alpha A` | Steering strength, `0.0` to `8.0` |
+
 ## ✅ Qualify and measure
 
 Run on rank 0 with profiling off and no other clients. Keep the four SSH targets so the suite can check RDMA counters, and keep raw receipts private.
@@ -236,10 +264,11 @@ scripts/cluster_4x_stop.sh --config cluster.conf
 | :--- | :--- |
 | Operations | [docs/running.md](docs/running.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
+| Quality and verification | [docs/quality.md](docs/quality.md) |
+| Native Vision | [docs/vision.md](docs/vision.md) |
+| Weightless GLP steering | [docs/glp.md](docs/glp.md) |
 | Switchless ring port | [docs/switchless-ring.md](docs/switchless-ring.md) |
-| Design studies | [docs/breakthroughs.md](docs/breakthroughs.md) |
-| Teacher traces and training tools | [tools/README.md](tools/README.md) |
-| EAGLE-3 training | [train/eagle3/README.md](train/eagle3/README.md) |
+| Golden teacher and routing traces | [tools/README.md](tools/README.md) |
 
 ## 🙏 Credits and license
 

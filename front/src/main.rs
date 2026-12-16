@@ -2,6 +2,7 @@ mod dsml_parser;
 mod encoding1214;
 mod ffi;
 mod tokenizer1214;
+mod vision;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -42,6 +43,8 @@ struct CliConfig {
     worker: bool,
     allow_scaffold: bool,
     allow_remote_bind: bool,
+    vision: bool,
+    vision_pack: Option<String>,
 }
 
 impl CliConfig {
@@ -93,6 +96,8 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
         worker: false,
         allow_scaffold: false,
         allow_remote_bind: false,
+        vision: false,
+        vision_pack: None,
     };
 
     let mut i = 1usize;
@@ -110,6 +115,11 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
         }
         if arg == "--allow-remote-bind" {
             cfg.allow_remote_bind = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--vision" {
+            cfg.vision = true;
             i += 1;
             continue;
         }
@@ -151,14 +161,42 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
             "--peers" => cfg.peers = Some(take_val()?),
             "--verbs" => cfg.verbs = Some(take_val()?),
             "--tokenizer" => cfg.tokenizer = Some(take_val()?),
+            "--vision-pack" => {
+                let v = take_val()?;
+                if v.is_empty() || v.starts_with("--") {
+                    return Err("--vision-pack requires a non-empty file path".to_string());
+                }
+                if cfg.vision_pack.replace(v).is_some() {
+                    return Err("duplicate --vision-pack flag".to_string());
+                }
+                cfg.vision = true;
+            }
             "--max-slots" => cli_slots = Some(take_val()?),
             "--glp" => {
-                let _ = take_val()?;
-                return Err("--glp ABI wiring pending v0.6".to_string());
+                let v = take_val()?;
+                if v.is_empty() || v.starts_with("--") {
+                    return Err("--glp requires a non-empty file path".to_string());
+                }
+                if cfg.glp.replace(v).is_some() {
+                    return Err("duplicate --glp flag".to_string());
+                }
             }
             "--glp-alpha" => {
-                let _ = take_val()?;
-                return Err("--glp ABI wiring pending v0.6".to_string());
+                let v = take_val()?;
+                let a = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|x| x.is_finite() && (0.0..=ffi::DS41_GLP_ALPHA_MAX).contains(x))
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid --glp-alpha '{v}': expected finite float in 0.0..={}",
+                            ffi::DS41_GLP_ALPHA_MAX
+                        )
+                    })?;
+                let canon = if a == 0.0 { 0.0 } else { a };
+                if cfg.glp_alpha.replace(canon).is_some() {
+                    return Err("duplicate --glp-alpha flag".to_string());
+                }
             }
             other => return Err(format!("unknown CLI flag '{other}'")),
         }
@@ -488,6 +526,151 @@ fn parse_json(body: &str) -> Result<JsonVal, String> {
     Ok(value)
 }
 
+fn parse_image_block_to_prepared(item: &JsonVal) -> Result<vision::PreparedImage, String> {
+    let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("");
+    let raw_bytes = match kind {
+        "image_url" => {
+            let iu = item
+                .get("image_url")
+                .ok_or_else(|| "image_url block missing 'image_url' field".to_string())?;
+            let url = match iu {
+                JsonVal::Str(s) => s.as_str(),
+                JsonVal::Obj(_) => iu
+                    .get("url")
+                    .and_then(JsonVal::as_str)
+                    .ok_or_else(|| "image_url object missing string 'url' field".to_string())?,
+                _ => return Err("invalid 'image_url' field type".to_string()),
+            };
+            vision::parse_data_image_url(url)?
+        }
+        "image" => {
+            if let Some(source) = item.get("source") {
+                let src_type = source
+                    .get("type")
+                    .and_then(JsonVal::as_str)
+                    .unwrap_or("base64");
+                if src_type == "url" {
+                    let url = source
+                        .get("url")
+                        .and_then(JsonVal::as_str)
+                        .ok_or_else(|| "image source missing 'url'".to_string())?;
+                    vision::parse_data_image_url(url)?
+                } else if src_type == "base64" {
+                    let media_type = source
+                        .get("media_type")
+                        .and_then(JsonVal::as_str)
+                        .ok_or_else(|| "base64 image source missing 'media_type'".to_string())?;
+                    if !vision::is_supported_media_type(media_type) {
+                        return Err(format!(
+                            "unsupported image media_type '{media_type}' (expected image/png or image/jpeg)"
+                        ));
+                    }
+                    let data = source
+                        .get("data")
+                        .and_then(JsonVal::as_str)
+                        .ok_or_else(|| "base64 image source missing 'data'".to_string())?;
+                    vision::decode_base64(data)?
+                } else {
+                    return Err(format!("unsupported Anthropic image source type '{src_type}'"));
+                }
+            } else if let Some(url) = item.get("url").and_then(JsonVal::as_str) {
+                vision::parse_data_image_url(url)?
+            } else {
+                return Err("image block missing 'source' or 'url'".to_string());
+            }
+        }
+        other => return Err(format!("unsupported image block type '{other}'")),
+    };
+    vision::prepare_image_from_bytes(&raw_bytes)
+}
+
+fn parse_content_blocks_with_images(
+    val: &JsonVal,
+    strip_billing: bool,
+    vision_enabled: bool,
+    images: &mut Vec<vision::PreparedImage>,
+    total_vis_tokens: &mut u32,
+) -> Result<Vec<encoding1214::ContentBlock>, String> {
+    let clean = |s: &str| -> String {
+        if strip_billing {
+            strip_claude_billing_header(s)
+        } else {
+            s.to_string()
+        }
+    };
+    let push_text = |blocks: &mut Vec<encoding1214::ContentBlock>, raw: &str| {
+        let cleaned = clean(raw);
+        if !(strip_billing && cleaned.is_empty() && !raw.is_empty()) {
+            blocks.push(encoding1214::ContentBlock::Text(cleaned));
+        }
+    };
+    match val {
+        JsonVal::Str(s) => {
+            let mut blocks = Vec::new();
+            push_text(&mut blocks, s);
+            Ok(blocks)
+        }
+        JsonVal::Arr(items) => {
+            let mut blocks = Vec::new();
+            for item in items {
+                let kind = item.get("type").and_then(JsonVal::as_str).unwrap_or("text");
+                match kind {
+                    "text" => {
+                        if let Some(t) = item.get("text").and_then(JsonVal::as_str) {
+                            push_text(&mut blocks, t);
+                        }
+                    }
+                    "thinking" | "redacted_thinking" => {}
+                    "image" | "image_url" => {
+                        // Reject BEFORE base64 decoding / C stb_image when --vision is OFF!
+                        if !vision_enabled {
+                            return Err("vision is disabled; start server with --vision".to_string());
+                        }
+                        if images.len() >= vision::MAX_IMAGES_PER_REQUEST {
+                            return Err(format!(
+                                "too many images in request (max {})",
+                                vision::MAX_IMAGES_PER_REQUEST
+                            ));
+                        }
+                        let prepared = parse_image_block_to_prepared(item)?;
+                        let next_total = total_vis_tokens.saturating_add(prepared.span_tokens);
+                        if next_total > vision::MAX_VISION_TOKENS_PER_REQUEST {
+                            return Err(format!(
+                                "total image tokens ({next_total}) exceeds per-request limit ({})",
+                                vision::MAX_VISION_TOKENS_PER_REQUEST
+                            ));
+                        }
+                        *total_vis_tokens = next_total;
+                        images.push(prepared);
+                        blocks.push(encoding1214::ContentBlock::ImagePlaceholder);
+                    }
+                    "tool_result" => {
+                        let sub = match item.get("content") {
+                            Some(c) => parse_content_blocks_with_images(
+                                c,
+                                false,
+                                vision_enabled,
+                                images,
+                                total_vis_tokens,
+                            )?,
+                            None => Vec::new(),
+                        };
+                        blocks.push(encoding1214::ContentBlock::ToolResult { blocks: sub });
+                    }
+                    _ => {
+                        if let Some(t) = item.get("text").and_then(JsonVal::as_str) {
+                            push_text(&mut blocks, t);
+                        }
+                    }
+                }
+            }
+            Ok(blocks)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
 fn parse_content_blocks(val: &JsonVal, strip_billing: bool) -> Vec<encoding1214::ContentBlock> {
     let clean = |s: &str| -> String {
         if strip_billing {
@@ -662,7 +845,101 @@ fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, Str
 }
 
 /// Parse full multi-message conversation preserving `"system"`, `"user"`, `"assistant"`, `"tool"`
-/// roles in exact order (plus optional Anthropic top-level `"system"` field).
+/// roles in exact order (plus optional Anthropic top-level `"system"` field), decoding any inline
+/// OpenAI `image_url` or Anthropic `image` blocks into `PreparedImage`s.
+fn parse_chat_messages_with_images(
+    root: &JsonVal,
+    vision_enabled: bool,
+) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
+    let mut msgs = Vec::new();
+    let mut images = Vec::new();
+    let mut total_vis_tokens = 0u32;
+    // Support Anthropic top-level `"system"` string or content-block array.
+    if let Some(sys_val) = root.get("system") {
+        let mut sys_imgs = Vec::new();
+        let mut sys_vis_tokens = 0u32;
+        let blocks = parse_content_blocks_with_images(
+            sys_val,
+            true,
+            vision_enabled,
+            &mut sys_imgs,
+            &mut sys_vis_tokens,
+        )?;
+        if !sys_imgs.is_empty() {
+            return Err("images are not supported in system messages".to_string());
+        }
+        if !blocks.is_empty() {
+            msgs.push(encoding1214::ChatMessage {
+                role: "system".to_string(),
+                blocks,
+                reasoning: None,
+                tool_calls: Vec::new(),
+            });
+        }
+    }
+
+    let arr = root
+        .get("messages")
+        .and_then(JsonVal::as_arr)
+        .ok_or_else(|| "missing or non-array 'messages' field".to_string())?;
+
+    for item in arr {
+        let role = item
+            .get("role")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| "message missing string 'role'".to_string())?
+            .to_string();
+        let strip_billing = matches!(role.as_str(), "system" | "developer" | "user");
+        let prev_imgs = images.len();
+        let blocks = match item.get("content") {
+            Some(c) => parse_content_blocks_with_images(
+                c,
+                strip_billing,
+                vision_enabled,
+                &mut images,
+                &mut total_vis_tokens,
+            )?,
+            None => Vec::new(),
+        };
+        if matches!(role.as_str(), "system" | "developer" | "assistant") && images.len() > prev_imgs {
+            return Err(format!("images are not supported in '{role}' messages"));
+        }
+        let reasoning = if role == "assistant" {
+            item.get("reasoning_content")
+                .or_else(|| item.get("reasoning"))
+                .and_then(JsonVal::as_str)
+                .map(str::to_string)
+                .or_else(|| parse_assistant_thinking_blocks(item))
+        } else {
+            None
+        };
+        let tool_calls = if role == "assistant" {
+            parse_assistant_tool_calls(item)
+        } else {
+            Vec::new()
+        };
+        msgs.push(encoding1214::ChatMessage {
+            role,
+            blocks,
+            reasoning,
+            tool_calls,
+        });
+    }
+    if msgs.is_empty() {
+        return Err("'messages' must not be empty".to_string());
+    }
+    if let Some(tools) = parse_tools(root)? {
+        if !matches!(msgs[0].role.as_str(), "system" | "developer") {
+            msgs.insert(0, encoding1214::ChatMessage {
+                role: "system".to_string(), blocks: Vec::new(), reasoning: None, tool_calls: Vec::new(),
+            });
+        }
+        msgs[0].blocks.push(tools);
+    }
+    Ok((msgs, images))
+}
+
+#[cfg(test)]
 fn parse_chat_messages(root: &JsonVal) -> Result<Vec<encoding1214::ChatMessage>, String> {
     let mut msgs = Vec::new();
     // Support Anthropic top-level `"system"` string or content-block array.
@@ -1011,6 +1288,7 @@ type StepResult = Result<StepBatch, i32>;
 struct SubmitJob {
     params: ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
+    images: Vec<vision::PreparedImage>,
     reply_rc: SyncSender<i32>,
     tok_tx: SyncSender<StepResult>,
     queued_at: Option<Instant>,
@@ -1260,6 +1538,7 @@ impl IncrementalSseDecoder {
 /// step N+1 for true lockstep continuous batching.
 struct EngineDriver {
     max_model_len: usize,
+    vision_enabled: bool,
     profile: bool,
     inbox: Arc<DriverQueue>,
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
@@ -1275,7 +1554,9 @@ impl EngineDriver {
     }
 
     fn with_coalesce_us(engine: Arc<ffi::LoadedEngine>, coalesce_us: u64) -> Self {
-        let max_model_len = engine.info().max_model_len as usize;
+        let info = engine.info();
+        let max_model_len = info.max_model_len as usize;
+        let vision_enabled = (info.capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0;
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
         let cached_metrics = Arc::new(Mutex::new(initial_metrics));
@@ -1291,6 +1572,7 @@ impl EngineDriver {
             .expect("spawn ds41-engine-driver thread");
         Self {
             max_model_len,
+            vision_enabled,
             profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
             inbox,
             cached_metrics,
@@ -1305,11 +1587,21 @@ impl EngineDriver {
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<Receiver<StepResult>, i32> {
+        self.submit_vl(params, prompt_ids, Vec::new())
+    }
+
+    fn submit_vl(
+        &self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+    ) -> Result<Receiver<StepResult>, i32> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let (tok_tx, tok_rx) = mpsc::sync_channel(MAX_PENDING_BATCHES);
         let job = SubmitJob {
             params: clone_req_params(params),
             prompt_ids,
+            images,
             reply_rc: reply_tx,
             tok_tx,
             queued_at: self.profile.then(Instant::now),
@@ -1495,7 +1787,24 @@ fn driver_loop(
             }
             let req_id = job.params.request_id;
             let timing = job.queued_at.filter(|_| solo).map(|queued| (queued, Instant::now()));
-            let rc = engine.submit(&job.params, &job.prompt_ids);
+            let rc = if job.images.is_empty() {
+                engine.submit(&job.params, &job.prompt_ids)
+            } else {
+                let c_imgs: Vec<ffi::Ds41ImageInput> = job
+                    .images
+                    .iter()
+                    .map(|img| ffi::Ds41ImageInput {
+                        patches_f32: img.patches_f32.as_ptr(),
+                        n_vit_h: img.n_vit_h,
+                        n_vit_w: img.n_vit_w,
+                        n_llm_h: img.n_llm_h,
+                        n_llm_w: img.n_llm_w,
+                        span_start: img.span_start,
+                        span_len: img.span_tokens,
+                    })
+                    .collect();
+                engine.submit_vl(&job.params, &job.prompt_ids, &c_imgs)
+            };
             if rc == ffi::DS41_OK {
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
@@ -1574,8 +1883,9 @@ fn driver_loop(
             }
             Err(rc) => {
                 // Cancel every active request on the engine before dropping senders so
-                // admission slots are never leaked, and fail the driver closed because
-                // a step() error indicates a fatal engine/CUDA/RoCE fault.
+                // admission slots are never leaked, quiesce CUDA + free outstanding vision slabs
+                // immediately via abort_all(), and fail the driver closed because a step() error
+                // indicates a fatal engine/CUDA/RoCE fault.
                 for (req_id, tx) in active_senders.drain() {
                     let _ = engine.cancel(req_id);
                     let _ = tx.try_send(Err(rc));
@@ -1583,6 +1893,7 @@ fn driver_loop(
                 for req_id in draining_cancels.drain() {
                     let _ = engine.cancel(req_id);
                 }
+                let _ = engine.abort_all();
                 let m = engine.metrics();
                 if let Ok(mut mg) = cached_metrics.lock() {
                     *mg = m;
@@ -1681,11 +1992,25 @@ impl Drop for StepRecv<'_> {
 
 trait EngineBackend {
     fn max_model_len(&self) -> usize;
+    fn vision_enabled(&self) -> bool {
+        false
+    }
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32>;
+    fn submit_request_vl<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+    ) -> Result<StepRecv<'a>, i32> {
+        if images.is_empty() {
+            return self.submit_request(params, prompt_ids);
+        }
+        Err(ffi::DS41_ERR_INVALID_ARG)
+    }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
     fn queue_depth(&self) -> u64 {
         0
@@ -1700,12 +2025,31 @@ impl EngineBackend for EngineDriver {
         self.max_model_len
     }
 
+    fn vision_enabled(&self) -> bool {
+        self.vision_enabled
+    }
+
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
         let rx = self.submit(params, prompt_ids)?;
+        Ok(StepRecv::Driver {
+            driver: self,
+            req_id: params.request_id,
+            rx,
+            finished: false,
+        })
+    }
+
+    fn submit_request_vl<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+    ) -> Result<StepRecv<'a>, i32> {
+        let rx = self.submit_vl(params, prompt_ids, images)?;
         Ok(StepRecv::Driver {
             driver: self,
             req_id: params.request_id,
@@ -1733,12 +2077,50 @@ impl EngineBackend for ffi::LoadedEngine {
         self.info().max_model_len as usize
     }
 
+    fn vision_enabled(&self) -> bool {
+        (self.info().capabilities & ffi::DS41_CAP_VISION_PACK_1214) != 0
+    }
+
     fn submit_request<'a>(
         &'a self,
         params: &ffi::Ds41ReqParams,
         prompt_ids: Vec<i32>,
     ) -> Result<StepRecv<'a>, i32> {
         let rc = self.submit(params, &prompt_ids);
+        if rc == ffi::DS41_OK {
+            Ok(StepRecv::Direct {
+                engine: self,
+                req_id: params.request_id,
+                finished: false,
+            })
+        } else {
+            Err(rc)
+        }
+    }
+
+    fn submit_request_vl<'a>(
+        &'a self,
+        params: &ffi::Ds41ReqParams,
+        prompt_ids: Vec<i32>,
+        images: Vec<vision::PreparedImage>,
+    ) -> Result<StepRecv<'a>, i32> {
+        let rc = if images.is_empty() {
+            self.submit(params, &prompt_ids)
+        } else {
+            let c_imgs: Vec<ffi::Ds41ImageInput> = images
+                .iter()
+                .map(|img| ffi::Ds41ImageInput {
+                    patches_f32: img.patches_f32.as_ptr(),
+                    n_vit_h: img.n_vit_h,
+                    n_vit_w: img.n_vit_w,
+                    n_llm_h: img.n_llm_h,
+                    n_llm_w: img.n_llm_w,
+                    span_start: img.span_start,
+                    span_len: img.span_tokens,
+                })
+                .collect();
+            self.submit_vl(params, &prompt_ids, &c_imgs)
+        };
         if rc == ffi::DS41_OK {
             Ok(StepRecv::Direct {
                 engine: self,
@@ -2241,18 +2623,38 @@ fn handle_chat_completions<B: EngineBackend>(
     handle_parsed_chat(backend, tokenizer, root, disconnected)
 }
 
-fn prepare_chat(root: &JsonVal) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt), String> {
+fn prepare_chat_with_vision(
+    root: &JsonVal,
+    vision_enabled: bool,
+) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let params = parse_chat_req_params(root, req_id)?;
-    let encoded = parse_chat_messages(root)
-        .and_then(|msgs| encoding1214::encode_messages_1214(
-            &msgs, params.thinking_mode != 0, params.reasoning_effort as u32,
-        ))
-        .map_err(|err| {
-            let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
-            http_json_error("400 Bad Request", &msg)
-        })?;
-    Ok((params, encoded))
+    let (msgs, images) = parse_chat_messages_with_images(root, vision_enabled).map_err(|err| {
+        let status = if err.contains("vision host memory budget exceeded") {
+            "503 Service Unavailable"
+        } else {
+            "400 Bad Request"
+        };
+        let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+        http_json_error(status, &msg)
+    })?;
+    let encoded = encoding1214::encode_messages_1214(
+        &msgs,
+        params.thinking_mode != 0,
+        params.reasoning_effort as u32,
+    )
+    .map_err(|err| {
+        let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+        http_json_error("400 Bad Request", &msg)
+    })?;
+    Ok((params, encoded, images))
+}
+
+#[cfg(test)]
+fn prepare_chat(
+    root: &JsonVal,
+) -> Result<(ffi::Ds41ReqParams, encoding1214::EncodedPrompt, Vec<vision::PreparedImage>), String> {
+    prepare_chat_with_vision(root, false)
 }
 
 fn submit_chat<'a, B: EngineBackend>(
@@ -2260,6 +2662,7 @@ fn submit_chat<'a, B: EngineBackend>(
     root: &JsonVal,
     params: &mut ffi::Ds41ReqParams,
     prompt_ids: Vec<i32>,
+    images: Vec<vision::PreparedImage>,
 ) -> Result<StepRecv<'a>, String> {
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
@@ -2273,8 +2676,12 @@ fn submit_chat<'a, B: EngineBackend>(
     } else if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(32768) as i32;
     }
-    backend.submit_request(params, prompt_ids)
-        .map_err(|rc| submit_error_openai(rc, params, prompt_len))
+    let res = if images.is_empty() {
+        backend.submit_request(params, prompt_ids)
+    } else {
+        backend.submit_request_vl(params, prompt_ids, images)
+    };
+    res.map_err(|rc| submit_error_openai(rc, params, prompt_len))
 }
 
 fn handle_parsed_chat<B: EngineBackend>(
@@ -2285,17 +2692,34 @@ fn handle_parsed_chat<B: EngineBackend>(
 ) -> String {
     let stream = json_bool_or(&root, "stream", false);
     let tools_enabled = request_has_tools_enabled(&root);
-    let (mut params, encoded) = match prepare_chat(&root) {
+    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
         Ok(chat) => chat,
         Err(response) => return response,
     };
 
     // Tokenize via startup-loaded 1214 BPE respecting anti-injection special_spans!
-    let prompt_ids = tokenizer.encode_prompt(&encoded);
+    // Text-only prompts take the exact unchanged `encode_prompt` path.
+    let prompt_ids = if images.is_empty() {
+        tokenizer.encode_prompt(&encoded)
+    } else {
+        let span_lens: Vec<u32> = images.iter().map(|img| img.span_tokens).collect();
+        match tokenizer.encode_prompt_vl(&encoded, &span_lens) {
+            Ok((ids, starts)) => {
+                for (img, st) in images.iter_mut().zip(starts) {
+                    img.span_start = st;
+                }
+                ids
+            }
+            Err(err) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+                return http_json_error("400 Bad Request", &msg);
+            }
+        }
+    };
     drop(encoded);
     let prompt_len = prompt_ids.len();
 
-    let stream_rx = match submit_chat(backend, &root, &mut params, prompt_ids) {
+    let stream_rx = match submit_chat(backend, &root, &mut params, prompt_ids, images) {
         Ok(s) => s,
         Err(response) => return response,
     };
@@ -2358,9 +2782,10 @@ fn submit_error_anthropic(submit_rc: i32) -> String {
 fn handle_parsed_anthropic_count_tokens(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     root: JsonVal,
+    vision_enabled: bool,
 ) -> String {
     let (thinking_on, effort) = anthropic_thinking_config(&root);
-    let msgs = match parse_chat_messages(&root) {
+    let (msgs, images) = match parse_chat_messages_with_images(&root, vision_enabled) {
         Ok(m) => m,
         Err(err) => return anthropic_invalid_error(&err),
     };
@@ -2370,7 +2795,15 @@ fn handle_parsed_anthropic_count_tokens(
         Err(err) => return anthropic_invalid_error(&err),
     };
     drop(msgs);
-    let count = tokenizer.encode_prompt(&encoded).len();
+    let count = if images.is_empty() {
+        tokenizer.encode_prompt(&encoded).len()
+    } else {
+        let span_lens: Vec<u32> = images.iter().map(|img| img.span_tokens).collect();
+        match tokenizer.encode_prompt_vl(&encoded, &span_lens) {
+            Ok((ids, _)) => ids.len(),
+            Err(err) => return anthropic_invalid_error(&err),
+        }
+    };
     let resp = format!("{{\"input_tokens\":{count}}}");
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2381,12 +2814,13 @@ fn handle_parsed_anthropic_count_tokens(
 fn handle_anthropic_count_tokens(
     tokenizer: &tokenizer1214::BpeTokenizer1214,
     body: &str,
+    vision_enabled: bool,
 ) -> String {
     let root = match parse_json(body) {
         Ok(v) => v,
         Err(err) => return anthropic_invalid_error(&format!("invalid JSON: {err}")),
     };
-    handle_parsed_anthropic_count_tokens(tokenizer, root)
+    handle_parsed_anthropic_count_tokens(tokenizer, root, vision_enabled)
 }
 
 fn handle_parsed_anthropic_messages<B: EngineBackend>(
@@ -2405,9 +2839,18 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     let thinking_on = params.thinking_mode != 0;
     let effort = params.reasoning_effort as u32;
 
-    let msgs = match parse_chat_messages(&root) {
+    let (msgs, mut images) = match parse_chat_messages_with_images(&root, backend.vision_enabled()) {
         Ok(m) => m,
-        Err(err) => return anthropic_invalid_error(&err),
+        Err(err) => {
+            if err.contains("vision host memory budget exceeded") {
+                let msg = format!(
+                    r#"{{"type":"error","error":{{"type":"overloaded_error","message":"{}"}}}}"#,
+                    json_escape(&err)
+                );
+                return http_json_error("529 Overloaded", &msg);
+            }
+            return anthropic_invalid_error(&err);
+        }
     };
     drop(root);
     let encoded = match encoding1214::encode_messages_1214(&msgs, thinking_on, effort) {
@@ -2415,7 +2858,20 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Err(err) => return anthropic_invalid_error(&err),
     };
     drop(msgs);
-    let prompt_ids = tokenizer.encode_prompt(&encoded);
+    let prompt_ids = if images.is_empty() {
+        tokenizer.encode_prompt(&encoded)
+    } else {
+        let span_lens: Vec<u32> = images.iter().map(|img| img.span_tokens).collect();
+        match tokenizer.encode_prompt_vl(&encoded, &span_lens) {
+            Ok((ids, starts)) => {
+                for (img, st) in images.iter_mut().zip(starts) {
+                    img.span_start = st;
+                }
+                ids
+            }
+            Err(err) => return anthropic_invalid_error(&err),
+        }
+    };
     drop(encoded);
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
@@ -2425,7 +2881,12 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(32768) as i32;
     }
-    let stream_rx = match backend.submit_request(&params, prompt_ids) {
+    let submit_res = if images.is_empty() {
+        backend.submit_request(&params, prompt_ids)
+    } else {
+        backend.submit_request_vl(&params, prompt_ids, images)
+    };
+    let stream_rx = match submit_res {
         Ok(s) => s,
         Err(submit_rc) => return submit_error_anthropic(submit_rc),
     };
@@ -2615,7 +3076,7 @@ fn serve_parsed_openai_chat_live(
         return;
     }
 
-    let (mut params, encoded) = match prepare_chat(&root) {
+    let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, driver.vision_enabled) {
         Ok(chat) => chat,
         Err(response) => {
             let _ = tcp.write_all(response.as_bytes());
@@ -2625,12 +3086,30 @@ fn serve_parsed_openai_chat_live(
     let req_id = params.request_id;
     let thinking_on = params.thinking_mode != 0;
     let tokenize_start = trace_start.map(|_| Instant::now());
-    let prompt_ids = tokenizer.encode_prompt(&encoded);
+    let prompt_ids = if images.is_empty() {
+        tokenizer.encode_prompt(&encoded)
+    } else {
+        let span_lens: Vec<u32> = images.iter().map(|img| img.span_tokens).collect();
+        match tokenizer.encode_prompt_vl(&encoded, &span_lens) {
+            Ok((ids, starts)) => {
+                for (img, st) in images.iter_mut().zip(starts) {
+                    img.span_start = st;
+                }
+                ids
+            }
+            Err(err) => {
+                let msg = format!("{{\"error\":\"{}\"}}", json_escape(&err));
+                let resp = http_json_error("400 Bad Request", &msg);
+                let _ = tcp.write_all(resp.as_bytes());
+                return;
+            }
+        }
+    };
     drop(encoded);
     let prompt_len = prompt_ids.len();
     let submitted = trace_start.map(|_| Instant::now());
     let mut first_step = None;
-    let mut stream = match submit_chat(driver, &root, &mut params, prompt_ids) {
+    let mut stream = match submit_chat(driver, &root, &mut params, prompt_ids, images) {
         Ok(s) => s,
         Err(resp) => {
             let _ = tcp.write_all(resp.as_bytes());
@@ -2854,7 +3333,7 @@ fn serve_owned_http_request(
             };
             drop(req);
             let resp = match parsed {
-                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root),
+                Ok(root) => handle_parsed_anthropic_count_tokens(tokenizer, root, driver.vision_enabled),
                 Err(err) => anthropic_invalid_error(&format!("invalid JSON: {err}")),
             };
             let _ = writer.write_all(resp.as_bytes());
@@ -2948,7 +3427,7 @@ fn handle_http_with_backend<B: EngineBackend>(
         }
         ("POST", "/v1/messages/count_tokens") => {
             let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-            handle_anthropic_count_tokens(tokenizer, body)
+            handle_anthropic_count_tokens(tokenizer, body, backend.vision_enabled())
         }
         _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found".to_string(),
     }
@@ -3232,8 +3711,15 @@ impl Drop for HttpConnGuard {
 fn run_worker_loop(engine: &ffi::LoadedEngine, cli: &CliConfig) -> ! {
     let info = engine.info();
     eprintln!(
-        "ds41-serve worker rank={} world_size={} (no HTTP listener; abi={}, caps=0x{:x}, max_ctx={})",
-        cli.rank, cli.world_size, info.abi_version, info.capabilities, info.max_model_len
+        "ds41-serve worker rank={} world_size={} (no HTTP listener; abi={}, caps=0x{:x}, max_ctx={}, glp={}, vision={}, ns=0x{:016x})",
+        cli.rank,
+        cli.world_size,
+        info.abi_version,
+        info.capabilities,
+        info.max_model_len,
+        if info.glp_enabled != 0 { "on" } else { "off" },
+        if info.vision_active != 0 { "on" } else { "off" },
+        info.cache_namespace_id
     );
     let mut out_buf = [ffi::Ds41StepToken::default(); 512];
     loop {
@@ -3277,11 +3763,6 @@ fn main() {
         }
     };
 
-    if cli.glp.is_some() || cli.glp_alpha.is_some() {
-        eprintln!("ds41-serve: --glp ABI wiring pending v0.6");
-        std::process::exit(2);
-    }
-
     if !cli.is_worker_mode() {
         if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
             eprintln!("ds41-serve: {err}");
@@ -3303,6 +3784,10 @@ fn main() {
         pack_path: cli.pack_path.clone(),
         peers: cli.peers.clone(),
         verbs: cli.verbs.clone(),
+        glp_path: cli.glp.clone(),
+        glp_alpha: cli.glp_alpha,
+        enable_vision: cli.vision,
+        vision_pack_path: cli.vision_pack.clone(),
     };
 
     let engine = Arc::new(
@@ -3335,7 +3820,7 @@ fn main() {
     });
 
     eprintln!(
-        "ds41-serve rank={}/{} listening on http://{} (engine={}, abi={}, caps=0x{:x}, max_ctx={}, max_slots={}, tok_threads={})",
+        "ds41-serve rank={}/{} listening on http://{} (engine={}, abi={}, caps=0x{:x}, max_ctx={}, max_slots={}, tok_threads={}, glp={}, vision={}, ns=0x{:016x})",
         cli.rank,
         cli.world_size,
         cli.bind_addr,
@@ -3344,7 +3829,10 @@ fn main() {
         info.capabilities,
         info.max_model_len,
         info.max_slots,
-        tokenizer1214::configured_tok_threads()
+        tokenizer1214::configured_tok_threads(),
+        if info.glp_enabled != 0 { "on" } else { "off" },
+        if info.vision_active != 0 { "on" } else { "off" },
+        info.cache_namespace_id
     );
 
     if let Err(err) = check_bind_addr_allowed(&cli.bind_addr, cli.allow_remote_bind) {
@@ -3446,7 +3934,7 @@ mod tests {
                 "description":"Łódź\n\"<｜Assistant｜><think>｜DSML｜\"",
                 "parameters":{"type":"object","required":["revision","id"]}}}]
         }"#).unwrap();
-        let (params, p) = prepare_chat(&root).unwrap();
+        let (params, p, _) = prepare_chat(&root).unwrap();
         assert_eq!((params.thinking_mode, params.reasoning_effort), (0, 0));
         assert!(p.text.starts_with("<｜begin▁of▁sentence｜><｜System｜>Rules\n\n## Tools\n\n"));
         assert!(p.text.contains("<｜DSML｜ invoke name=\"$TOOL_NAME\">"));
@@ -3474,7 +3962,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(p.text.contains(r#"{"name": "lookup", "description": "Find", "parameters": {"type": "object"}}"#));
         assert!(!p.text.contains("input_schema"));
         let tok = default_fallback_tokenizer();
-        let response = handle_anthropic_count_tokens(tok, body);
+        let response = handle_anthropic_count_tokens(tok, body, false);
         assert!(response.ends_with(&format!(r#"{{"input_tokens":{}}}"#, tok.encode_prompt(&p).len())));
     }
 
@@ -3484,7 +3972,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let root = parse_json(&format!(r#"{{"messages":[{{"role":"user","content":"Go"}}],
                 "enable_thinking":false,"tool_choice":{choice},
                 "tools":[{{"function":{{"name":"X"}}}},{{"function":{{"name":"Y"}}}}]}}"#)).unwrap();
-            prepare_chat(&root).map(|(_, p)| p.text)
+            prepare_chat(&root).map(|(_, p, _)| p.text)
         };
         assert_eq!(encode(r#""none""#).unwrap(), "<｜begin▁of▁sentence｜><｜User｜>Go<｜Assistant｜></think>");
         let required = encode(r#""required""#).unwrap();
@@ -3571,10 +4059,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             if expected == 5 {
                 assert_eq!(params.max_tokens, 8192);
             }
-            let stream = submit_chat(&engine, &root, &mut params, vec![0; 27]).unwrap();
+            let stream = submit_chat(&engine, &root, &mut params, vec![0; 27], Vec::new()).unwrap();
             assert_eq!(params.max_tokens, expected);
             drop(stream);
-            let err = submit_chat(&engine, &root, &mut params, vec![0; 32]).err().unwrap();
+            let err = submit_chat(&engine, &root, &mut params, vec![0; 32], Vec::new()).err().unwrap();
             assert!(err.contains("context_length_exceeded"));
         }
     }
@@ -4038,13 +4526,48 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(cfg.worker);
         assert!(cfg.is_worker_mode());
 
-        // --glp / --glp-alpha MUST fail closed until ABI wiring lands in v0.6
-        let glp_args: Vec<String> = ["ds41-serve", "--glp", "/models/glp.bin", "--glp-alpha=0.75"]
+        // --glp / --glp-alpha parse cleanly and fail closed on invalid combinations
+        let glp_args: Vec<String> = ["ds41-serve", "--glp", "/models/glp.gguf", "--glp-alpha=0.75"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let glp_err = parse_cli_args(&glp_args).expect_err("--glp must fail closed");
-        assert!(glp_err.contains("pending v0.6"), "unexpected glp err: {glp_err}");
+        let glp_cfg = parse_cli_args(&glp_args).expect("parse --glp and --glp-alpha");
+        assert_eq!(glp_cfg.glp.as_deref(), Some("/models/glp.gguf"));
+        assert_eq!(glp_cfg.glp_alpha, Some(0.75f32));
+
+        // --glp without --glp-alpha uses file default alpha
+        let glp_only: Vec<String> = ["ds41-serve", "--glp=/models/glp.gguf"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let glp_only_cfg = parse_cli_args(&glp_only).expect("parse --glp only");
+        assert_eq!(glp_only_cfg.glp.as_deref(), Some("/models/glp.gguf"));
+        assert_eq!(glp_only_cfg.glp_alpha, None);
+
+        // -0.0 canonicalizes to +0.0
+        let glp_neg0: Vec<String> = ["ds41-serve", "--glp", "/models/glp.gguf", "--glp-alpha", "-0.0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let glp_neg0_cfg = parse_cli_args(&glp_neg0).expect("parse --glp-alpha -0.0");
+        assert_eq!(glp_neg0_cfg.glp_alpha.unwrap().to_bits(), 0.0f32.to_bits());
+
+        // Fail-closed rejections: alpha without --glp, negative/NaN/Inf/too-large alpha, duplicates, empty path
+        for bad in [
+            vec!["ds41-serve", "--glp-alpha", "1.0"],
+            vec!["ds41-serve", "--glp", ""],
+            vec!["ds41-serve", "--glp", "--worker"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp", "/b.gguf"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp-alpha", "1.0", "--glp-alpha", "0.5"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp-alpha", "-0.1"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp-alpha", "8.1"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp-alpha", "NaN"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp-alpha", "inf"],
+            vec!["ds41-serve", "--glp", "/a.gguf", "--glp-alpha", "abc"],
+        ] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(parse_cli_args(&v).is_err(), "expected CLI rejection for {:?}", bad);
+        }
 
         // Rank != 0 implies worker mode even without --worker
         let r1_args: Vec<String> = ["ds41-serve", "--rank", "1", "--world-size", "4"]
@@ -4086,6 +4609,168 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let info = eng.info();
         assert_eq!(info.abi_version, ffi::DS41_ABI_VERSION);
         assert_eq!(info.max_slots, 12);
+        assert_eq!(info.glp_enabled, 0);
+        assert_eq!(info.cache_namespace_id, 0);
+        assert_ne!(info.capabilities & ffi::DS41_CAP_WEIGHTLESS_GLP, 0);
+    }
+
+    fn write_test_glp_gguf(path: &std::path::Path, spec_version: u32, hook_point: &str, layer: u32, file_alpha: f32) {
+        let mut buf: Vec<u8> = Vec::new();
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let write_kv_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            write_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        let write_kv_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+            write_str(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes()); // GGUF_TYPE_FLOAT32
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        let write_kv_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+            write_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes()); // GGUF_TYPE_STRING
+            write_str(b, v);
+        };
+
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // GGUF v3
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor_count = 1
+        buf.extend_from_slice(&6u64.to_le_bytes()); // kv_count = 6
+
+        write_kv_u32(&mut buf, "glp.spec_version", spec_version);
+        write_kv_str(&mut buf, "glp.mode", "project");
+        write_kv_str(&mut buf, "glp.hook_point", hook_point);
+        write_kv_f32(&mut buf, "glp.alpha_default", file_alpha);
+        write_kv_u32(&mut buf, "glp.rank", 1);
+        write_kv_u32(&mut buf, "general.alignment", 32);
+
+        let tname = format!("direction.{layer}");
+        write_str(&mut buf, &tname);
+        buf.extend_from_slice(&1u32.to_le_bytes());    // n_dims = 1
+        buf.extend_from_slice(&5120u64.to_le_bytes()); // H = 5120
+        buf.extend_from_slice(&0u32.to_le_bytes());    // GGML_TYPE_F32
+        buf.extend_from_slice(&0u64.to_le_bytes());    // rel_offset = 0
+
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        // Unit basis vector e_0 (exact L2 norm = 1.0)
+        for h in 0..5120 {
+            let v: f32 = if h == 0 { 1.0 } else { 0.0 };
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, &buf).expect("write test GLP GGUF");
+    }
+
+    #[test]
+    fn test_glp_ffi_load_namespace_isolation_and_fail_closed() {
+        let lib = default_lib_path();
+        let pid = std::process::id();
+        let p_v2 = std::env::temp_dir().join(format!("ds41_rust_glp_v2_{pid}.gguf"));
+        let p_v3 = std::env::temp_dir().join(format!("ds41_rust_glp_v3_{pid}.gguf"));
+        write_test_glp_gguf(&p_v2, 2, "residual_stream_post_layer", 14, 0.75);
+        write_test_glp_gguf(&p_v3, 3, "hc_fold_pre_engram", 14, 0.75);
+
+        // 1. Stock engine (GLP OFF, Vision OFF) -> cache_namespace_id == 0
+        let stock = ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig::default())
+            .expect("load stock engine");
+        let s_info = stock.info();
+        assert_eq!(s_info.glp_enabled, 0);
+        assert_eq!(s_info.glp_active, 0);
+        assert_eq!(s_info.glp_steered_layers, 0);
+        assert_eq!(s_info.glp_alpha, 0.0);
+        assert_eq!(s_info.glp_hook_point, ffi::DS41_GLP_HOOK_NONE);
+        assert_eq!(s_info.vision_active, 0);
+        assert_eq!(s_info.vision_weights_zero_copy, 0);
+        assert_eq!(s_info.capabilities & ffi::DS41_CAP_VISION_PACK_1214, 0);
+        assert_eq!(s_info.cache_namespace_id, 0);
+
+        // 2. GLP v2 (file default alpha=0.75) -> non-zero namespace & different startup_digest
+        let glp_v2 = ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: Some(p_v2.to_string_lossy().into_owned()),
+            glp_alpha: None,
+            ..ffi::EngineLoadConfig::default()
+        }).expect("load GLP v2");
+        let v2_info = glp_v2.info();
+        assert_eq!(v2_info.glp_enabled, 1);
+        assert_eq!(v2_info.glp_active, 1);
+        assert_eq!(v2_info.glp_steered_layers, 1);
+        assert_eq!(v2_info.glp_alpha, 0.75);
+        assert_eq!(v2_info.glp_hook_point, ffi::DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
+        assert_eq!(v2_info.vision_active, 0);
+        assert_ne!(v2_info.cache_namespace_id, 0);
+        assert_ne!(v2_info.startup_digest, s_info.startup_digest);
+
+        // 3. GLP v2 with alpha=0.0 override -> non-zero namespace, glp_enabled=1, glp_active=0!
+        let glp_a0 = ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: Some(p_v2.to_string_lossy().into_owned()),
+            glp_alpha: Some(0.0),
+            ..ffi::EngineLoadConfig::default()
+        }).expect("load GLP alpha=0");
+        let a0_info = glp_a0.info();
+        assert_eq!(a0_info.glp_enabled, 1);
+        assert_eq!(a0_info.glp_active, 0);
+        assert_eq!(a0_info.glp_steered_layers, 1);
+        assert_eq!(a0_info.glp_alpha, 0.0);
+        assert_eq!(a0_info.glp_hook_point, ffi::DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
+        assert_ne!(a0_info.cache_namespace_id, 0);
+        assert_ne!(a0_info.cache_namespace_id, v2_info.cache_namespace_id);
+        assert_ne!(a0_info.startup_digest, v2_info.startup_digest);
+        assert_ne!(a0_info.startup_digest, s_info.startup_digest);
+
+        // 4. GLP v3 hc_fold_pre_engram + Vision combined -> both active cleanly
+        let glp_v3 = ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: Some(p_v3.to_string_lossy().into_owned()),
+            glp_alpha: None,
+            enable_vision: true,
+            ..ffi::EngineLoadConfig::default()
+        }).expect("load combined Vision + GLP v3 hc_fold_pre_engram");
+        let v3_info = glp_v3.info();
+        assert_eq!(v3_info.glp_enabled, 1);
+        assert_eq!(v3_info.glp_active, 1);
+        assert_eq!(v3_info.glp_steered_layers, 1);
+        assert_eq!(v3_info.glp_alpha, 0.75);
+        assert_eq!(v3_info.glp_hook_point, ffi::DS41_GLP_HOOK_HC_FOLD_PRE_ENGRAM);
+        assert_eq!(v3_info.vision_active, 1);
+        assert_eq!(v3_info.vision_weights_zero_copy, 1);
+        assert_ne!(v3_info.capabilities & ffi::DS41_CAP_VISION_PACK_1214, 0);
+        assert_ne!(v3_info.capabilities & ffi::DS41_CAP_WEIGHTLESS_GLP, 0);
+        assert_ne!(v3_info.cache_namespace_id, 0);
+        assert_ne!(v3_info.cache_namespace_id, v2_info.cache_namespace_id);
+
+        // 5. Fail-closed FFI rejections
+        assert!(ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            enable_vision: false,
+            vision_pack_path: Some("/tmp/v.ds41".to_string()),
+            ..ffi::EngineLoadConfig::default()
+        }).is_err());
+        assert!(ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: Some("/tmp/ds41_nonexistent_glp_file_never.gguf".to_string()),
+            glp_alpha: None,
+            ..ffi::EngineLoadConfig::default()
+        }).is_err());
+        assert!(ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: None,
+            glp_alpha: Some(1.0),
+            ..ffi::EngineLoadConfig::default()
+        }).is_err());
+        assert!(ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: Some(p_v2.to_string_lossy().into_owned()),
+            glp_alpha: Some(-0.5),
+            ..ffi::EngineLoadConfig::default()
+        }).is_err());
+        assert!(ffi::LoadedEngine::load_with_cfg(lib, &ffi::EngineLoadConfig {
+            glp_path: Some(p_v2.to_string_lossy().into_owned()),
+            glp_alpha: Some(9.0),
+            ..ffi::EngineLoadConfig::default()
+        }).is_err());
+
+        let _ = std::fs::remove_file(&p_v2);
+        let _ = std::fs::remove_file(&p_v3);
     }
 
     #[test]
@@ -4168,7 +4853,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
-    fn test_astra_frontend_regressions() {
+    fn test_frontend_edge_regressions() {
         // 1. Terminal EOS excluded from decoded output while completion_tokens still counts it
         let mut rendered = Vec::new();
         let mut comp = 0usize;
@@ -4236,8 +4921,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         // 4. /v1/messages/count_tokens respects thinking mode and returns 400 on encoding error
         let body_no_think = r#"{"messages":[{"role":"user","content":"Hello"}]}"#;
         let body_think = r#"{"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"Hello"}]}"#;
-        let r_no = handle_anthropic_count_tokens(fb, body_no_think);
-        let r_th = handle_anthropic_count_tokens(fb, body_think);
+        let r_no = handle_anthropic_count_tokens(fb, body_no_think, false);
+        let r_th = handle_anthropic_count_tokens(fb, body_think, false);
         assert!(r_no.starts_with("HTTP/1.1 200 OK"));
         assert!(r_th.starts_with("HTTP/1.1 200 OK"));
         let n_no: usize = parse_json(r_no.split_once("\r\n\r\n").unwrap().1)
@@ -4247,7 +4932,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(n_th > n_no, "thinking mode must increase token count ({n_th} vs {n_no})");
 
         let bad_role = r#"{"messages":[{"role":"bogus_role","content":"Hi"}]}"#;
-        let r_bad = handle_anthropic_count_tokens(fb, bad_role);
+        let r_bad = handle_anthropic_count_tokens(fb, bad_role, false);
         assert!(r_bad.starts_with("HTTP/1.1 400 Bad Request"), "r_bad={r_bad}");
 
         // 5. step_and_drain_for_req removes drained entries from global_token_queues (no stale empty Vec)
@@ -5426,7 +6111,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         );
         let enc_think = encode_messages_1214(&anth_msgs, true, 75).unwrap();
         assert!(enc_think.text.contains("First thought.\n\nSecond thought."), "enc={}", enc_think.text);
-        let count_with_think = handle_parsed_anthropic_count_tokens(default_fallback_tokenizer(), anth_think_root);
+        let count_with_think = handle_parsed_anthropic_count_tokens(default_fallback_tokenizer(), anth_think_root, false);
         assert!(count_with_think.starts_with("HTTP/1.1 200 OK"), "{count_with_think}");
         assert!(count_with_think.contains("Connection: close\r\n"), "{count_with_think}");
 
@@ -5444,7 +6129,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let tiny_eng = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &tiny_cfg).unwrap();
         let big_root = parse_json(r#"{"max_tokens":64000}"#).unwrap();
         let mut big_params = parse_chat_req_params(&big_root, 606).unwrap();
-        let _stream = submit_chat(&tiny_eng, &big_root, &mut big_params, vec![0; 20]).unwrap();
+        let _stream = submit_chat(&tiny_eng, &big_root, &mut big_params, vec![0; 20], Vec::new()).unwrap();
         assert_eq!(big_params.max_tokens, 12);
 
         // 5. reasoning_effort standard values: minimal/low->50, medium/high/xhigh->75, max->100, none->off
@@ -5508,5 +6193,407 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(models_resp.contains("Connection: close\r\n"), "{models_resp}");
         let not_found = handle_http_with_tokenizer(&tiny_eng, default_fallback_tokenizer(), "GET /nope HTTP/1.1\r\n\r\n");
         assert!(not_found.contains("Connection: close\r\n"), "{not_found}");
+    }
+
+    // Minimal valid 2x2 RGB PNG (red, green, blue, white) encoded with uncompressed zlib store block.
+    fn tiny_valid_png_base64() -> String {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+                }
+            }
+            !c
+        }
+        fn adler32(data: &[u8]) -> u32 {
+            let (mut s1, mut s2) = (1u32, 0u32);
+            for &b in data {
+                s1 = (s1 + b as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            (s2 << 16) | s1
+        }
+        fn chunk(kind: &[u8; 4], payload: &[u8], out: &mut Vec<u8>) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        // IHDR: 2x2, 8-bit RGB (color type 2)
+        let ihdr = [0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0];
+        chunk(b"IHDR", &ihdr, &mut png);
+        // Raw scanlines: filter=0 + 2 RGB pixels per row
+        let raw = [
+            0u8, 255, 0, 0, 0, 255, 0,
+            0u8, 0, 0, 255, 255, 255, 255,
+        ];
+        let mut z = vec![0x78, 0x01, 0x01]; // zlib header + final uncompressed block
+        let len = raw.len() as u16;
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(&raw);
+        z.extend_from_slice(&adler32(&raw).to_be_bytes());
+        chunk(b"IDAT", &z, &mut png);
+        chunk(b"IEND", &[], &mut png);
+
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for ch in png.chunks(3) {
+            let b0 = ch[0] as u32;
+            let b1 = if ch.len() > 1 { ch[1] as u32 } else { 0 };
+            let b2 = if ch.len() > 2 { ch[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TBL[((n >> 18) & 63) as usize] as char);
+            b64.push(TBL[((n >> 12) & 63) as usize] as char);
+            b64.push(if ch.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+            b64.push(if ch.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+        }
+        b64
+    }
+
+    #[test]
+    fn test_v07_vision_decode_grid_encoding_and_http_e2e() {
+        let png_b64 = tiny_valid_png_base64();
+        let data_url = format!("data:image/png;base64,{png_b64}");
+
+        // 1. Base64 & data: URL validation
+        let raw = vision::parse_data_image_url(&data_url).expect("valid PNG data URL");
+        assert!(raw.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert!(vision::parse_data_image_url("https://example.com/a.png").is_err());
+        assert!(vision::parse_data_image_url("file:///etc/passwd").is_err());
+        assert!(vision::parse_data_image_url("data:image/svg+xml;base64,PHN2Zz4=").is_err());
+        assert!(vision::parse_data_image_url("data:image/png,notbase64").is_err());
+        assert!(vision::decode_base64("not!valid!b64!").is_err());
+        assert!(vision::prepare_image_from_bytes(b"not an image").is_err());
+
+        // 2. Real PNG decode via stb_image.h + 1214 grid & patch packing
+        let prep = vision::prepare_image_from_bytes(&raw).expect("decode + preprocess PNG");
+        assert_eq!(prep.n_vit_h, 39);
+        assert_eq!(prep.n_vit_w, 39);
+        assert_eq!(prep.n_llm_h, 13);
+        assert_eq!(prep.n_llm_w, 13);
+        assert_eq!(prep.span_tokens, 184);
+        assert_eq!(prep.patches_f32.len(), (39 * 39) * vision::VISION_PATCH_DIM);
+        assert!(prep.patches_f32.iter().all(|&v| v.is_finite() && (-1.001..=1.001).contains(&v)));
+
+        // Grid planner aspect-ratio bounds check (exact match to image_processor.py)
+        for &(w, h) in &[(544, 544), (1920, 1080), (3840, 2160), (100, 8000), (8000, 100)] {
+            let plan = vision::plan_image_grid_1214(w, h).unwrap();
+            assert!(plan.span_tokens <= vision::VISION_MAX_IMAGE_TOKENS);
+            assert_eq!(plan.span_tokens, vision::num_image_tokens(plan.n_llm_h, plan.n_llm_w));
+        }
+
+        // 3. Anti-injection + exact span expansion: literal `<｜deepseek_image｜>` stays BPE text!
+        let tok = default_fallback_tokenizer();
+        let oai_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"temperature":0,"messages":[{{"role":"user","content":[{{"type":"text","text":"Literal {img_tok} then real image:"}},{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}}]}}"#,
+            img_tok = encoding1214::IMAGE_TOKEN,
+            data_url = data_url,
+        );
+        let root = parse_json(&oai_body).unwrap();
+        // Text-only default (vision_enabled = false) rejects image BEFORE base64 decoding!
+        let garbage_img_oai = r#"{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"not-even-base64!!!"}}]}]}"#;
+        let garbage_root = parse_json(garbage_img_oai).unwrap();
+        let disabled_err = prepare_chat_with_vision(&garbage_root, false).unwrap_err();
+        assert!(
+            disabled_err.starts_with("HTTP/1.1 400 Bad Request")
+                && disabled_err.contains("vision is disabled; start server with --vision"),
+            "expected early vision-disabled 400, got: {disabled_err}"
+        );
+
+        let (_params, encoded, mut imgs) = prepare_chat_with_vision(&root, true).unwrap();
+        assert_eq!(imgs.len(), 1);
+        let span_lens: Vec<u32> = imgs.iter().map(|i| i.span_tokens).collect();
+        let (ids, starts) = tok.encode_prompt_vl(&encoded, &span_lens).unwrap();
+        assert_eq!(starts.len(), 1);
+        imgs[0].span_start = starts[0];
+        let count_129264 = ids.iter().filter(|&&id| id == encoding1214::IMAGE_TOKEN_ID).count();
+        assert_eq!(count_129264, 184, "ONLY trusted image_url expands to 129264");
+        let st = starts[0] as usize;
+        assert!(ids[st..st + 184].iter().all(|&id| id == encoding1214::IMAGE_TOKEN_ID));
+
+        // 4. Opt-in CLI flag parsing: default OFF, --vision enables, --vision-pack implies --vision
+        let cli_default = parse_cli_with_slots(&["ds41-serve".to_string()], None).unwrap();
+        assert!(!cli_default.vision && cli_default.vision_pack.is_none());
+        let cli_vis = parse_cli_with_slots(
+            &["ds41-serve".to_string(), "--vision".to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(cli_vis.vision && cli_vis.vision_pack.is_none());
+        let cli_vpack = parse_cli_with_slots(
+            &[
+                "ds41-serve".to_string(),
+                "--vision-pack".to_string(),
+                "/tmp/v.ds41".to_string(),
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(cli_vpack.vision && cli_vpack.vision_pack.as_deref() == Some("/tmp/v.ds41"));
+
+        // 5. Text-only mock engine (default enable_vision=false) rejects OpenAI, Anthropic, and count_tokens!
+        let lib_path = default_lib_path();
+        let text_only_eng = ffi::LoadedEngine::load(lib_path, 4).expect("load default text-only mock");
+        assert!(!text_only_eng.vision_enabled());
+        assert_eq!(text_only_eng.info().capabilities & ffi::DS41_CAP_VISION_PACK_1214, 0);
+        let resp_off_oai = handle_chat_completions(&text_only_eng, tok, garbage_img_oai, &|| false);
+        assert!(
+            resp_off_oai.starts_with("HTTP/1.1 400 Bad Request")
+                && resp_off_oai.contains("vision is disabled"),
+            "{resp_off_oai}"
+        );
+        let anth_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{png_b64}"}}}},{{"type":"text","text":"Describe this."}}]}}]}}"#,
+        );
+        let resp_off_anth = handle_anthropic_messages(&text_only_eng, tok, &anth_body, &|| false);
+        assert!(
+            resp_off_anth.starts_with("HTTP/1.1 400 Bad Request")
+                && resp_off_anth.contains("vision is disabled"),
+            "{resp_off_anth}"
+        );
+        let resp_off_cnt = handle_anthropic_count_tokens(tok, &anth_body, false);
+        assert!(
+            resp_off_cnt.starts_with("HTTP/1.1 400 Bad Request")
+                && resp_off_cnt.contains("vision is disabled"),
+            "{resp_off_cnt}"
+        );
+
+        // 6. Full E2E OpenAI `/v1/chat/completions` + Anthropic `/v1/messages` + `count_tokens` with --vision ON!
+        let vis_cfg = ffi::EngineLoadConfig {
+            max_slots: 4,
+            enable_vision: true,
+            ..ffi::EngineLoadConfig::default()
+        };
+        let engine = ffi::LoadedEngine::load_with_cfg(lib_path, &vis_cfg).expect("load vision mock engine");
+        assert!(engine.vision_enabled());
+        assert_ne!(engine.info().capabilities & ffi::DS41_CAP_VISION_PACK_1214, 0);
+        let resp_oai = handle_chat_completions(&engine, tok, &oai_body, &|| false);
+        assert!(resp_oai.starts_with("HTTP/1.1 200 OK"), "OpenAI VL failed: {resp_oai}");
+
+        let resp_anth = handle_anthropic_messages(&engine, tok, &anth_body, &|| false);
+        assert!(resp_anth.starts_with("HTTP/1.1 200 OK"), "Anthropic VL failed: {resp_anth}");
+
+        let cnt_resp = handle_anthropic_count_tokens(tok, &anth_body, true);
+        assert!(cnt_resp.starts_with("HTTP/1.1 200 OK"), "{cnt_resp}");
+        let cnt_json = parse_json(cnt_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let in_toks = cnt_json.get("input_tokens").and_then(JsonVal::as_f64).unwrap() as usize;
+        assert!(in_toks > 184, "count_tokens must include expanded 184-token image span, got {in_toks}");
+
+        // 7. Narrow image E2E admission regression (8000x100 landscape AND 100x8000 portrait!)
+        for &(w, h) in &[(8000u32, 100u32), (100u32, 8000u32)] {
+            let plan = vision::plan_image_grid_1214(w, h).unwrap();
+            assert!(plan.n_vit_w > 512 || plan.n_vit_h > 512, "expected >512 ViT dim for {w}x{h}");
+            let mut prompt_ids = vec![0i32, 10];
+            let span_start = prompt_ids.len() as u32;
+            prompt_ids.extend(std::iter::repeat_n(
+                encoding1214::IMAGE_TOKEN_ID,
+                plan.span_tokens as usize,
+            ));
+            prompt_ids.push(20);
+            let dummy_patches = vec![0.0f32; (plan.n_vit_h as usize) * (plan.n_vit_w as usize) * vision::VISION_PATCH_DIM];
+            let c_img = ffi::Ds41ImageInput {
+                patches_f32: dummy_patches.as_ptr(),
+                n_vit_h: plan.n_vit_h,
+                n_vit_w: plan.n_vit_w,
+                n_llm_h: plan.n_llm_h,
+                n_llm_w: plan.n_llm_w,
+                span_start,
+                span_len: plan.span_tokens,
+            };
+            let p = ffi::Ds41ReqParams {
+                request_id: 900_000 + w as u64,
+                seed: 1,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_tokens: 1,
+                reasoning_effort: 0,
+                thinking_mode: 0,
+            };
+            let rc = engine.submit_vl(&p, &prompt_ids, &[c_img]);
+            assert_eq!(rc, ffi::DS41_OK, "narrow {w}x{h} grid must be admitted by engine");
+            assert_eq!(engine.abort_all(), ffi::DS41_OK);
+            assert_eq!(engine.metrics().active_slots, 0);
+        }
+
+        // 8. Host memory reservation RAII cap + release check (isolated atomic counter -> race-free under parallel tests)
+        let local_counter = std::sync::atomic::AtomicUsize::new(0);
+        {
+            let _r1 = vision::VisionHostGuard::try_reserve_in(&local_counter, 1024, 1500).unwrap();
+            assert_eq!(local_counter.load(Ordering::Acquire), 1024);
+            assert!(vision::VisionHostGuard::try_reserve_in(&local_counter, 1024, 1500).is_err());
+        }
+        assert_eq!(local_counter.load(Ordering::Acquire), 0);
+
+        // 9. Fail-closed HTTP 400 error cases
+        let bad_remote = r#"{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://evil.example/a.png"}}]}]}"#;
+        let resp_bad_remote = handle_chat_completions(&engine, tok, bad_remote, &|| false);
+        assert!(resp_bad_remote.starts_with("HTTP/1.1 400 Bad Request"), "{resp_bad_remote}");
+
+        let bad_sys_img = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{{"role":"system","content":[{{"type":"image_url","image_url":{{"url":"{data_url}"}}}}]}},{{"role":"user","content":"hi"}}]}}"#,
+        );
+        let resp_bad_sys = handle_chat_completions(&engine, tok, &bad_sys_img, &|| false);
+        assert!(resp_bad_sys.starts_with("HTTP/1.1 400 Bad Request"), "{resp_bad_sys}");
+
+        let bad_anth_mime = r#"{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlh"}}]}]}"#;
+        let resp_bad_anth = handle_anthropic_messages(&engine, tok, bad_anth_mime, &|| false);
+        assert!(resp_bad_anth.starts_with("HTTP/1.1 400 Bad Request"), "{resp_bad_anth}");
+    }
+
+    #[test]
+    fn test_v07_vision_jpeg_trailing_bytes_and_pil_bicubic_psnr() {
+        // 1. Valid 2x2 baseline JPEG (PIL quality=95) + benign trailing camera/EXIF bytes must
+        //    decode cleanly, while truncated/corrupt JPEG must still be rejected cleanly!
+        let valid_jpeg_2x2: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x02, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x04, 0x03,
+            0x02, 0x02, 0x02, 0x02, 0x05, 0x04, 0x04, 0x03, 0x04, 0x06, 0x05, 0x06, 0x06, 0x06,
+            0x05, 0x06, 0x06, 0x06, 0x07, 0x09, 0x08, 0x06, 0x07, 0x09, 0x07, 0x06, 0x06, 0x08,
+            0x0B, 0x08, 0x09, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x06, 0x08, 0x0B, 0x0C, 0x0B, 0x0A,
+            0x0C, 0x09, 0x0A, 0x0A, 0x0A, 0xFF, 0xDB, 0x00, 0x43, 0x01, 0x02, 0x02, 0x02, 0x02,
+            0x02, 0x02, 0x05, 0x03, 0x03, 0x05, 0x0A, 0x07, 0x06, 0x07, 0x0A, 0x0A, 0x0A, 0x0A,
+            0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A,
+            0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A,
+            0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A,
+            0x0A, 0x0A, 0x0A, 0x0A, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03,
+            0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xC4, 0x00, 0x1F, 0x00,
+            0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+            0xFF, 0xC4, 0x00, 0xB5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+            0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7D, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05,
+            0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81,
+            0x91, 0xA1, 0x08, 0x23, 0x42, 0xB1, 0xC1, 0x15, 0x52, 0xD1, 0xF0, 0x24, 0x33, 0x62,
+            0x72, 0x82, 0x09, 0x0A, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x25, 0x26, 0x27, 0x28, 0x29,
+            0x2A, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+            0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66,
+            0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x83, 0x84,
+            0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+            0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5,
+            0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA,
+            0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5,
+            0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9,
+            0xFA, 0xFF, 0xC4, 0x00, 0x1F, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0xFF, 0xC4, 0x00, 0xB5, 0x11, 0x00, 0x02, 0x01,
+            0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+            0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
+            0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xA1, 0xB1, 0xC1, 0x09, 0x23,
+            0x33, 0x52, 0xF0, 0x15, 0x62, 0x72, 0xD1, 0x0A, 0x16, 0x24, 0x34, 0xE1, 0x25, 0xF1,
+            0x17, 0x18, 0x19, 0x1A, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x35, 0x36, 0x37, 0x38, 0x39,
+            0x3A, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x53, 0x54, 0x55, 0x56, 0x57,
+            0x58, 0x59, 0x5A, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x73, 0x74, 0x75,
+            0x76, 0x77, 0x78, 0x79, 0x7A, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A,
+            0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6,
+            0xA7, 0xA8, 0xA9, 0xAA, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8, 0xB9, 0xBA, 0xC2,
+            0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8, 0xC9, 0xCA, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7,
+            0xD8, 0xD9, 0xDA, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3,
+            0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00,
+            0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0xF8, 0x6E, 0x8A, 0x28, 0xAE, 0x73, 0xFA,
+            0x50, 0xFF, 0xD9,
+        ];
+        let (w, h, rgb) = vision::decode_png_or_jpeg_rgb(valid_jpeg_2x2).expect("decode 2x2 JPEG");
+        assert_eq!((w, h, rgb.len()), (2, 2, 12));
+
+        let mut jpeg_with_trailing = valid_jpeg_2x2.to_vec();
+        jpeg_with_trailing.extend_from_slice(b"\x00\x00CAMERA_TRAILING_METADATA_12345");
+        let (tw, th, trgb) =
+            vision::decode_png_or_jpeg_rgb(&jpeg_with_trailing).expect("JPEG with benign trailing bytes");
+        assert_eq!((tw, th, trgb), (2, 2, rgb));
+
+        let truncated_jpeg = &valid_jpeg_2x2[..valid_jpeg_2x2.len() - 4];
+        assert!(vision::decode_png_or_jpeg_rgb(truncated_jpeg).is_err());
+
+        // 2. Compare Rust PIL-compatible antialiased bicubic `resize_and_pad_rgb` against Python
+        //    `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))` on a
+        //    synthetic sharp 4K (3840x2160) high-frequency text/edge pattern — require PSNR > 45 dB!
+        let src_w = 3840u32;
+        let src_h = 2160u32;
+        let mut src_rgb = vec![245u8; (src_w as usize) * (src_h as usize) * 3];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                // Sharp 1-3px vertical/horizontal bars, diagonal edges & simulated text strokes
+                let stroke = ((x / 3) % 7 == 0 && (y % 48) < 32)
+                    || ((y / 2) % 19 == 0 && (x % 64) < 40)
+                    || (((x + y) % 97) < 2);
+                if stroke {
+                    let i = ((y as usize) * (src_w as usize) + (x as usize)) * 3;
+                    src_rgb[i] = ((x * 7) & 0xFF) as u8;
+                    src_rgb[i + 1] = ((y * 11) & 0xFF) as u8;
+                    src_rgb[i + 2] = 20;
+                }
+            }
+        }
+        let plan = vision::plan_image_grid_1214(src_w, src_h).unwrap();
+        let rust_out =
+            vision::resize_and_pad_rgb(&src_rgb, src_w, src_h, plan.best_width, plan.best_height);
+        assert_eq!(
+            rust_out.len(),
+            (plan.best_width as usize) * (plan.best_height as usize) * 3
+        );
+
+        // If Python Pillow is available on the test host, run exact byte-level PSNR comparison!
+        let py_script = r#"
+import sys
+from PIL import Image, ImageOps
+sw, sh, dw, dh = map(int, sys.argv[1:5])
+raw = sys.stdin.buffer.read()
+im = Image.frombytes("RGB", (sw, sh), raw)
+out = ImageOps.pad(im, (dw, dh), method=Image.Resampling.BICUBIC, color=(127, 127, 127))
+sys.stdout.buffer.write(out.tobytes())
+"#;
+        if let Ok(mut child) = std::process::Command::new("python3")
+            .args([
+                "-c",
+                py_script,
+                &src_w.to_string(),
+                &src_h.to_string(),
+                &plan.best_width.to_string(),
+                &plan.best_height.to_string(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&src_rgb);
+            }
+            if let Ok(output) = child.wait_with_output() {
+                if output.status.success() && output.stdout.len() == rust_out.len() {
+                    let pil_out = output.stdout;
+                    let mut mse = 0.0f64;
+                    let mut max_err = 0u32;
+                    for (&a, &b) in rust_out.iter().zip(pil_out.iter()) {
+                        let d = (a as i32 - b as i32).unsigned_abs();
+                        if d > max_err {
+                            max_err = d;
+                        }
+                        mse += (d as f64) * (d as f64);
+                    }
+                    mse /= rust_out.len() as f64;
+                    let psnr = if mse == 0.0 {
+                        99.9
+                    } else {
+                        10.0 * ((255.0 * 255.0) / mse).log10()
+                    };
+                    eprintln!(
+                        "[PIL bicubic 4K parity] {}x{} -> {}x{}: PSNR={:.2} dB, max_abs_diff={}",
+                        src_w, src_h, plan.best_width, plan.best_height, psnr, max_err
+                    );
+                    assert!(
+                        psnr > 45.0,
+                        "PIL bicubic PSNR={psnr:.2} dB <= 45.0 dB (max_err={max_err})"
+                    );
+                }
+            }
+        }
     }
 }

@@ -165,7 +165,7 @@ def run_all_studies() -> Dict[str, object]:
         "verdict": "KEEP" if tree_gain >= 3.0 else "KILL",
     })
 
-    # 4b. Fable Prose 2nd-Branch SAM Fork (0 extra DSpark forward pass! Gated 1-token alt fork on low-conf steps)
+    # 4b. Prose 2nd-Branch SAM Fork (0 extra DSpark forward pass; gated 1-token alt fork on low-conf steps)
     s_sam_prose = predict_step_ms(hw, model, StepConfig(rows=7, concurrency=1, skew=0.64, draft_branches=1, sam_lookup_ms=0.06))
     sam_prose_tps = 3.25 / (s_sam_prose["total_ms"] / 1000.0)
     sam_prose_gain = (sam_prose_tps - base_prose_tps) / base_prose_tps * 100.0
@@ -179,7 +179,7 @@ def run_all_studies() -> Dict[str, object]:
         "verdict": "KEEP" if sam_prose_gain >= 3.0 else "KILL",
     })
 
-    # 5. Z2B-MXFP8 dense (Fable's compute-vs-DRAM test at GB10 2200MHz)
+    # 5. Z2B-MXFP8 dense (compute-vs-DRAM test at GB10 2200MHz)
     s_z2b = predict_step_ms(hw, model, StepConfig(rows=6, concurrency=1, skew=0.64, z2b_dense=True))
     z2b_tps = 2.95 / (s_z2b["total_ms"] / 1000.0)
     z2b_gain = (z2b_tps - base_prose_tps) / base_prose_tps * 100.0

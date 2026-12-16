@@ -27,10 +27,10 @@ inline float safe_clamp01(float v) noexcept {
 }
 
 // ============================================================================
-// BANGER #1 (Fable-reviewed): O(1) Incremental Grace-CPU Skeleton SAM
+// O(1) Incremental Grace-CPU Skeleton SAM
 //   + Prose 2nd-Branch SAM Fork (0 ms extra DSpark pass!)
 //
-// Fixes applied per Claude Fable High's review:
+// Safety invariants:
 //  1. Uses a FIXED immutable literal set (structural/syntax/DSML vocab IDs),
 //     NEVER mutable `freq_` -> index keys NEVER go stale, and updates are
 //     strictly O(1) per appended token (zero full rebuilds -> < 15 us @ 100K!).
@@ -112,7 +112,7 @@ public:
                 } else {
                     auto rm = rename_map.find(cand);
                     if (rm == rename_map.end()) {
-                        // Fable rule: stop immediately on unmapped non-literal!
+                        // Rule: stop immediately on unmapped non-literal.
                         break;
                     }
                     out.push_back(rm->second);
@@ -123,7 +123,7 @@ public:
         return out;
     }
 
-    // Fable Novelty Banger: 2nd speculative branch for prose at ZERO DSpark forward cost!
+    // 2nd speculative branch for prose at zero extra DSpark forward cost.
     // Finds the first depth `d` where DSpark confidence drops below `low_conf_thresh` and
     // asks Skeleton SAM for an alternative suffix diverging from DSpark's token at `d`.
     struct ProseBranchFork {
@@ -222,9 +222,9 @@ private:
 };
 
 // ============================================================================
-// BANGER #3 (Fable-reviewed): Mathematically Sound Certified CSA2 Pruning
+// Mathematically Sound Certified CSA2 Pruning
 //
-// Fixes applied per Claude Fable High's review:
+// Safety invariants:
 //  1. True FP32 cancellation bound using Higham's gamma_D = (D*u)/(1 - D*u)
 //     with u = 2^-24: slack = gamma_D * sum_d |q_d| * max_abs_k_d.
 //  2. `radius` and `q_norm` strictly rounded UP via std::nextafter(..., +inf).
@@ -309,7 +309,7 @@ struct Csa2SubPageCert {
         }
         double ub_ball = dot_c + static_cast<double>(q_norm_up) * static_cast<double>(radius_up);
         double ub = std::min(ub_box, ub_ball);
-        // Higham exact FP32 dot-product cancellation + gradual subnormal underflow bound (Astra P0-06):
+        // Higham exact FP32 dot-product cancellation + gradual subnormal underflow bound:
         // gamma_D = ((D+2)*u)/(1 - (D+2)*u), plus 2*(D+2)*FLT_TRUE_MIN for subnormal rounding!
         constexpr double u32 = 5.9604644775390625e-8; // 2^-24
         constexpr double flt_true_min = 1.401298464324817e-45; // 2^-149
@@ -418,7 +418,7 @@ inline std::vector<int32_t> certified_csa2_topk(
 }
 
 // ============================================================================
-// BREAKTHROUGH #4: Zero-Cost Target-Logit Token Recycling Ring
+// Zero-Cost Target-Logit Token Recycling Ring
 //
 // Every target verification step produces exact target top-k logits for ALL M
 // rows (including rejected suffix rows!). Caching (prev_tok, tok) -> top-2
@@ -480,7 +480,7 @@ private:
 };
 
 // ============================================================================
-// BREAKTHROUGH #5: Strictly-Causal CED Layer-20 Suffix Pruning (Exact T >= 0!)
+// Strictly-Causal CED Layer-20 Suffix Pruning (Exact T >= 0)
 //
 // DeepSeek-V4.1-Flash is CED 20+20: layers 0..19 emit all 4 KV sources.
 // CRITICAL PROBABILITY-THEORY INVARIANT:
@@ -514,7 +514,7 @@ inline int32_t ced_l20_strictly_causal_keep_rows(
 }
 
 // ============================================================================
-// BREAKTHROUGH #11 (from pico-dgx-ds4 stack4 + Dinkelbach):
+// Adaptive-K + Carryover Controller (Dinkelbach):
 //   15-Scalar Deterministic Confidence MLP Gate (15 -> 64 -> 5) + Dynamic 7-Draft
 //
 // Evaluates 3 scalars ALREADY produced by DSpark at each of the 5 draft depths:
@@ -577,7 +577,7 @@ struct ConfidenceMlpGate15 {
 };
 
 // ============================================================================
-// BREAKTHROUGH #12 (from pico-dgx-ds4 v2 Copy Drafts + OpenAI `prediction`):
+// Copy Drafts & OpenAI `prediction` Support:
 //   64-Row Exact Copy & Predicted-Outputs Drafter with Exponential Backoff
 //
 // Indexes 4-token n-grams over BOTH the prompt history AND optional OpenAI
@@ -703,7 +703,7 @@ private:
 };
 
 // ============================================================================
-// ROUND-3 BANGER #R3-7a: Zero-Cost DSparkMarkovHead Depth-1 Tree Fork
+// Zero-Cost DSparkMarkovHead Depth-1 Tree Fork
 //
 // Exploits 1214's ALREADY-COMPUTED `DSparkMarkovHead` (rank-256 transition head)
 // + `DSparkConfidenceHead`: when primary draft confidence p1[k] < 0.72 at an
@@ -806,7 +806,7 @@ struct MarkovConditionalTreeForker {
 };
 
 // ============================================================================
-// ROUND-3 BANGER #R3-7b: Online Per-Session N-Gram Drafter Bias (100% Lossless!)
+// Online Per-Session N-Gram Drafter Bias (100% Lossless)
 //
 // Zero-training, 0.01 ms CPU suffix table (4096 slots, 2-token context) updated
 // live from prompt & accepted tokens. Biases ONLY drafter logit scores during
@@ -879,10 +879,10 @@ private:
 };
 
 // ============================================================================
-// v0.5.0 BREAKTHROUGH #1 (adapted from kimi-fast-tp4, 100% Lossless):
+// v0.5.0 Fairness-Aware Slot Scheduler (100% Lossless):
 //   Right-Censoring Kaplan-Meier / Per-Token Hazard Acceptance Tracker
 //
-// Fixes Astra Concurrency §5.3 / Patch 2 starvation bug: when a stream receives
+// Prevents stream starvation: when a stream receives
 // a shallow allocation (k = 1 or 2) and ALL k tokens are accepted
 // (accepted == proposed), the observation is right-censored (true_run >= k).
 // Exponentially-weighted per-token hazard counts (eff_accepted, eff_rejections)
@@ -1091,7 +1091,7 @@ struct MeasuredStepCurve {
         return std::max(1e-4f, target_step_ms(M + 1) - target_step_ms(M));
     }
 
-    // Pass 15B (Astra Sweep #5.3): Measured live post-14C 3L DSpark draft latency (ms)
+    // Pass 15B: Measured live post-14C 3L DSpark draft latency (ms)
     // as a function of active batch size `B` and draft block depth `K`.
     // Reflects real 4-Spark GB10 post-14C measurements (~2.00 ms @ C1, ~5.50 ms @ C16 at K=5)
     // instead of a fixed batch-invariant 2.50 ms constant.
@@ -1130,7 +1130,7 @@ inline float draft_ms_for_batch(int B, int K = 5) noexcept {
 }
 
 // ============================================================================
-// Pass 11D (Astra Pass 10B Breakthrough A):
+// Pass 11D (Batched Tree-Verify Budget Controller):
 //   Sublinear Expert-Union Overlap Cost Model (`ExpertUnionCostModel`)
 //
 // Pure header-only math (zero side effects) modeling marginal unique MoE experts
@@ -1337,7 +1337,7 @@ struct ExpertUnionCostModel {
 };
 
 // ============================================================================
-// Pass 11D (Astra Pass 10B Breakthrough A):
+// Pass 11D (Batched Tree-Verify Budget Controller):
 //   Exact Per-Depth `E[w_j]` Survival Estimator (`BlockVerifySurvivalEstimator`)
 //
 // Tracks empirical per-depth survival `E[w_j]` for j = 1..K directly from
@@ -1518,7 +1518,7 @@ private:
 };
 
 // ============================================================================
-// FABLE #3 (Round-3): Byte-Priced Speculative Row Market (Zero-Training, 100% Lossless!)
+// Byte-Priced Speculative Row Market (Zero-Training, 100% Lossless)
 //
 // On a 384-expert MoE, every additional verify row pulls in marginal cold experts
 // `dE(M) ~ U(M+1) - U(M)` (~3.0 experts = 537 MB = +2.2 ms at C1; ~0.92 experts
@@ -2050,7 +2050,7 @@ struct BytePricedRowMarket {
     }
 
     // ========================================================================
-    // Pass 11D (Astra Pass 10B Breakthrough A):
+    // Pass 11D (Batched Tree-Verify Budget Controller):
     //   Exact `E[w_j]` Valuation + Expert-Union-Aware Marginal Pricing
     //
     // Prices candidate draft rows directly from exact per-depth survival
@@ -2384,7 +2384,7 @@ inline std::vector<int> allocate_global_c16_censored(
 }
 
 // ============================================================================
-// ASTRA 6.3 #3-1 + #A Upgrade: In-Flight Router-Driven Branch Discontinuation
+// In-Flight Router-Driven Branch Discontinuation
 //
 // Uses a 12 KiB (384 experts x uint64_t[4] = 256-row bitmask) table immediately
 // after canonical Top-6 routing at layer `l` (BEFORE loading expert weights!) to
@@ -2507,7 +2507,7 @@ static_assert(sizeof(RouterBranchDiscontinuer::exp_row_mask) == 12288,
               "RouterBranchDiscontinuer mask table must be exactly 12 KiB (384 x 256 bits)");
 
 // ============================================================================
-// v0.5.0 BREAKTHROUGH #2 (adapted from kimi-fast-tp4, 100% Lossless):
+// v0.5.0 Speculative Depth Controller (100% Lossless):
 //   Cost-Aware SpecTree Builder (`CastTreeBuilder`)
 //
 // Greedily admits up to `max_nodes` speculative tree nodes in strict
@@ -2706,7 +2706,7 @@ struct CastTreeBuilder {
 };
 
 // ============================================================================
-// v0.5.0 BREAKTHROUGH #3 (adapted from kimi-fast-tp4 Fable #5, 100% Lossless):
+// v0.5.0 Prefix-Aware Draft Matcher (100% Lossless):
 //   Clean-Prefix Pass-2 DSpark Refinement Controller
 //
 // Given Pass-1 per-depth token confidences p[0..d-1] and domain hint
@@ -2868,6 +2868,7 @@ public:
 
     struct ParkedSlot {
         int32_t slot_id = -1;
+        uint64_t namespace_id = 0ULL;
         uint64_t lru_tick = 0;
         int32_t kv_tokens = 0;
         std::vector<int32_t> tokens;
@@ -2889,6 +2890,9 @@ public:
         parked_.clear();
         lru_clock_ = 0u;
     }
+
+    void set_cache_namespace_id(uint64_t ns_id) noexcept { cache_namespace_id_ = ns_id; }
+    uint64_t cache_namespace_id() const noexcept { return cache_namespace_id_; }
 
     int32_t min_prefix_tokens() const noexcept { return min_prefix_tokens_; }
     size_t parked_count() const noexcept { return parked_.size(); }
@@ -2930,6 +2934,7 @@ public:
 
         ParkedSlot ps;
         ps.slot_id = slot_id;
+        ps.namespace_id = cache_namespace_id_;
         ps.lru_tick = ++lru_clock_;
         ps.kv_tokens = tok_sz;
         ps.tokens = std::move(tokens);
@@ -2952,6 +2957,7 @@ public:
 
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
+            if (ps.namespace_id != cache_namespace_id_) continue;
             if (ps.checkpoints.empty()) continue;
             // Quick upper-bound skip: largest checkpoint cannot beat current best
             int32_t max_possible = 0;
@@ -3025,6 +3031,7 @@ public:
 
 private:
     int32_t min_prefix_tokens_ = kDefaultMinPrefixTokens;
+    uint64_t cache_namespace_id_ = 0ULL;
     uint64_t lru_clock_ = 0u;
     std::unordered_map<int32_t, ParkedSlot> parked_;
 };
@@ -3063,7 +3070,7 @@ inline size_t prioritize_finished_step_tokens(std::vector<StepTokenT>& produced)
 }
 
 // ============================================================================
-// Pass 11D (Astra Pass 10B §6.5):
+// Pass 11D (Speculative Budget Guard):
 //   Point-Mass Stochastic SAM Block-Verify Extension (`StochasticSamExtension`)
 //
 // Exact Sun et al. Block Verification specialization for a deterministic copied

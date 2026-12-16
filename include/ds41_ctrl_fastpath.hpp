@@ -15,7 +15,7 @@
 namespace ds41::ctrl {
 
 // ============================================================================
-// Pass 16J Target 2: Control-Plane Latency Crusher
+// Pass 16J Target 2: Control-Plane Latency Optimization
 //
 // 1. Dedicated one-sided RDMA Control Channel parameters (Rail 0 RC QP):
 //    - 64 x 4096 B receive ring on each worker (256 KiB per link).

@@ -147,7 +147,7 @@ inline uint64_t startup_agreement_digest_u64(const StartupAgreement& a) noexcept
 // `DS41_W2_L2_BUDGET_MIB`, `DS41_ENGRAM_PRIO_L1`, `DS41_DRAFT_DYN`, `DS41_DRAFT_MAX`,
 // `DS41_BATCH_INVARIANT_EXACT`, `DS41_SP_WO_A2A`, `DS41_SP_MIN_M`,
 // `DS41_DECODE_RSAG_MIN_BYTES`, and `proto_rev`) so any cross-rank env or binary mismatch
-// fails closed at cluster boot (Astra Pass 7A+8B+13+14D).
+// fails closed at cluster boot (Pass 7A+8B+13+14D).
 inline uint64_t startup_runtime_config_digest_u64(
     bool shard_engram_wkv,
     bool shard_qkv,
@@ -522,6 +522,24 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
         return false;
     }
     return true;
+}
+
+inline uint64_t fold_vision_startup_agreement(
+    uint64_t binary_digest_u64,
+    bool vision_enabled,
+    bool has_bias_vl
+) noexcept {
+    uint8_t tag[6] = {
+        'V', 'I', 'S', '1',
+        static_cast<uint8_t>(vision_enabled ? 1u : 0u),
+        static_cast<uint8_t>(has_bias_vl ? 1u : 0u),
+    };
+    uint64_t h = binary_digest_u64;
+    for (size_t i = 0u; i < sizeof(tag); ++i) {
+        h ^= static_cast<uint64_t>(tag[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 } // namespace ds41

@@ -72,7 +72,7 @@ __global__ void ds41_csa2_subpage_ub_kernel(
         double ub_ball = dot_c + static_cast<double>(q_norm_up) * static_cast<double>(certs[sp].radius_up);
         double ub = fmin(ub_box, ub_ball);
         constexpr double u32 = 5.9604644775390625e-8; // 2^-24
-        constexpr double flt_true_min = 1.401298464324817e-45; // 2^-149 (Astra P0-06 subnormal bound!)
+        constexpr double flt_true_min = 1.401298464324817e-45; // 2^-149 (IEEE-754 FP32 subnormal bound)
         double du = static_cast<double>(D + 2) * u32;
         double gamma_d = du / (1.0 - du);
         double certified = ub + gamma_d * abs_d + 2.0 * static_cast<double>(D + 2) * flt_true_min;

@@ -25,12 +25,22 @@ namespace ds41::glp {
 inline constexpr uint32_t kGgufMagic = 0x46554747u; // "GGUF" LE
 inline constexpr uint32_t kGgufVersion = 3u;
 inline constexpr uint32_t kGlpMinVersion = 1u;
-inline constexpr uint32_t kGlpMaxVersion = 2u;
+inline constexpr uint32_t kGlpMaxVersion = 3u;
 inline constexpr uint32_t kGgmlTypeF32 = 0u;
 inline constexpr int kExpectedHiddenSize = ds41::kHiddenSize; // 5120
 inline constexpr int kMaxLayers = ds41::kNumLayers;           // 40
+inline constexpr int kMhcStreams = 4;                         // DeepSeek-V4.1-Flash 4-stream mHC
 inline constexpr double kUnitNormTolerance = 1e-3;
+inline constexpr float kGlpAlphaMax = 8.0f;
+inline constexpr float kGlpAlphaWarn = 4.0f;
 inline constexpr uint64_t kStockCacheNamespaceId = 0ULL;
+inline constexpr const char* kGlpHookPostLayer = "residual_stream_post_layer";
+inline constexpr const char* kGlpHookHcFoldPreEngram = "hc_fold_pre_engram";
+
+enum class GlpHookPoint : uint8_t {
+    PostLayerResidual = 0, // "residual_stream_post_layer" (GLP v1/v2/v3): per-stream rank-1 projection on all 4 mHC streams post-FFN
+    HcFoldPreEngram   = 1, // "hc_fold_pre_engram" (GLP v3): 4-stream mean-broadcast pre-Engram fold + companion Attention o_proj writer
+};
 
 struct GlpLayerDirection {
     int layer_index = -1;
@@ -44,11 +54,15 @@ struct GlpFile {
     uint32_t gguf_version = 0;
     uint32_t glp_version = 0;
     std::string mode;
+    std::string hook_point_str;
+    GlpHookPoint hook_point = GlpHookPoint::PostLayerResidual;
     std::string base_model;
     float file_alpha = 0.0f;
     float effective_alpha = 0.0f;
     std::array<uint8_t, 32> file_sha256{};
     std::string file_sha256_hex;
+    std::array<uint8_t, 32> content_sha256{};
+    std::string content_sha256_hex;
     std::array<uint8_t, 32> effective_digest{};
     std::string effective_digest_hex;
     uint64_t cache_namespace_id = kStockCacheNamespaceId;
@@ -71,12 +85,18 @@ struct SyntheticGlpSpec {
     uint32_t gguf_version = kGgufVersion;
     uint32_t glp_version = 2;
     std::string mode = "project";
+    std::string hook_point; // empty = omit in v1/v2, or explicit e.g. "residual_stream_post_layer" / "hc_fold_pre_engram"
     std::string base_model = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
     float alpha = 1.0f;
     uint32_t alignment = 32;
     bool write_hidden_size_meta = true;
     uint32_t hidden_size_meta = static_cast<uint32_t>(kExpectedHiddenSize);
     bool auto_normalize = false;
+    bool use_weightless_keys = false; // true => glp.spec_version, glp.alpha_default, direction.<L>
+    bool write_content_sha256 = false;
+    std::string content_sha256_override;
+    bool write_layer_ids = false;
+    std::string layer_ids_override;
     std::vector<std::pair<int, std::vector<float>>> layer_dirs;
 };
 
@@ -119,14 +139,36 @@ void apply_glp_row_cpu(float* row, const float* dir, int H, float alpha);
 // Applies `apply_glp_row_cpu` to rows [0, active_m); rows >= active_m are untouched.
 void apply_glp_rows_cpu(float* x, const float* dir, int active_m, int H, float alpha);
 
+// Exact IEEE-754 BF16 <-> FP32 round-to-nearest-even CPU reference helpers
+float bf16_to_f32_cpu(uint16_t b) noexcept;
+uint16_t f32_to_bf16_rn_cpu(float v) noexcept;
+
+// BF16 CPU reference rank-1 projection (matches kernels/ds41_glp.cu BF16 kernels):
+//   - alpha == 0.0f: exact 0-ULP no-op (zero memory reads/writes).
+//   - residual_stream_post_layer: per-row projection (on 4-stream mHC, call on 4*M rows).
+void apply_glp_row_bf16_cpu(uint16_t* row, const float* dir, int H, float alpha);
+void apply_glp_rows_bf16_cpu(uint16_t* x, const float* dir, int active_m, int H, float alpha);
+
+// BF16 CPU reference for GLP v3 `hc_fold_pre_engram` 4-stream mHC mean-broadcast projection:
+//   h_mean = 0.25 * sum_{s=0..3} h4[t, s, :]
+//   h4[t, s, :] <- bf16_rn(h4[t, s, :] - alpha * (h_mean . dir) * dir) for s = 0..3
+//   alpha == 0.0f: exact 0-ULP no-op.
+void apply_glp_mhc4_mean_bf16_cpu(uint16_t* h4, const float* dir, int active_tokens, int H, float alpha);
+
 } // namespace ds41::glp
 
 namespace ds41 {
 using glp::GlpFile;
+using glp::GlpHookPoint;
 using glp::GlpLayerDirection;
 using glp::SyntheticGlpSpec;
+using glp::apply_glp_mhc4_mean_bf16_cpu;
+using glp::apply_glp_row_bf16_cpu;
 using glp::apply_glp_row_cpu;
+using glp::apply_glp_rows_bf16_cpu;
 using glp::apply_glp_rows_cpu;
+using glp::bf16_to_f32_cpu;
+using glp::f32_to_bf16_rn_cpu;
 using glp::load_glp_gguf;
 using glp::write_synthetic_glp_gguf;
 } // namespace ds41

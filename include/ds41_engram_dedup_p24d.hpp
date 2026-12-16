@@ -95,7 +95,8 @@ inline void build_exact_4gram_dedup_plan(
     int env_mode,
     bool preserve_binv_cublas_boundary,
     EngramDedupPlan& out,
-    const EngramDedupConfig& cfg = EngramDedupConfig{}
+    const EngramDedupConfig& cfg = EngramDedupConfig{},
+    bool mask_vision_boundary = false
 ) noexcept {
     out.active   = false;
     out.orig_m   = proj_m;
@@ -120,12 +121,16 @@ inline void build_exact_4gram_dedup_plan(
 
         int32_t t[4] = {t0, ds41::kEngramPadTokenId, ds41::kEngramPadTokenId, ds41::kEngramPadTokenId};
         bool known = (slot >= 0 && pos >= 0);
-        if (known) {
+        if (known && (!mask_vision_boundary || t0 != ds41::kImageTokenId)) {
             for (int sh = 1; sh < 4; ++sh) {
                 if (pos < sh) {
                     t[sh] = ds41::kEngramPadTokenId;
                 } else if (g >= sh && h_slot_ids[g - sh] == slot && h_positions[g - sh] == pos - sh) {
-                    t[sh] = h_token_ids[g - sh];
+                    const int32_t prev = h_token_ids[g - sh];
+                    if (mask_vision_boundary && prev == ds41::kImageTokenId) {
+                        break; // Never cross image boundary; sh..3 remain padded!
+                    }
+                    t[sh] = prev;
                 } else {
                     // History precedes current batch (chunk continuation) or non-contiguous slot:
                     // treat as guaranteed-unique so we NEVER merge without 100% exact 4-gram proof!

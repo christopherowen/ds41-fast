@@ -25,6 +25,7 @@
 #include "ds41_dspark_int8_head.cuh"
 #include "ds41_cert_head_p17c_cuda.cuh"
 #include "ds41_glp.hpp"
+#include "kernels/ds41_glp.cu"
 #include "ds41_hfd_fastweights_cuda.cuh"
 #include "ds41_pb_cert_bv_cuda.cuh"
 #include "ds41_p20bd_l2pf_router_cuda.cuh"
@@ -1425,7 +1426,7 @@ __device__ __forceinline__ void dev_mma_m16n8k32_e4m3_e4m3(
 #endif
 }
 
-// Pass 7B: 0-ULP Exact Prefill Compute Crusher kernels (M >= 129 ONLY)
+// Pass 7B: 0-ULP Exact Prefill Compute kernels (M >= 129 ONLY)
 #include "ds41_prefill_opt.cuh"
 #include "ds41_prefill_mhc_opt.cuh"
 #include "ds41_prefill_w2_p16b.cuh"
@@ -1824,6 +1825,28 @@ __global__ void rt_embed_mhc_init_kernel(
     float v = dev_load_dense_elem(embed_w, embed_dtype, static_cast<size_t>(tid) * H + d);
     __nv_bfloat16 bv = __float2bfloat16(v);
     const size_t base = static_cast<size_t>(m) * 4 * H;
+    h4_out[base + 0 * H + d] = bv;
+    h4_out[base + 1 * H + d] = bv;
+    h4_out[base + 2 * H + d] = bv;
+    h4_out[base + 3 * H + d] = bv;
+}
+
+// v0.7 Native Vision: overwrite image-span rows in d_h4_a_ across all 4 mHC streams.
+// Never launched on text-only prompts (zero overhead, 0-ULP text-only invariance).
+__global__ void rt_vision_inject_mhc_kernel(
+    const __nv_bfloat16* __restrict__ vis_embeds, // [num_embeds, H]
+    const uint32_t* __restrict__ chunk_rows,      // [K]
+    const uint32_t* __restrict__ embed_indices,   // [K]
+    __nv_bfloat16* __restrict__ h4_out,           // [M, 4, H]
+    int K, int H
+) {
+    const int k = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (k >= K || d >= H) return;
+    const uint32_t row  = chunk_rows[k];
+    const uint32_t eidx = embed_indices[k];
+    const __nv_bfloat16 bv = vis_embeds[static_cast<size_t>(eidx) * H + d];
+    const size_t base = static_cast<size_t>(row) * 4 * H;
     h4_out[base + 0 * H + d] = bv;
     h4_out[base + 1 * H + d] = bv;
     h4_out[base + 2 * H + d] = bv;
@@ -3865,7 +3888,7 @@ __global__ __launch_bounds__(256, 2) void rt_mhc_post_update_rsqrt_premix_kernel
 
     const int warp_id = tid >> 5;
     const int lane    = tid & 31;
-    // Pass 15Q (Astra #2 P1 #5): Canonical 20-warp FP64 reduction tree matching PDL & p12 bit-for-bit!
+    // Pass 15Q: Canonical 20-warp FP64 reduction tree matching PDL & p12 bit-for-bit
     double warp_tot_h4 = 0.0;
     double warp_tot_x  = 0.0;
     for (int base_i = 0; base_i < n8; base_i += 256) {
@@ -6751,12 +6774,14 @@ __global__ void rt_engram_gate_add_kernel(
     const void* __restrict__ k_weight,
     uint32_t k_dtype, bool k_is_4stream,
     int M, int H, float eps,
-    const int32_t* __restrict__ kv_row_map = nullptr // Pass 24D: optional [M] -> row in kv_25600
+    const int32_t* __restrict__ kv_row_map = nullptr, // Pass 24D: optional [M] -> row in kv_25600
+    const uint8_t* __restrict__ row_image_mask = nullptr // v0.7 VL: 1 => gate 0 (skip Engram residual)
 ) {
     // Grid: (4 streams, M), Block: 256
     const int s = static_cast<int>(blockIdx.x);
     const int m = static_cast<int>(blockIdx.y);
     if (m >= M || s >= kHcMult) return;
+    if (row_image_mask != nullptr && row_image_mask[m] != 0u) return;
     const int tid = static_cast<int>(threadIdx.x);
     const int kv_m = (kv_row_map != nullptr) ? __ldg(kv_row_map + m) : m;
 
@@ -8981,11 +9006,22 @@ __global__ void rt_router_topk6_canonical_kernel(
     float* __restrict__ out_weights,      // [M, 6]
     int M,
     uint8_t* __restrict__ out_moe_ag_packed = nullptr, // optional [M, ag_row_bytes] -> writes 48B tail at +5280
-    int ag_row_bytes = kSpMoeAgRowBytes
+    int ag_row_bytes = kSpMoeAgRowBytes,
+    const void* __restrict__ gate_bias_vl = nullptr,   // optional [384] VL bias (1214 native VL)
+    uint32_t bias_vl_dtype = 0u,
+    const uint8_t* __restrict__ row_image_mask = nullptr, // optional full-chunk [M_orig] mask
+    int row_mask_base = 0,
+    int row_mask_stride = 1
 ) {
     const int m = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 32 lanes, 12 experts/lane = 384
     if (m >= M) return;
+
+    const bool use_vl_bias =
+        (gate_bias_vl != nullptr && row_image_mask != nullptr &&
+         row_image_mask[row_mask_base + m * row_mask_stride] != 0u);
+    const void* __restrict__ eff_bias = use_vl_bias ? gate_bias_vl : gate_bias;
+    const uint32_t eff_bias_dtype = use_vl_bias ? bias_vl_dtype : bias_dtype;
 
     const float* rs = raw_scores + static_cast<size_t>(m) * kNumRoutedExperts;
     float r_reg[12];
@@ -8995,7 +9031,7 @@ __global__ void rt_router_topk6_canonical_kernel(
         const int e = t * 32 + lane;
         const float r = rs[e];
         r_reg[t] = r;
-        b_reg[t] = r + dev_load_dense_elem(gate_bias, bias_dtype, e);
+        b_reg[t] = r + dev_load_dense_elem(eff_bias, eff_bias_dtype, e);
     }
 
     uint32_t used_mask = 0u;
@@ -16309,7 +16345,7 @@ __global__ void rt_kv_restore_carry_kernel(
     }
 
     const int target_even = new_len - 1;
-    // Astra #3 P0-03: CTA-uniform early exit + sync before publishing carry_pos
+    // CTA-uniform early exit + sync before publishing carry_pos
     // so warp 0 cannot publish target_even before warps 1..7 finish restoring vectors!
     __shared__ int sm_skip;
     if (tid == 0) sm_skip = (carry_pos[cp_idx] == target_even) ? 1 : 0;
@@ -16946,7 +16982,7 @@ __global__ void rt_scale_f32_inplace_kernel(float* __restrict__ data, size_t n, 
     }
 }
 
-// Pass 15G (Astra P1-4): Device-staged proposal scale kernels (0 extra CUDA graph variants!)
+// Pass 15G: Device-staged proposal scale kernels (0 extra CUDA graph variants)
 __global__ void rt_scale_f32_inplace_devscale_kernel(
     float* __restrict__ data,
     size_t n,
@@ -18112,10 +18148,12 @@ bool Ds41ModelWeights::bind_dense(
         if (err_out) *err_out = "Null data pointer for tensor: " + name;
         return false;
     }
-    out.data  = ptr;
-    out.dtype = e->dtype;
-    out.rows  = (e->ndim >= 1) ? static_cast<int>(e->shape[0]) : 1;
-    out.cols  = (e->ndim >= 2) ? static_cast<int>(e->shape[1]) : 1;
+    out.data   = ptr;
+    out.dtype  = e->dtype;
+    out.rows   = (e->ndim >= 1) ? static_cast<int>(e->shape[0]) : 1;
+    out.cols   = (e->ndim >= 2) ? static_cast<int>(e->shape[1]) : 1;
+    out.nbytes = e->data_nbytes;
+    out.ndim   = e->ndim;
     return true;
 }
 
@@ -18552,6 +18590,7 @@ bool Ds41ModelWeights::bind_from_pack(
         const std::string fp = p + "ffn.";
         if (!bind_dense(loader, fp + "gate.weight", lw.ffn_gate_weight, true, err_out) ||
             !bind_dense(loader, fp + "gate.bias", lw.ffn_gate_bias, true, err_out) ||
+            !bind_dense(loader, fp + "gate.bias_vl", lw.ffn_gate_bias_vl, false, err_out) ||
             !decode_or_bind_fp8(loader, fp + "shared_experts.w1.weight", fp + "shared_experts.w1.scale",
                                 lw.shared_w1, true, err_out) ||
             !decode_or_bind_fp8(loader, fp + "shared_experts.w3.weight", fp + "shared_experts.w3.scale",
@@ -20126,7 +20165,7 @@ bool Ds41Tp4Runtime::init(
     // Pass 9C: Pre-warm cuBLASLt handle, SFB swizzle cache, and heuristics once at boot
     // (eliminates the +890-1,000 ms cold first-prefill stall!).
     prewarm_prefill_cublaslt();
-    // Pass 41F / Fable audit fix: pre-build inline W2 scale tables once at boot (strictly
+    // Pass 41F: pre-build inline W2 scale tables once at boot (strictly
     // outside CUDA Graph capture so M=7 graph capture never hits cudaMalloc!).
     if (ds41::decode_moe_lpt::inline_w2_enabled()) {
         for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
@@ -20879,6 +20918,10 @@ void Ds41Tp4Runtime::destroy() {
     tp4_idx_max_m_ = 0;
     freep(d_cand_blocks_); freep(d_cand_count_);
     freep(d_router_raw_); freep(d_router_eids_); freep(d_tetris_eids_); freep(d_router_rw_);
+    freep(d_vis_chunk_rows_); freep(d_vis_embed_idx_); freep(d_vis_row_mask_);
+    vis_buf_cap_ = 0;
+    vis_chunk_active_ = false;
+    pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
     freep(d_cert_router_surv_mask_);
     freep(d_cert_router_cand_eids_); freep(d_cert_router_cand_cnt_); freep(d_cert_router_arrive_);
     freep(d_active_exp_); freep(d_expert_offs_); freep(d_expert_mid_); freep(d_expert_rows_);
@@ -21183,9 +21226,90 @@ void Ds41Tp4Runtime::destroy() {
     destroy_ev(ev_hfd_bv_ready_);
     destroy_ev(ev_hfd_upd_done_);
     destroy_pb_cert_head();
+    clear_glp();
     if (s_aux_)  { cudaStreamDestroy(s_aux_);  s_aux_ = nullptr; }
     if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     initialized_ = false;
+}
+
+void Ds41Tp4Runtime::clear_glp() noexcept {
+    if (d_glp_dirs_) {
+        (void)cudaFree(d_glp_dirs_);
+        d_glp_dirs_ = nullptr;
+    }
+    glp_enabled_ = false;
+    glp_alpha_ = 0.0f;
+    glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
+    glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;
+    glp_steered_count_ = 0;
+    glp_layer_mask_.fill(0u);
+    glp_device_bytes_ = 0u;
+    invalidate_decode_graphs();
+}
+
+bool Ds41Tp4Runtime::set_glp(const ds41::GlpFile& glp, std::string* err_out) {
+    clear_glp();
+    if (!glp.enabled) {
+        return true;
+    }
+    if (!std::isfinite(glp.effective_alpha) ||
+        glp.effective_alpha < 0.0f ||
+        glp.effective_alpha > ds41::glp::kGlpAlphaMax) {
+        if (err_out) *err_out = "GLP effective_alpha must be finite and in [0.0, 8.0]";
+        return false;
+    }
+
+    std::array<uint8_t, kNumLayers> mask{};
+    int count = 0;
+    for (const auto& entry : glp.layers) {
+        if (entry.layer_index < 0 || entry.layer_index >= kNumLayers) {
+            if (err_out) *err_out = "GLP layer_index out of [0..39]";
+            return false;
+        }
+        if (static_cast<int>(entry.direction.size()) != kHiddenSize) {
+            if (err_out) *err_out = "GLP direction length mismatch (expected 5120)";
+            return false;
+        }
+        mask[entry.layer_index] = 1u;
+        ++count;
+    }
+
+    glp_enabled_ = true;
+    glp_alpha_ = (glp.effective_alpha == 0.0f) ? 0.0f : glp.effective_alpha;
+    glp_hook_point_ = glp.hook_point;
+    glp_cache_namespace_id_ = glp.cache_namespace_id;
+    glp_layer_mask_ = mask;
+    glp_steered_count_ = count;
+
+    // Bit-exact 0-ULP no-op when alpha == 0.0f or 0 steered layers -> ZERO extra VRAM!
+    if (glp_alpha_ == 0.0f || glp_steered_count_ == 0) {
+        return true;
+    }
+
+    const size_t total_floats = static_cast<size_t>(kNumLayers) * static_cast<size_t>(kHiddenSize);
+    const size_t total_bytes = total_floats * sizeof(float);
+    std::vector<float> host_table(total_floats, 0.0f);
+    for (const auto& entry : glp.layers) {
+        std::memcpy(
+            host_table.data() + static_cast<size_t>(entry.layer_index) * static_cast<size_t>(kHiddenSize),
+            entry.direction.data(),
+            static_cast<size_t>(kHiddenSize) * sizeof(float));
+    }
+
+    float* d_buf = nullptr;
+    if (!check_cuda(cudaMalloc(&d_buf, total_bytes), "cudaMalloc d_glp_dirs_", err_out)) {
+        clear_glp();
+        return false;
+    }
+    if (!check_cuda(cudaMemcpy(d_buf, host_table.data(), total_bytes, cudaMemcpyHostToDevice),
+                    "cudaMemcpy d_glp_dirs_", err_out)) {
+        (void)cudaFree(d_buf);
+        clear_glp();
+        return false;
+    }
+    d_glp_dirs_ = d_buf;
+    glp_device_bytes_ = total_bytes;
+    return true;
 }
 
 void Ds41Tp4Runtime::invalidate_decode_graphs() noexcept {
@@ -22196,7 +22320,9 @@ bool Ds41Tp4Runtime::run_engram_layer(
                 h_slot_ids, h_token_ids, h_positions, M,
                 m0 + plan.proj_row_off, plan.proj_m,
                 ds41::engram_dedup_p24d::env_engram_dedup_p24d_mode(),
-                preserve_binv_cublas, dedup);
+                preserve_binv_cublas, dedup,
+                ds41::engram_dedup_p24d::EngramDedupConfig{},
+                vision_enabled_);
         }
 
         if (dedup.active) {
@@ -22215,13 +22341,17 @@ bool Ds41Tp4Runtime::run_engram_layer(
                     lw.engram.wkv, dedup.unique_m, sp_active, err_out, d_engram_dedup_src_)) {
                 return false;
             }
+            // Note: plan.run_lo is already the global batch row index in [0, M) (includes m0).
+            const uint8_t* engram_vis_mask =
+                (vis_chunk_active_ && d_vis_row_mask_ != nullptr) ? (d_vis_row_mask_ + plan.run_lo) : nullptr;
             rt_engram_gate_add_kernel<<<dim3(kHcMult, plan.run_mc), 256, 0, stream_>>>(
                 d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
                 d_engram_kv_,
                 lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
                 lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
                 plan.run_mc, kHiddenSize, kRmsNormEps,
-                d_engram_dedup_map_ + plan.kv_gate_off);
+                d_engram_dedup_map_ + plan.kv_gate_off,
+                engram_vis_mask);
         } else {
             if (!run_engram_wkv_proj(
                     d_engram_rows_ + static_cast<size_t>(plan.proj_row_off) * kEngramFlatDim,
@@ -22229,12 +22359,16 @@ bool Ds41Tp4Runtime::run_engram_layer(
                 return false;
             }
 
+            const uint8_t* engram_vis_mask =
+                (vis_chunk_active_ && d_vis_row_mask_ != nullptr) ? (d_vis_row_mask_ + plan.run_lo) : nullptr;
             rt_engram_gate_add_kernel<<<dim3(kHcMult, plan.run_mc), 256, 0, stream_>>>(
                 d_h4 + static_cast<size_t>(plan.run_lo) * kHcMult * kHiddenSize,
                 d_engram_kv_ + static_cast<size_t>(plan.kv_gate_off) * kEngramKvOutDim,
                 lw.engram.q_weight.data, lw.engram.q_weight.dtype, q_is_4,
                 lw.engram.k_weight.data, lw.engram.k_weight.dtype, k_is_4,
-                plan.run_mc, kHiddenSize, kRmsNormEps);
+                plan.run_mc, kHiddenSize, kRmsNormEps,
+                nullptr,
+                engram_vis_mask);
         }
     }
     return check_cuda(cudaGetLastError(), "run_engram_layer", err_out);
@@ -23606,7 +23740,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 rt_csa2_indexer_fast_small_ctx_kernel<<<M, 256, 0, stream_>>>(
                     d_positions_, d_comp_topk_, d_comp_topk_n_, d_cand_count_, M, layer_id, ratio);
             } else if (!sp_active && M_q > 0 && env_decode_short_idx_skip() && max_c_len_q <= kIndexTopK) {
-                // Pass 12B (Astra A5): 0-ULP exact short-context indexer skip in ordinary decode/prefill
+                // Pass 12B: 0-ULP exact short-context indexer skip in ordinary decode/prefill
                 // when every query row has c_len <= 512 (skips idx_wq_b, RoPE, FP4 quant, idx_weights_proj!).
                 rt_csa2_indexer_fast_small_ctx_kernel<<<M_q, 256, 0, stream_>>>(
                     d_pos_q, d_topk_q, d_topk_n_q, d_cand_cnt_q, M_q, layer_id, ratio);
@@ -24091,7 +24225,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (is_full_scan_layer) {
                         if (is_prefill_idx && all_same_slot_q && !kv_cap_prechecked_) {
                             // Prefill MXFP4 Indexer (<=64K Q4-256T, 64K..128K Chunked Radix, >128K Q1x8, + TP4 4-way!)
-                            // Pass 15Q (Astra #2 P0 #2): Exclude graph-prestaged execution (`!kv_cap_prechecked_`)
+                            // Pass 15Q: Exclude graph-prestaged execution (`!kv_cap_prechecked_`)
                             // from TP4 prefill indexer collectives, matching `use_tp4_dec_idx`, so CUDA Graph
                             // replay can never desynchronize TP4 collective schedules across ranks!
                             const bool use_tp4_prefill_idx =
@@ -24623,6 +24757,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     if (op_prof_) prof_end(op_prof_->attn_flash_ms);
 
     // 6. Grouped LoRA output projection: wo_a (3D-batched Blackwell MXFP8 MMA!) -> wo_b (MMA!) -> TP4 AllReduce / A2A
+    const bool require_fp32 = glp_hc_fold_layer_active(layer_id);
     bool sp_wo_a2a_done = false;
     bool wh_wob_armed = false;
     bool wh_wob_armed_high_m = false;
@@ -24773,7 +24908,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     (M_q >= 1) &&
                     (static_cast<size_t>(M_q) * ds41::comm::kRingWormholeHiddenSize <= comm_.graph_max_allreduce_elems) &&
                     ((!wh_wob_high_m && env_wormhole_low_m()) ||
-                     (wh_wob_high_m && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::comm::kRingWormholeHighMMaxM));
+                     (wh_wob_high_m && !require_fp32 && comm_.wormhole_high_m_rsag_enabled && M_q <= ds41::comm::kRingWormholeHighMMaxM));
                 ds41::wormhole::WormholeEpilogueSink wh_wob_sink{};
                 if (use_wormhole_wob) {
                     if (!comm_.wormhole_begin_op(M_q, wh_wob_high_m, /*use_pdl=*/false, stream_)) {
@@ -24799,7 +24934,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                            (d_wormhole_wave_sync_ != nullptr) && (M_q >= 1 && M_q <= 32)) {
                     uint32_t dmr_op = 0u, dmr_flags = 0u;
                     if (comm_.direct_mr_select_op(
-                            static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/true, dmr_op, dmr_flags)) {
+                            static_cast<size_t>(M_q) * kHiddenSize, /*bf16_ag_exact=*/!require_fp32, dmr_op, dmr_flags)) {
                         direct_mr_wob_armed = true;
                         direct_mr_wob_use_rsag =
                             (dmr_op == static_cast<uint32_t>(ds41::comm::GpuDirectRingOp::RS_F32_AG_BF16_2ROUND));
@@ -25001,10 +25136,11 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         return true;
     }
     if (skip_allreduce) return true;
-    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact!
+    // Consumer (`rt_mhc_post_update*`) immediately rounds `d_attn_out` via `__floats2bfloat162_rn` -> 0-ULP BF16-AG exact
+    // (unless GLP `hc_fold_pre_engram` companion o_proj hook consumes `d_attn_out` before post-update -> require_fp32!).
     ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ar_guard(
         &comm_.set_next_ar_overlap_fn, ar_overlap_fn ? *ar_overlap_fn : nullptr);
-    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out, /*bf16_ag_exact=*/true);
+    return run_allreduce_f32(d_attn_out, static_cast<size_t>(M_q) * kHiddenSize, err_out, /*bf16_ag_exact=*/!require_fp32);
 }
 
 bool Ds41Tp4Runtime::run_w2_direct_mr_cdfp16_bands(
@@ -25493,10 +25629,16 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         return true;
     };
 
+    // v0.7 Native Vision: compute vl_bias_active BEFORE fused shared+router eligibility so
+    // neither RIDES nor BINV co-scheduled routers silently bypass `bias_vl`!
+    const bool vl_bias_active =
+        vis_chunk_active_ && (d_vis_row_mask_ != nullptr) && lw.ffn_gate_bias_vl.valid();
+
     // Pass 15S RIDES: Co-schedule shared_w1w3 (144C) + router_gemv (96C) = 240 CTAs (5.00x48 SMs!)
     // in ONE PDL grid on stream_ for M = 1..6 (0 register spill: -0.240 ms @ M=1, -0.149 ms @ M=6!),
     // then overlap shared_w2 (Z2B ODD_P) on s_aux_ with MoE W1W3! (M = 7..16 uses s_aux_ + RIDES96C.)
     const bool use_rides_sh_router =
+        !vl_bias_active &&
         ds41::decode_fused::decode_rides_enabled() && env_decode_fused() &&
         (env_batch_invariant_exact() == 0) && !sp_active && !force_prefill_kernels &&
         wide_sh && run_shared && can_fuse_sh_dec_outer && (M >= 1 && M <= 6) &&
@@ -25510,6 +25652,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // in ONE PDL grid on stream_ for M = 1..16 (0-ULP bit-identical to M=1 BINV=1!),
     // then overlap shared_w2 on s_aux_ with router CSR and any standalone W1W3.
     const bool use_binv_cosched_sh_router =
+        !vl_bias_active &&
         ds41::decode_fused::binv_cosched_router_shared_enabled() && env_decode_fused() &&
         env_tc_decode_gemv() && (env_batch_invariant_exact() > 0) &&
         !sp_active && !force_prefill_kernels &&
@@ -25576,17 +25719,20 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         : 0;
 
     const bool can_rides_router =
+        !vl_bias_active &&
         ds41::decode_fused::decode_rides_enabled() && env_decode_fused() &&
         (env_batch_invariant_exact() == 0) &&
         (!sp_active) && (!force_prefill_kernels) && (M >= 1 && M <= 16) && (csr_tile_m == 0) &&
         (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u);
     const bool can_fuse_router_all =
+        !vl_bias_active &&
         (env_batch_invariant_exact() == 0) &&
         (!sp_active) && (!force_prefill_kernels) && (M >= 1 && M <= 8) && (csr_tile_m == 0) &&
         (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u);
     const bool cert_router_eligible =
+        !vl_bias_active &&
         ds41::p20bd::env_cert_int8_router() &&
         !sp_active && !force_prefill_kernels && (csr_tile_m == 0) &&
         (M >= 1 && M <= ds41::p20bd::env_cert_int8_router_max_m()) &&
@@ -25767,12 +25913,12 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     M_router, kNumRoutedExperts, H);
             }
         }
-        if (!sp_active && csr_tile_m == 0 && env_decode_fused() &&
+        if (!vl_bias_active && !sp_active && csr_tile_m == 0 && env_decode_fused() &&
             (M <= 16 || (!force_prefill_kernels && M <= 128 && env_batch_invariant_exact() > 0))) {
             // Pass 15M: Wire Pass 15I PDL TopK-6 + CSR kernel (M <= 16, preloads gate_bias before pdl_wait
             // and wakes downstream Decode MoE W1W3 via pdl_launch_dependents, 0-ULP bit-exact!)
             launch_topk_csr();
-        } else if (!sp_active && M <= 128) {
+        } else if (!vl_bias_active && !sp_active && M <= 128) {
             rt_router_topk6_pack_csr_fused_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype, M,
                 d_router_eids_, d_router_rw_,
@@ -25790,9 +25936,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             uint8_t* const sp_packed_q   = sp_packed_moe_ag_ok ? (sp_packed_all + static_cast<size_t>(R) * moe_q_bytes) : nullptr;
             const bool use_direct_ag_tail = sp_packed_moe_ag_ok && direct_moe_ag_ready;
             if (M_router > 0) {
+                const ds41::vision::VisionRouterMaskMap vl_map = vl_bias_active
+                    ? ds41::vision::compute_vision_router_mask_map(
+                          sp_active, sp_cyclic4, c4_trim_off, activation_row, static_cast<int>(sp_ro), R)
+                    : ds41::vision::VisionRouterMaskMap{};
                 rt_router_topk6_canonical_kernel<<<M_router, 32, 0, stream_>>>(
                     d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype,
-                    eids_dst, rw_dst, M_router, use_direct_ag_tail ? sp_packed_q : nullptr);
+                    eids_dst, rw_dst, M_router, use_direct_ag_tail ? sp_packed_q : nullptr,
+                    kSpMoeAgRowBytes,
+                    vl_bias_active ? lw.ffn_gate_bias_vl.data : nullptr,
+                    vl_bias_active ? lw.ffn_gate_bias_vl.dtype : 0u,
+                    vl_bias_active ? d_vis_row_mask_ : nullptr,
+                    vl_map.base,
+                    vl_map.stride);
             }
             if (sp_active) {
                 if (sp_packed_moe_ag_ok) {
@@ -26935,7 +27091,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     prof_start();
     const int max_active = std::min(M * kTopK, kNumRoutedExperts);
     if (use_p13c_decode_moe) {
-        // Pass 13C/14D/15J: 0-ULP Batch-Invariant MoE Crusher across M=1..640 (CUDA Graph safe for M<=96!):
+        // Pass 13C/14D/15J: 0-ULP Batch-Invariant MoE across M=1..640 (CUDA Graph safe for M<=96):
         //   - launch_decode_w1w3_p13c (k16seq for M=1; k32pp 512B burst for M=2..640)
         //   - launch_decode_w2_fused_combine_p13c (in-place ticket-ordered canonical combine directly into d_moe_out)
         if (!sp_active && !force_prefill_kernels && M >= 2 && M <= 4 && env_gate_sep()) {
@@ -27348,9 +27504,14 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     bool force_prefill_kernels,
     bool sp_cyclic4,
     int c4_trim_off,
-    bool last_moe_only, uint64_t* moe_stamps, bool short_prompt_lpt
+    bool last_moe_only, uint64_t* moe_stamps, bool short_prompt_lpt,
+    bool glp_pre_applied
 ) {
     if (next_attn_carry_out) next_attn_carry_out->reset();
+    // Structural guarantee: never fuse past an active post-layer GLP hook!
+    if (glp_post_layer_active(layer_id)) {
+        next_lw_for_fusion = nullptr;
+    }
     if (!weights_->has_layer(layer_id)) {
         if (err_out) *err_out = "Layer not bound: " + std::to_string(layer_id);
         return false;
@@ -27402,6 +27563,19 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     uint8_t*       sc_sp     = d_act_scale_ + sp_ro * (H / 32);
     __nv_bfloat16* d_h4_q    = d_h4 + static_cast<size_t>(delta_q) * kHcMult * H;
     float*         d_pm_q    = d_pre_mix + static_cast<size_t>(delta_q) * kHcMult;
+
+    // 0a. Opt-in Weightless GLP v3 (`hc_fold_pre_engram`, pre-Engram 4-stream mean-broadcast fold site)
+    if (glp_hc_fold_layer_active(layer_id) && !glp_pre_applied) {
+        attn_carry.reset();
+        if (M_mhc > 0) {
+            if (!check_cuda(
+                    ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
+                        h4_a_sp, glp_layer_dir(layer_id), M_mhc, H, glp_alpha_, stream_),
+                    "glp_hc_fold_pre_engram", err_out)) {
+                return false;
+            }
+        }
+    }
 
     // 0. Engram conditional memory injection BEFORE attention on layers 1 & 14
     if (is_engram_layer(layer_id)) {
@@ -27801,7 +27975,8 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         (!force_prefill_kernels) && (M_q == M) && (M <= 128 || binv_mhc_smallm) && !sp_active && (lw.hc_ffn_fn.dtype == ds41::pack::DTYPE_F32) &&
         (lw.ffn_norm.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0);
     const bool want_pdl_attn_to_ffn =
-        can_fuse_smallm_attn_to_ffn && (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
+        can_fuse_smallm_attn_to_ffn && !glp_hc_fold_layer_active(layer_id) &&
+        (M_q > 0) && ds41::pdl_epilogue::fused_epilogue_enabled_for_m(M) &&
         (H == kHiddenSize) && (weights_->world_size() == kWorldSize) &&
         env_pdl_fused_epilogue() && (d_pdl_epilogue_scratch_ != nullptr) &&
         static_cast<bool>(comm_.allreduce_f32_fused_mhc_epilogue);
@@ -27822,6 +27997,27 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     }
     if (M_q == 0) {
         return check_cuda(cudaGetLastError(), "forward_single_layer_kv_only", err_out);
+    }
+
+    // 1b. Opt-in Weightless GLP v3 (`hc_fold_pre_engram` companion Attention `o_proj`/`wo_b` writer hook)
+    if (glp_hc_fold_layer_active(layer_id)) {
+        if (sp_active) {
+            if (M_mhc_q > 0) {
+                if (!check_cuda(
+                        ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                            d_sub_out_bf16_, glp_layer_dir(layer_id), M_mhc_q, H, glp_alpha_, stream_),
+                        "glp_hc_fold_oproj_sp", err_out)) {
+                    return false;
+                }
+            }
+        } else if (M_q > 0) {
+            if (!check_cuda(
+                    ds41::cuda::launch_ds41_glp_project_rows_f32_bf16canon(
+                        d_sub_out_, glp_layer_dir(layer_id), M_q, H, glp_alpha_, stream_),
+                    "glp_hc_fold_oproj", err_out)) {
+                return false;
+            }
+        }
     }
 
     if (!want_pdl_attn_to_ffn) stamp_decode(p36a::offset(layer_id, p36a::FfnMhc));
@@ -28523,6 +28719,28 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
             rt_mhc_post_update_kernel<false><<<dim3((H / 8 + 255) / 256, moe_rows), 256, 0, stream_>>>(
                 d_h4_b_ + moe_first * H4, d_sub_out_, d_hc_post_ + moe_first * kHcMult,
                 d_hc_comb_ + moe_first * 16, d_h4_q + moe_first * H4, moe_rows, H);
+        }
+    }
+
+    // 4. Opt-in Weightless GLP (`residual_stream_post_layer`): rank-1 projection across all 4 mHC streams
+    if (glp_post_layer_active(layer_id)) {
+        if (sp_active) {
+            if (M_mhc_q > 0) {
+                if (!check_cuda(
+                        ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                            h4_a_sp_q, glp_layer_dir(layer_id), M_mhc_q * kHcMult, H, glp_alpha_, stream_),
+                        "glp_post_layer_sp", err_out)) {
+                    return false;
+                }
+            }
+        } else if (moe_rows > 0) {
+            if (!check_cuda(
+                    ds41::cuda::launch_ds41_glp_project_rows_bf16(
+                        d_h4_q + static_cast<size_t>(moe_first) * H4,
+                        glp_layer_dir(layer_id), moe_rows * kHcMult, H, glp_alpha_, stream_),
+                    "glp_post_layer", err_out)) {
+                return false;
+            }
         }
     }
     if (op_prof_) {
@@ -32681,8 +32899,11 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                     M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize);
             }
         }
+        const bool glp_breaks_fusion =
+            glp_post_layer_active(L) ||
+            (L + 1 < seg_end && glp_hc_fold_layer_active(L + 1));
         const LayerWeights* next_lw =
-            (L + 1 < seg_end && weights_->has_layer(L + 1) && !is_engram_layer(L + 1))
+            (!glp_breaks_fusion && L + 1 < seg_end && weights_->has_layer(L + 1) && !is_engram_layer(L + 1))
                 ? &weights_->layer(L + 1)
                 : nullptr;
         ds41::mhc_behind_ar::MhcLayerCarryState next_carry{};
@@ -32836,6 +33057,29 @@ bool Ds41Tp4Runtime::forward_tokens(
     }
     pb_cert_zhat_active_ = false;
     pb_cert_zhat_M_ = 0;
+
+    // v0.7 Native Vision: zero-overhead fast path when --vision is OFF!
+    ds41::vision::VisionInjectDesc active_vis{};
+    ds41::vision::ChunkVisionPlan vis_plan{};
+    struct VisionChunkScopeGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        ~VisionChunkScopeGuard() noexcept {
+            if (rt) rt->vis_chunk_active_ = false;
+        }
+    };
+    VisionChunkScopeGuard vis_scope_guard{nullptr};
+    if (vision_enabled_) {
+        active_vis = pending_vision_inject_;
+        pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
+        if (active_vis.num_embeds > 0u) {
+            if (!ds41::vision::plan_chunk_vision_injection(
+                    token_ids, positions, M, active_vis, /*require_device_ptr=*/true, vis_plan, err_out)) {
+                return false;
+            }
+            vis_chunk_active_ = !vis_plan.empty();
+            vis_scope_guard.rt = this;
+        }
+    }
     for (int m = 0; m < M; ++m) {
         if (slot_ids[m] < 0 || slot_ids[m] >= cfg_.max_slots || positions[m] < 0 || positions[m] >= cfg_.max_model_len) {
             if (err_out) *err_out = "Out-of-range slot_id or position in forward_tokens";
@@ -32907,7 +33151,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
     gin.hidden_size           = static_cast<size_t>(kHiddenSize);
     gin.profile_step          = (op_prof_ != nullptr);
-    gin.has_custom_init_state = (d_init_streams4 != nullptr);
+    gin.has_custom_init_state = (d_init_streams4 != nullptr) || vis_chunk_active_;
     gin.run_embed             = cfg_.run_embed;
     const bool want_keep_full_logits = (out != nullptr && out->keep_full_logits);
     const bool keep_full_logits_graph_ok = want_keep_full_logits && (M <= logits_buf_rows_);
@@ -33922,10 +34166,11 @@ bool Ds41Tp4Runtime::forward_tokens(
             : std::min(cfg_.end_layer, (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
                                            ? dspark_tap_layers_[0]
                                            : cfg_.end_layer);
-        bool pp_layers_ok = (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch) &&
+        bool pp_layers_ok = !vis_chunk_active_ &&
+                            (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch) &&
                             pp_sel.split.valid && (pp_end_layer > cfg_.start_layer);
         for (int L = cfg_.start_layer; pp_layers_ok && L < pp_end_layer; ++L) {
-            if (!weights_->has_layer(L)) { pp_layers_ok = false; break; }
+            if (!weights_->has_layer(L) || glp_layer_active(L)) { pp_layers_ok = false; break; }
             const LayerWeights& lw = weights_->layer(L);
             if (lw.wo_b.cols != 8192 || lw.experts.inter_per_rank != 576 ||
                 lw.hc_attn_fn.dtype != ds41::pack::DTYPE_F32 ||
@@ -33935,6 +34180,9 @@ bool Ds41Tp4Runtime::forward_tokens(
                 (!mhc_onthefly_fp32_ && (d_hc_attn_hilo_[L] == nullptr || d_hc_ffn_hilo_[L] == nullptr))) {
                 pp_layers_ok = false;
             }
+        }
+        if (ced_active && pp_end_layer == 20 && glp_hc_fold_layer_active(20)) {
+            pp_layers_ok = false;
         }
         if (pp_layers_ok) {
             const bool local_alloc_ok = ensure_pingpong_scratch(
@@ -34090,6 +34338,36 @@ bool Ds41Tp4Runtime::forward_tokens(
         rt_embed_mhc_init_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
             d_token_ids_, ew.data, ew.dtype, d_h4_a_, d_pre_mix_a_, M, kHiddenSize, ew.rows,
             d_comp_topk_n_, d_cand_count_);
+        if (vis_chunk_active_) {
+            const int K_vis = static_cast<int>(vis_plan.chunk_rows.size());
+            if (vis_buf_cap_ < M) {
+                if (d_vis_chunk_rows_) { cudaFree(d_vis_chunk_rows_); d_vis_chunk_rows_ = nullptr; }
+                if (d_vis_embed_idx_)  { cudaFree(d_vis_embed_idx_);  d_vis_embed_idx_  = nullptr; }
+                if (d_vis_row_mask_)   { cudaFree(d_vis_row_mask_);   d_vis_row_mask_   = nullptr; }
+                vis_buf_cap_ = 0;
+                const int new_cap = std::max(M, 256);
+                if (!check_cuda(cudaMalloc(&d_vis_chunk_rows_, static_cast<size_t>(new_cap) * sizeof(uint32_t)), "malloc d_vis_chunk_rows", err_out) ||
+                    !check_cuda(cudaMalloc(&d_vis_embed_idx_,  static_cast<size_t>(new_cap) * sizeof(uint32_t)), "malloc d_vis_embed_idx",  err_out) ||
+                    !check_cuda(cudaMalloc(&d_vis_row_mask_,   static_cast<size_t>(new_cap) * sizeof(uint8_t)),  "malloc d_vis_row_mask",   err_out)) {
+                    return false;
+                }
+                vis_buf_cap_ = new_cap;
+            }
+            if (!check_cuda(cudaMemcpyAsync(d_vis_chunk_rows_, vis_plan.chunk_rows.data(),
+                                            static_cast<size_t>(K_vis) * sizeof(uint32_t),
+                                            cudaMemcpyHostToDevice, stream_), "H2D vis_chunk_rows", err_out) ||
+                !check_cuda(cudaMemcpyAsync(d_vis_embed_idx_, vis_plan.embed_indices.data(),
+                                            static_cast<size_t>(K_vis) * sizeof(uint32_t),
+                                            cudaMemcpyHostToDevice, stream_), "H2D vis_embed_idx", err_out) ||
+                !check_cuda(cudaMemcpyAsync(d_vis_row_mask_, vis_plan.row_image_mask.data(),
+                                            static_cast<size_t>(M) * sizeof(uint8_t),
+                                            cudaMemcpyHostToDevice, stream_), "H2D vis_row_mask", err_out)) {
+                return false;
+            }
+            rt_vision_inject_mhc_kernel<<<dim3((kHiddenSize + 255) / 256, K_vis), 256, 0, stream_>>>(
+                static_cast<const __nv_bfloat16*>(active_vis.d_embeds_bf16),
+                d_vis_chunk_rows_, d_vis_embed_idx_, d_h4_a_, K_vis, kHiddenSize);
+        }
     }
 
     if (d_init_streams4 || !cfg_.run_embed) {
@@ -34840,11 +35118,37 @@ bool Ds41Tp4Runtime::forward_tokens(
 
     for (int L = loop_start_layer; L < cfg_.end_layer; ++L) {
         bool kv_src_written = (L == 20 && l20_kv_prewritten);
+        bool glp_pre_applied_l = false;
         if (ced_active && L == 20 && !l20_kv_prewritten) {
             // Layer 20 MUST write compressed KV + index K for ALL M rows BEFORE cropping!
             const int cur_M = M - ced_view.cur_off;
             const int32_t* cur_slots = slot_ids + ced_view.cur_off;
             const int32_t* cur_pos   = positions + ced_view.cur_off;
+            if (glp_hc_fold_layer_active(20)) {
+                attn_carry.reset();
+                if (sp_active) {
+                    const int m_sp_stride = (cur_M + 3) / 4;
+                    const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
+                    const size_t ro = static_cast<size_t>(weights_->rank()) * static_cast<size_t>(m_sp_stride);
+                    if (m_sp_valid > 0) {
+                        if (!check_cuda(
+                                ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
+                                    d_h4_a_ + ro * kHcMult * kHiddenSize, glp_layer_dir(20),
+                                    m_sp_valid, kHiddenSize, glp_alpha_, stream_),
+                                "glp_hc_fold_l20_kv_sp", err_out)) {
+                            return false;
+                        }
+                    }
+                } else if (cur_M > 0) {
+                    if (!check_cuda(
+                            ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
+                                d_h4_a_, glp_layer_dir(20), cur_M, kHiddenSize, glp_alpha_, stream_),
+                            "glp_hc_fold_l20_kv", err_out)) {
+                        return false;
+                    }
+                }
+                glp_pre_applied_l = true;
+            }
             if (sp_active) {
                 const int m_sp_stride = (cur_M + 3) / 4;
                 const int m_sp_valid = std::max(0, std::min(m_sp_stride, cur_M - weights_->rank() * m_sp_stride));
@@ -35071,7 +35375,9 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
         }
 
-        bool suppress_next_fusion = false;
+        bool suppress_next_fusion =
+            glp_post_layer_active(L) ||
+            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L + 1));
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
@@ -35093,7 +35399,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     suppress_next_fusion = true;
                 }
             } else {
-                // Astra P1 #3 + Pass 16H: Non-SP exact CED only needs to suppress small-M FFN->next fusion
+                // Pass 16H: Non-SP exact CED only needs to suppress small-M FFN->next fusion
                 // when delta_q_next > 0 (Sinkhorn rows shift) or when mHC regime changes (prefill <-> small-M).
                 // Prefill p13e Step 1 already offsets `mix_sp + delta_q * 24`, so L35..L38 fuse cleanly!
                 const int next_win_off = compute_ced_win_off(L + 1, off_q_layer);
@@ -35169,7 +35475,8 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (!forward_single_layer_impl(L, cur_slots, cur_toks, cur_pos, cur_M, d_h4_a_, d_pre_mix_a_,
                                        attn_carry, next_lw, &next_carry, err_out, kv_src_written, sp_active,
                                        cur_M_q, layer_force_prefill, sp_cyclic4, ced_view.cur_off, last_moe_only,
-                                       prompt_stamps ? prompt_stamps + 2 * L : nullptr, short_prompt_lpt)) {
+                                       prompt_stamps ? prompt_stamps + 2 * L : nullptr, short_prompt_lpt,
+                                       glp_pre_applied_l)) {
             return false;
         }
         attn_carry = next_carry;
@@ -38409,7 +38716,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         (K <= ds41::engram_dpf::kMaxDraftDepth);
 
     // Pass 20A: Ensure MXFP4 DSpark dense weights, L2-resident INT8 Markov-256 head, and optional
-    // Astra 1-AG shortlist scratch are ready BEFORE any CUDA Graph capture!
+    // 1-AG shortlist scratch are ready before any CUDA Graph capture.
     const bool p20a_dense_fp4_want = ds41::dspark_diet_p20a::env_dspark_dense_fp4();
     if (p20a_dense_fp4_want && !dspark_dense_fp4_ready_) {
         std::string p20a_err;
@@ -38644,7 +38951,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
 
-        // Pass 20A Bonus: Astra 1-AG Top-128 Shortlist Rollout (GCOUPLE=0, B=1, TP4 Ring)!
+        // Pass 20A Bonus: 1-AG Top-128 Shortlist Rollout (GCOUPLE=0, B=1, TP4 Ring)
         // Replaces K=5 serial RoCE barriers with 1x Top-128 AllGather + 1x 0-barrier GPU rollout!
         if (use_mk_shortlist_1ag && b0 == 0 && bc == 1 && tp4_ring_mode) {
             auto* d_sl_loc = static_cast<ds41::dspark_diet_p20a::ShortlistCandI8*>(d_dspark_sl_local_);
@@ -39306,7 +39613,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 fkey.base_scale_bits = p19c_tag;
                 fkey.mk_scale_bits   = p19c_tag;
             } else if (use_dev_scales) {
-                // Astra P1-4: scales live in 8-byte device POD -> 0 extra CUDA graph variants!
+                // Scales live in 8-byte device POD -> 0 extra CUDA graph variants
                 fkey.base_scale_bits = 0xFFFFFFFFu;
                 fkey.mk_scale_bits   = 0xFFFFFFFFu;
             } else {

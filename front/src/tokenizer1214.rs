@@ -1069,6 +1069,56 @@ impl BpeTokenizer1214 {
         self.encode_prompt_with_threads(prompt, configured_tok_threads())
     }
 
+    /// Encode a multimodal `1214` `EncodedPrompt`, expanding each trusted `IMAGE_TOKEN`
+    /// special span into `span_lens[i]` consecutive `IMAGE_TOKEN_ID` (129264) tokens and
+    /// returning `(token_ids, span_starts)`. Literal `<｜deepseek_image｜>` in user text is
+    /// NOT in `special_spans` and is never expanded (anti-injection preserved).
+    pub fn encode_prompt_vl(
+        &self,
+        prompt: &EncodedPrompt,
+        span_lens: &[u32],
+    ) -> Result<(Vec<i32>, Vec<u32>), String> {
+        if span_lens.is_empty() {
+            return Ok((self.encode_prompt(prompt), Vec::new()));
+        }
+        // Per official 1214 image_processor.py, image_token_id comes from config.json (129264).
+        let img_tok_id = crate::encoding1214::IMAGE_TOKEN_ID;
+        let mut out = Vec::new();
+        let mut span_starts = Vec::with_capacity(span_lens.len());
+        let mut img_idx = 0usize;
+        for (is_special, seg) in prompt.segments() {
+            if is_special && seg == crate::encoding1214::IMAGE_TOKEN {
+                if img_idx >= span_lens.len() {
+                    return Err("more image placeholders in prompt than decoded images".to_string());
+                }
+                let len = span_lens[img_idx] as usize;
+                let start = u32::try_from(out.len())
+                    .map_err(|_| "prompt token offset overflow before image span".to_string())?;
+                span_starts.push(start);
+                out.reserve(len);
+                for _ in 0..len {
+                    out.push(img_tok_id);
+                }
+                img_idx += 1;
+            } else if is_special {
+                if let Some(&id) = self.special_vocab.get(seg) {
+                    out.push(id);
+                } else {
+                    out.extend(self.encode_literal_bpe(seg));
+                }
+            } else {
+                out.extend(self.encode_literal_bpe(seg));
+            }
+        }
+        if img_idx != span_lens.len() {
+            return Err(format!(
+                "image placeholder count ({img_idx}) does not match decoded images ({})",
+                span_lens.len()
+            ));
+        }
+        Ok((out, span_starts))
+    }
+
     pub fn decode(&self, ids: &[i32]) -> String {
         let mut bytes = Vec::new();
         let mut out = String::new();

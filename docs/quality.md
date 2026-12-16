@@ -1,34 +1,95 @@
 # Precision & Verification Contract
 
-`ds41-fast` v0.6 is **strictly lossless**: no lossy quantization of target weights, no expert dropping (`OEA`), and no approximate attention.
+`ds41-fast` v0.7.0 serves the original target weights losslessly: no lossy weight quantization, no expert dropping (`OEA`) and no approximate attention. The one exception is deliberate: GLP steering with a non-zero alpha changes the output by design.
 
-## 1. Bit-Exact (`0 ULP`) Invariants
+This page keeps two claims apart:
 
-1. **Canonical Top-K Ordering:** Both the `sqrt(softplus)` MoE router (384 experts, top-6, `routed_scaling_factor = 1.5`) and the CSA2 sparse indexer (top-512) break equal-value ties strictly by **ascending index**.
-2. **Batch-`M`- and Rank-Independent Reductions:**
-   - Routed experts are combined in **strictly ascending expert ID order** using explicit IEEE `__fmul_rn` / `__fadd_rn` (no atomic accumulation races, no `__expf` approximations).
-   - TP4 collectives sum rank partials in fixed **`0 → 1 → 2 → 3`** FP32 order via a CUDA-graph-safe 2-kernel sequence (`publish_and_wait<<<1,1>>>` + `reduce_fp32`).
-   - Verified on live GB10 (`spark-01`): `Wide (M=6) == Narrow (M=1)` matches with `0` differing bits across all active experts.
-3. **Exact Hybrid UE8M0 Scale Coding:**
-   - Every row of `H/32 = 160` UE8M0 block scales is stored in mode `1` (`span ≤ 1`, 22 B), mode `2` (`span ≤ 3`, 42 B), or mode `0` (raw fallback, 161 B).
-   - `exp_byte == 0` decodes to exact `2^-127` (`0x00400000`, never `0.0`); `exp_byte == 255` is the NaN sentinel (`0.0`).
-   - Verified bit-exact (`0 ULP`) against raw UE8M0 on both CPU and live GB10 GPU, and verified `100.00%` coded (`0` raw fallbacks) across 2,304 real `1214` expert rows (`L00/L19/L20/L39`).
-4. **Exact FP64 `Philox4x32` Gumbel-Max Sampler:**
-   - Maps 52 exact counter-RNG bits to `u ∈ [2^-53, 1 - 2^-53]` so `-log(-log(u))` never overflows to `+inf` at `T > 0, top_p = 1.0`.
-   - Regression-tested across 50,000 draws (`0` corruptions) with identical results on ARM64 and x86_64.
-5. **Higham-Certified CSA2 Sub-Page Pruning:**
-   - Uses Higham's FP32 dot-product cancellation bound $\gamma_D \sum |q_d| \max |k_d|$ ($\gamma_D = (D+2)u / (1-(D+2)u), u = 2^{-24}$), strict upward `std::nextafter` rounding on `radius` and `q_norm`, GPU-matched FP32 dot order, and a `finalized` guard so open streaming sub-pages are never pruned.
-6. **KV 2:1 Pending-Carry Rollback & `REUSE_EXACT`:**
-   - Layers `[2, 8, 14]` compress KV 2:1; odd committed lengths carry exact uncompressed pending state.
-   - Rollback checks `lineage_gen_id` (rejecting stale sibling-branch snapshots even at equal token length) and restores `(committed_len, compressed_lens, has_pending, swa_tail)`.
+| Claim | Question it answers | Evidence |
+| :--- | :--- | :--- |
+| [Internal determinism](#1-internal-determinism) | Does the engine agree with itself at any batch size, concurrency or rank? | `BINV=1`, `0-ULP` invariance, `qualify` |
+| [Reference parity](#2-reference-parity) | Does the engine agree with DeepSeek's official `inference/model.py`? | Golden-layer test, golden teacher, task scores |
 
-## 2. Exact-Distribution Speculative Invariants (`T ≥ 0`)
+Passing one does not imply the other. A deterministic engine can still be consistently wrong.
 
-- **Dinkelbach Adaptive-K:** Because DSpark is masked bidirectional (`[root, MASK×5]`), `mtp_2_confidence_head` scores depend only on the committed prefix and never on sampled draft tokens. Choosing `K(conf)` before target verify is mathematically unbiased at all `T ≥ 0` with zero replay.
-- **Strictly-Causal CED Layer-20 Pruning:** Deciding whether to prune `x_j` before layers `20..39` uses **only `H_20(x_0..x_{j-1})`** (never peeking at `x_j`), preserving Leviathan rejection sampling identically at all `T ≥ 0` with zero replay.
-- **Drafter-Side Accelerations (Skeleton SAM, SVD LM-Head Screen, Token Recycling, EAGLE-3):** Affect only proposal distributions; full target verification guarantees identical output distribution (`0.000%` quality loss).
+## 1. Internal Determinism
 
-## 3. Prompt & Tool-Call Parity (`1214`)
+With `DS41_BATCH_INVARIANT_EXACT=1` (`BINV=1`), a request produces the same bits alone or in a batch. Live check: `8/8` repeats plus `solo == C8`, at `T=0` and `T=1.0` with thinking on.
 
-- Control-token injection in user messages and `tool_result` blocks is blocked via `special_spans` tracking; the 8 grounding tokens are preserved only in assistant turns.
-- Streaming and full DSML parsers ignore fake `<｜DSML｜ invoke>` tags inside `<think>` and unclosed trailing invokes, guaranteeing exact streaming == full parity.
+1. **Canonical Top-K ordering.** The `sqrt(softplus)` MoE router (384 experts, top-6, `routed_scaling_factor = 1.5`) and the CSA2 sparse indexer (top-512) break ties by **ascending index**.
+2. **Batch- and rank-independent reductions.**
+   - Routed experts are combined in **ascending expert ID order** with explicit IEEE `__fmul_rn` / `__fadd_rn`. There are no atomic accumulation races and no `__expf` approximations.
+   - TP4 collectives sum rank partials in fixed **`0 → 1 → 2 → 3`** FP32 order through a CUDA-graph-safe two-kernel sequence (`publish_and_wait<<<1,1>>>` + `reduce_fp32`).
+   - On live GB10 (`spark-01`), `Wide (M=6)` and `Narrow (M=1)` differ in `0` bits across all active experts.
+3. **Exact hybrid UE8M0 scale coding.**
+   - Each row of `H/32 = 160` block scales is stored in mode `1` (`span ≤ 1`, 22 B), mode `2` (`span ≤ 3`, 42 B) or mode `0` (raw fallback, 161 B).
+   - `exp_byte == 0` decodes to exactly `2^-127` (`0x00400000`, never `0.0`). `exp_byte == 255` is the NaN sentinel (`0.0`).
+   - Bit-exact against raw UE8M0 on CPU and GB10. All 2,304 sampled `1214` expert rows (`L00/L19/L20/L39`) were coded with `0` raw fallbacks.
+4. **Exact FP64 `Philox4x32` Gumbel-Max sampler.**
+   - Maps 52 counter-RNG bits to `u ∈ [2^-53, 1 - 2^-53]`, so `-log(-log(u))` never overflows at `T > 0, top_p = 1.0`.
+   - Regression-tested over 50,000 draws with `0` corruptions and identical results on ARM64 and x86_64.
+5. **Higham-certified CSA2 sub-page pruning.**
+   - Uses Higham's FP32 dot-product bound $\gamma_D \sum |q_d| \max |k_d|$ ($\gamma_D = (D+2)u / (1-(D+2)u), u = 2^{-24}$).
+   - Rounds `radius` and `q_norm` upward with `std::nextafter` and matches the GPU's FP32 dot order.
+   - A `finalized` guard keeps open streaming sub-pages from being pruned.
+6. **KV 2:1 pending-carry rollback and `REUSE_EXACT`.**
+   - Layers `[2, 8, 14]` compress KV 2:1. Odd committed lengths carry exact uncompressed pending state.
+   - Rollback checks `lineage_gen_id`, which rejects stale sibling-branch snapshots even at equal token length. It restores `(committed_len, compressed_lens, has_pending, swa_tail)`.
+
+## 2. Reference Parity
+
+The reference is DeepSeek's official `inference/model.py` and `inference/kernel.py` for `1214`.
+
+**Operator parity** — `tests/test_real_1214_golden_layer.cu` runs the GPU kernels on real checkpoint tensors and compares them with the official math (v0.4.0 receipts, `spark-01`):
+
+| Operator | Result |
+| :--- | :--- |
+| Sinkhorn-20 | `max_err = 5.96e-08` |
+| mHC post-residual | `max_err = 4.47e-08` |
+| `embed.weight` → layer 2 RMSNorm | `max_err = 5.96e-08` |
+| Layer 2 top-6 router and CSR packer | `0/48` ID differences, `rw_err = 0` |
+| `norm.weight` → certified INT8 LM head, vs the full BF16 head | `0/8` token differences at `T=0` and `T=1.0` |
+
+**Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. See [tools/README.md](../tools/README.md).
+
+**End-to-end task scores** — these catch quality regressions, but they do not prove numerical parity:
+
+| Suite | Score |
+| :--- | :--- |
+| RealMark (quick) | **1,533.2&nbsp;·&nbsp;98.4%&nbsp;(A)** |
+| qeval | **71/75** |
+
+The operator results are small floating-point errors, not a `0-ULP` claim against `model.py`. `0-ULP` on this page refers to internal determinism, or to comparison with stock `ds41-fast` output.
+
+## 3. Opt-In Feature Contracts (`v0.7.0`)
+
+With `--vision` and `--glp` both unset, the engine adds `0 B` of VRAM and `0` kernels. `qualify` passes 6/6 with `delta=0` on 16/16 RDMA counters.
+
+### Vision (`--vision`)
+
+- **Text-only invariance.** Text-only requests on a `--vision` server match stock output at `0-ULP`.
+- **Image resize.** The PIL-exact antialiased bicubic algorithm stays within 1 LSB of PIL output (`91.69 dB` PSNR).
+- **MoE routing.** Image rows use `bias_vl` and text rows keep the stock bias. Row mapping is tested across L20–L39.
+- **Engram masking.** N-gram lookups do not cross image boundaries.
+- **Startup check.** All ranks must agree on `(vision_enabled, has_bias_vl)`.
+
+Details: [vision.md](vision.md).
+
+### Weightless GLP (`--glp`)
+
+- **Identity control.** `--glp-alpha 0.0` is a `0-ULP` no-op against stock.
+- **Cache isolation.** `cache_namespace_id` separates prefix and speculative caches per `(file_sha256, alpha)`.
+- **Startup check.** `StartupAgreement` fails closed if any rank differs in enabled state, vector file or effective alpha.
+- **Non-zero alpha.** Output changes by design. Speculative decoding stays exact with respect to the steered model.
+
+Details: [glp.md](glp.md).
+
+## 4. Exact-Distribution Speculative Invariants (`T ≥ 0`)
+
+- **Dinkelbach Adaptive-K.** DSpark is masked bidirectional (`[root, MASK×5]`), so `mtp_2_confidence_head` scores depend only on the committed prefix, never on sampled draft tokens. Choosing `K(conf)` before target verification is therefore unbiased at all `T ≥ 0`, with no replay.
+- **Strictly causal CED layer-20 pruning.** The decision to prune `x_j` before layers `20..39` uses **only `H_20(x_0..x_{j-1})`** and never looks at `x_j`. This preserves Leviathan rejection sampling at all `T ≥ 0`, with no replay.
+- **Drafter-side accelerations** (Skeleton SAM, SVD LM-head screen, token recycling, EAGLE-3) change only the proposal distribution. Full target verification preserves the output distribution.
+
+## 5. Prompt & Tool-Call Parity (`1214`)
+
+- `special_spans` tracking blocks control-token injection in user messages and `tool_result` blocks. The 8 grounding tokens are preserved only in assistant turns.
+- The streaming and full DSML parsers both ignore fake `<｜DSML｜ invoke>` tags inside `<think>` and unclosed trailing invokes, so their results match.

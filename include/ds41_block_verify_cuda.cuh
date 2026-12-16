@@ -58,7 +58,7 @@ __device__ __forceinline__ double bv_ordered_ull_to_double(unsigned long long or
     return __longlong_as_double(static_cast<long long>(u));
 }
 
-// Pass 13-AstraFix P1-3: Block-scoped relaxed atomic shared-memory helpers so concurrent
+// Pass 13 P1-3: Block-scoped relaxed atomic shared-memory helpers so concurrent
 // reads/updates of `sm_cta_ord` are 100% data-race-free under Compute Sanitizer Racecheck!
 __device__ __forceinline__ unsigned long long bv_ld_shared_relaxed_ull(
     const unsigned long long* ptr

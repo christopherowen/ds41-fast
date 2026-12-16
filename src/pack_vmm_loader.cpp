@@ -291,7 +291,7 @@ bool PackVmmLoader::load_file(const std::string& path, bool use_o_direct) {
         std::memcpy(&tmp_hdr, hdr_buf.ptr, sizeof(PackHeader));
         hdr_buf.reset();
 
-        // Atomic validation BEFORE mutating loader state (Astra P0-12 / P1-13!)
+        // Atomic validation before mutating loader state
         if (std::memcmp(tmp_hdr.magic, kPackMagic, 8) != 0 || tmp_hdr.version != kPackVersion) {
             return false;
         }

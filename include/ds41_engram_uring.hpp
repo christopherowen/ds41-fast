@@ -63,7 +63,7 @@ inline constexpr int      kDefaultApstIntervalMs = 7;
 inline constexpr int      kMinApstIntervalMs     = 5;
 inline constexpr int      kMaxApstIntervalMs     = 10;
 inline constexpr int      kDefaultX925SchedPrio  = 45;               // Just below comm prio 50
-inline constexpr uint32_t kDefaultCqeWaitTimeoutMs = 15000u;         // Astra P1-9: 15s bounded completion deadline
+inline constexpr uint32_t kDefaultCqeWaitTimeoutMs = 15000u;         // Bounded 15s CQE completion deadline
 inline constexpr uint32_t kUringPadModulus         = 8u;             // Samsung OEM NVMe IRQ-coalescing threshold
 inline constexpr uint64_t kPadTag                  = (1ULL << 63);   // Sentinel SQE/CQE user_data for mod-8 dummy reads
 inline constexpr double   kPadProbeMinRatio        = 2.5;            // Auto-probe trigger: t(n=4) > 2.5 * t(n=8)
@@ -381,7 +381,7 @@ struct ReaderOptions {
     uint32_t ring_depth                 = kDefaultRingDepth;
     uint32_t max_sqe_bytes              = kDefaultMdtsBytes;
     size_t       slab_bytes                 = kDefaultSlabBytes;
-    uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // Astra P1-9: 0 = unlimited, >0 bounded wait (default 15s)
+    uint32_t     cqe_wait_timeout_ms        = kDefaultCqeWaitTimeoutMs; // 0 = unlimited, >0 bounded wait (default 15s)
     UringPadMode pad_mod8_mode              = UringPadMode::Auto;       // Overridden by DS41_ENGRAM_URING_PAD if set
 };
 

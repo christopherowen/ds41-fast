@@ -1,5 +1,7 @@
 #include "ds41_glp.hpp"
 #include "ds41_sharded_embed.hpp"
+#include "ds41_spec.hpp"
+#include "ds41_startup_agree.hpp"
 
 #include <array>
 #include <cmath>
@@ -236,10 +238,11 @@ static void test_glp_roundtrip_and_namespace() {
     auto d14 = make_unit_dir(H, 202u);
     auto d39 = make_unit_dir(H, 303u);
 
-    // Default stock state is disabled with namespace ID == 0
+    // Default stock state is disabled with namespace ID == 0 and empty hook_point_str (zero heap alloc)
     ds41::GlpFile stock;
     REQUIRE(!stock.enabled);
     REQUIRE(stock.is_noop());
+    REQUIRE(stock.hook_point_str.empty());
     REQUIRE(stock.cache_namespace_id == ds41::glp::kStockCacheNamespaceId);
     REQUIRE(stock.cache_namespace_id == 0ULL);
 
@@ -259,6 +262,7 @@ static void test_glp_roundtrip_and_namespace() {
     REQUIRE(loaded_v2.gguf_version == 3u);
     REQUIRE(loaded_v2.glp_version == 2u);
     REQUIRE(loaded_v2.mode == "project");
+    REQUIRE(loaded_v2.hook_point_str == ds41::glp::kGlpHookPostLayer);
     REQUIRE(loaded_v2.file_alpha == 0.75f);
     REQUIRE(loaded_v2.effective_alpha == 0.75f);
     REQUIRE(loaded_v2.file_sha256_hex.size() == 64);
@@ -406,11 +410,11 @@ static void test_glp_invalid_files() {
         expect_reject(p, "bad_gguf_version");
     }
 
-    // 4. Bad GLP version (3)
+    // 4. Bad GLP version (4)
     {
         const std::string p = tmp_path("bad_glp_ver");
         ds41::SyntheticGlpSpec s;
-        s.glp_version = 3;
+        s.glp_version = 4;
         s.layer_dirs = {{0, valid_dir}};
         REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
         expect_reject(p, "bad_glp_version");
@@ -492,7 +496,245 @@ static void test_glp_invalid_files() {
         expect_reject(p, "truncated_payload");
     }
 
-    std::printf("[PASS] GLP fail-closed validation rejected all 11 invalid file cases!\n");
+    // 12. GLP v3 missing hook_point
+    {
+        const std::string p = tmp_path("v3_missing_hook");
+        ds41::SyntheticGlpSpec s;
+        s.glp_version = 3;
+        s.use_weightless_keys = true;
+        s.hook_point = "";
+        s.layer_dirs = {{10, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "v3_missing_hook_point");
+    }
+
+    // 13. GLP v2 with hc_fold_pre_engram (requires v3)
+    {
+        const std::string p = tmp_path("v2_hc_fold");
+        ds41::SyntheticGlpSpec s;
+        s.glp_version = 2;
+        s.use_weightless_keys = true;
+        s.hook_point = ds41::glp::kGlpHookHcFoldPreEngram;
+        s.layer_dirs = {{10, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "v2_hc_fold_rejected");
+    }
+
+    // 14. Unknown hook_point
+    {
+        const std::string p = tmp_path("bad_hook");
+        ds41::SyntheticGlpSpec s;
+        s.glp_version = 2;
+        s.use_weightless_keys = true;
+        s.hook_point = "mlp_post_proj";
+        s.layer_dirs = {{10, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "unknown_hook_point");
+    }
+
+    // 15. Mismatched glp.content_sha256
+    {
+        const std::string p = tmp_path("bad_content_sha");
+        ds41::SyntheticGlpSpec s;
+        s.glp_version = 3;
+        s.use_weightless_keys = true;
+        s.hook_point = ds41::glp::kGlpHookHcFoldPreEngram;
+        s.write_content_sha256 = true;
+        s.content_sha256_override = std::string(64, 'a');
+        s.layer_dirs = {{10, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "content_sha256_mismatch");
+    }
+
+    // 16. Mismatched glp.layer_ids_zero_based
+    {
+        const std::string p = tmp_path("bad_layer_ids");
+        ds41::SyntheticGlpSpec s;
+        s.glp_version = 3;
+        s.use_weightless_keys = true;
+        s.hook_point = ds41::glp::kGlpHookHcFoldPreEngram;
+        s.write_layer_ids = true;
+        s.layer_ids_override = "10,11";
+        s.layer_dirs = {{10, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "layer_ids_mismatch");
+    }
+
+    // 17. Negative / excessive alpha in file or override + non-regular file (directory)
+    {
+        const std::string p = tmp_path("neg_alpha");
+        ds41::SyntheticGlpSpec s;
+        s.alpha = -0.25f;
+        s.layer_dirs = {{0, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "negative_file_alpha");
+    }
+    {
+        const std::string p = tmp_path("big_alpha");
+        ds41::SyntheticGlpSpec s;
+        s.alpha = 9.0f;
+        s.layer_dirs = {{0, valid_dir}};
+        REQUIRE(ds41::write_synthetic_glp_gguf(p, s, &err));
+        expect_reject(p, "excessive_file_alpha");
+    }
+    expect_reject("/tmp", "directory_non_regular");
+
+    std::printf("[PASS] GLP fail-closed validation rejected all 19 invalid file cases!\n");
+}
+
+static void test_glp_weightless_v3_mhc_and_isolation() {
+    constexpr int H = ds41::glp::kExpectedHiddenSize;
+    auto d1 = make_unit_dir(H, 1001u);
+    auto d14 = make_unit_dir(H, 1014u);
+    auto d35 = make_unit_dir(H, 1035u);
+
+    // 1. Official msuiche/weightless v3 hc_fold_pre_engram with content_sha256 + layer_ids_zero_based
+    const std::string p_v3 = tmp_path("weightless_v3_hc_fold");
+    ds41::SyntheticGlpSpec sv3;
+    sv3.glp_version = 3;
+    sv3.use_weightless_keys = true;
+    sv3.hook_point = ds41::glp::kGlpHookHcFoldPreEngram;
+    sv3.alpha = 0.65f;
+    sv3.write_content_sha256 = true;
+    sv3.write_layer_ids = true;
+    sv3.layer_dirs = {{35, d35}, {1, d1}, {14, d14}};
+    std::string err;
+    REQUIRE(ds41::write_synthetic_glp_gguf(p_v3, sv3, &err));
+
+    ds41::GlpFile gv3;
+    REQUIRE(ds41::load_glp_gguf(p_v3, gv3, &err));
+    REQUIRE(gv3.enabled && !gv3.is_noop());
+    REQUIRE(gv3.glp_version == 3u);
+    REQUIRE(gv3.hook_point == ds41::GlpHookPoint::HcFoldPreEngram);
+    REQUIRE(gv3.hook_point_str == ds41::glp::kGlpHookHcFoldPreEngram);
+    REQUIRE(gv3.content_sha256_hex.size() == 64u);
+    REQUIRE(gv3.layers.size() == 3u);
+    REQUIRE(gv3.layers[0].tensor_name == "direction.1");
+    REQUIRE(gv3.layers[1].tensor_name == "direction.14");
+    REQUIRE(gv3.layers[2].tensor_name == "direction.35");
+
+    // 2. BF16 4-stream mHC residual_stream_post_layer linearity + 0-ULP alpha=0 identity
+    constexpr int M_tok = 3;
+    std::vector<uint16_t> h4_orig(static_cast<size_t>(M_tok) * 4u * H);
+    for (int t = 0; t < M_tok; ++t) {
+        for (int s = 0; s < 4; ++s) {
+            for (int h = 0; h < H; ++h) {
+                // Inject a realistic directional component (dot ~ 25..100 across H=5120,
+                // well above BF16 per-element ULP quantization floor)
+                const float v = std::sin(static_cast<float>(t * 97 + s * 31 + h) * 0.017f) * 2.5f +
+                                25.0f * static_cast<float>(s + 1) * d14[h];
+                h4_orig[(static_cast<size_t>(t) * 4u + s) * H + h] = ds41::f32_to_bf16_rn_cpu(v);
+            }
+        }
+    }
+    h4_orig[0] = 0x8000u; // -0.0 BF16
+    h4_orig[1] = 0x0001u; // smallest BF16 subnormal
+
+    // alpha == 0.0f -> 0-ULP bit-exact identity for BOTH BF16 hooks
+    std::vector<uint16_t> h4_zero = h4_orig;
+    ds41::apply_glp_rows_bf16_cpu(h4_zero.data(), d14.data(), M_tok * 4, H, 0.0f);
+    REQUIRE(h4_zero == h4_orig);
+    ds41::apply_glp_mhc4_mean_bf16_cpu(h4_zero.data(), d14.data(), M_tok, H, -0.0f);
+    REQUIRE(h4_zero == h4_orig);
+
+    // residual_stream_post_layer (alpha=1.0 on active_m=2*4=8 rows):
+    // every stream s in 0..3 AND arbitrary pre_mix combination become orthogonal to d14!
+    std::vector<uint16_t> h4_post = h4_orig;
+    ds41::apply_glp_rows_bf16_cpu(h4_post.data(), d14.data(), 2 * 4, H, 1.0f);
+    const float pre_mix[4] = {0.15f, 0.35f, 0.20f, 0.30f};
+    for (int t = 0; t < 2; ++t) {
+        double mix_dot_before = 0.0;
+        double mix_dot_after = 0.0;
+        for (int s = 0; s < 4; ++s) {
+            double s_dot_before = 0.0;
+            double s_dot_after = 0.0;
+            for (int h = 0; h < H; ++h) {
+                const float vb = ds41::bf16_to_f32_cpu(h4_orig[(static_cast<size_t>(t) * 4u + s) * H + h]);
+                const float va = ds41::bf16_to_f32_cpu(h4_post[(static_cast<size_t>(t) * 4u + s) * H + h]);
+                s_dot_before += static_cast<double>(vb) * static_cast<double>(d14[h]);
+                s_dot_after  += static_cast<double>(va) * static_cast<double>(d14[h]);
+            }
+            REQUIRE(std::abs(s_dot_before) > 10.0);
+            REQUIRE(std::abs(s_dot_after) < 0.25); // >99% directional ablation within BF16 precision
+            mix_dot_before += static_cast<double>(pre_mix[s]) * s_dot_before;
+            mix_dot_after  += static_cast<double>(pre_mix[s]) * s_dot_after;
+        }
+        REQUIRE(std::abs(mix_dot_before) > 20.0);
+        REQUIRE(std::abs(mix_dot_after) < 0.25);
+    }
+    // Token 2 (rows 8..11) untouched bit-for-bit!
+    REQUIRE(std::memcmp(h4_post.data() + 8u * H, h4_orig.data() + 8u * H, 4u * H * sizeof(uint16_t)) == 0);
+
+    // hc_fold_pre_engram (alpha=1.0 on active_tokens=2):
+    // 4-stream mean becomes orthogonal to d14, while inter-stream differences are preserved!
+    std::vector<uint16_t> h4_fold = h4_orig;
+    ds41::apply_glp_mhc4_mean_bf16_cpu(h4_fold.data(), d14.data(), 2, H, 1.0f);
+    for (int t = 0; t < 2; ++t) {
+        double mean_dot_before = 0.0;
+        double mean_dot_after = 0.0;
+        double max_diff_drift = 0.0;
+        for (int h = 0; h < H; ++h) {
+            const float mb = 0.25f * (
+                ds41::bf16_to_f32_cpu(h4_orig[(t * 4 + 0) * H + h]) +
+                ds41::bf16_to_f32_cpu(h4_orig[(t * 4 + 1) * H + h]) +
+                ds41::bf16_to_f32_cpu(h4_orig[(t * 4 + 2) * H + h]) +
+                ds41::bf16_to_f32_cpu(h4_orig[(t * 4 + 3) * H + h]));
+            const float ma = 0.25f * (
+                ds41::bf16_to_f32_cpu(h4_fold[(t * 4 + 0) * H + h]) +
+                ds41::bf16_to_f32_cpu(h4_fold[(t * 4 + 1) * H + h]) +
+                ds41::bf16_to_f32_cpu(h4_fold[(t * 4 + 2) * H + h]) +
+                ds41::bf16_to_f32_cpu(h4_fold[(t * 4 + 3) * H + h]));
+            mean_dot_before += static_cast<double>(mb) * static_cast<double>(d14[h]);
+            mean_dot_after += static_cast<double>(ma) * static_cast<double>(d14[h]);
+            const float d01_before = ds41::bf16_to_f32_cpu(h4_orig[(t * 4 + 1) * H + h]) -
+                                     ds41::bf16_to_f32_cpu(h4_orig[(t * 4 + 0) * H + h]);
+            const float d01_after  = ds41::bf16_to_f32_cpu(h4_fold[(t * 4 + 1) * H + h]) -
+                                     ds41::bf16_to_f32_cpu(h4_fold[(t * 4 + 0) * H + h]);
+            max_diff_drift = std::max(max_diff_drift, std::abs(static_cast<double>(d01_after - d01_before)));
+        }
+        REQUIRE(std::abs(mean_dot_before) > 30.0);
+        REQUIRE(std::abs(mean_dot_after) < 0.25);
+        REQUIRE(max_diff_drift < 0.1); // within BF16 rounding
+    }
+    REQUIRE(std::memcmp(h4_fold.data() + 8u * H, h4_orig.data() + 8u * H, 4u * H * sizeof(uint16_t)) == 0);
+
+    // 3. ParkedSlotPrefixManager cache_namespace_id isolation
+    ds41::ParkedSlotPrefixManager pmgr(4);
+    std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 60};
+    pmgr.set_cache_namespace_id(ds41::glp::kStockCacheNamespaceId);
+    REQUIRE(pmgr.park_slot(0, prompt, {{0, 6}}));
+    REQUIRE(pmgr.find_longest_match(prompt.data(), prompt.size()).found);
+    // Switch to GLP namespace -> stock parked prefix MUST NOT match!
+    pmgr.set_cache_namespace_id(gv3.cache_namespace_id);
+    REQUIRE(!pmgr.find_longest_match(prompt.data(), prompt.size()).found);
+    // Park under GLP namespace -> matches GLP, NEVER matches stock or different alpha!
+    REQUIRE(pmgr.park_slot(1, prompt, {{0, 6}}));
+    auto m_glp = pmgr.find_longest_match(prompt.data(), prompt.size());
+    REQUIRE(m_glp.found && m_glp.slot_id == 1);
+    pmgr.set_cache_namespace_id(ds41::glp::kStockCacheNamespaceId);
+    auto m_stock = pmgr.find_longest_match(prompt.data(), prompt.size());
+    REQUIRE(m_stock.found && m_stock.slot_id == 0);
+
+    // 4. StartupAgreement cross-rank GLP digest enforcement
+    ds41::GlpFile gv3_a0;
+    REQUIRE(ds41::load_glp_gguf(p_v3, gv3_a0, &err, true, 0.0f));
+    std::array<ds41::StartupAgreement, 4> ranks{};
+    for (int r = 0; r < 4; ++r) {
+        ranks[r].abi_version = 2u;
+        ranks[r].world_size = 4u;
+        ranks[r].max_slots = 16u;
+        ranks[r].kv_pool_tokens = 524288u;
+        ranks[r].max_graph_m = 64u;
+        ranks[r].flags = ds41::STARTUP_FLAG_GLP_ENABLED;
+        ranks[r].glp_digest_u64 = gv3.cache_namespace_id;
+    }
+    REQUIRE(ds41::verify_cluster_agreement(ranks.data(), 4, &err));
+    // Rank 3 with different alpha (0.0 vs 0.65) fails closed!
+    ranks[3].glp_digest_u64 = gv3_a0.cache_namespace_id;
+    REQUIRE(!ds41::verify_cluster_agreement(ranks.data(), 4, &err));
+    REQUIRE(err.find("glp_digest_u64") != std::string::npos);
+
+    std::printf("[PASS] GLP Weightless v3 (hc_fold_pre_engram) + 4-stream mHC BF16 + cache_namespace_id + StartupAgreement!\n");
 }
 
 } // namespace
@@ -503,6 +745,7 @@ int main() {
     test_glp_roundtrip_and_namespace();
     test_glp_cpu_projection();
     test_glp_invalid_files();
+    test_glp_weightless_v3_mhc_and_isolation();
     std::printf("=== ALL HOST GLP & SHARDED EMBED TESTS PASSED ===\n");
     return 0;
 }

@@ -13,6 +13,7 @@ pub const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
 pub const THINK_START: &str = "<think>";
 pub const THINK_END: &str = "</think>";
 pub const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
+pub const IMAGE_TOKEN_ID: i32 = 129264;
 pub const DSML_TOKEN: &str = "｜DSML｜";
 
 pub const GROUNDING_TOKENS: [&str; 8] = [

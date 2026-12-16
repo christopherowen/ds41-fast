@@ -50,7 +50,7 @@ def classify_section(name: str) -> int:
         return 2  # SEC_SHARED_FFN
     if name.startswith("mtp."):
         return 5  # SEC_DSPARK_MTP
-    if name.startswith("vision.") or name.startswith("aligner."):
+    if name.startswith("vision.") or name.startswith("aligner.") or name in ("image_start", "image_newline", "image_end"):
         return 6  # SEC_VISION_VIT
     if ".engram." in name:
         return 7  # SEC_ENGRAM_PROJ

@@ -10,7 +10,7 @@ namespace ds41::cuda {
 
 // ============================================================================
 // ds41_mxfp4_moe.cu — 0-ULP Exact-Union MXFP4 MoE Decode Kernel (sm_121a)
-// (Fable-reviewed + Hybrid 1-bit/2-bit UE8M0 Scale LUT covering 100% of real 1214!)
+// (Hybrid 1-bit/2-bit UE8M0 Scale LUT covering 100% of real 1214)
 //
 // Fixes applied:
 //  1. dev_decode_ue8m0(0) returns 2^-127 (0x00400000 subnormal), NOT 0.0f!
@@ -271,7 +271,7 @@ __global__ void ds41_moe_down_mxfp4_0ulp_kernel(
 }
 
 // ============================================================================
-// BREAKTHROUGH #2 Production Kernels (Verified 1.984 ms/layer @ M=64 on GB10!)
+// Wide-Batch Production MoE Kernels (Verified 1.984 ms/layer @ M=64 on GB10)
 //  - Bucket 1 (cold m=1 experts): ds41_moe_cold_m1_smem_h_kernel (236.1 GB/s)
 //  - Bucket 2 (hot m>=2 experts): ds41_moe_tc_fused_w1w3_swiglu_kernel (180.8 GB/s)
 // ============================================================================

@@ -1,6 +1,6 @@
 # `tools/` — Out-of-Core Single-Spark 1214 Golden Teacher & Real `U(M)` Profiler
 
-**Fable #D Breakthrough #0:** Run exact 40-layer `DeepSeek-V4.1-Flash-1214` routing profiling, full contextualized golden forward passes, and `.ds41trace` v2 teacher trace extraction on a **single DGX Spark (`GB10`, 128 GB unified memory)** against the real `47/48` (or `48/48`) safetensors checkpoint — with **`1.18 GB` peak RSS** in streaming router mode and **`3.79 GB` peak GPU VRAM / `8.44 GB` peak host RSS** in full 40-layer golden-forward mode!
+Run exact 40-layer `DeepSeek-V4.1-Flash-1214` routing profiling and full contextualized golden forward passes on a **single DGX Spark (`GB10`, 128 GB unified memory)** against the real `47/48` (or `48/48`) safetensors checkpoint — with **`1.18 GB` peak RSS** in streaming router mode and **`3.79 GB` peak GPU VRAM / `8.44 GB` peak host RSS** in full 40-layer golden-forward mode!
 
 ---
 
@@ -23,14 +23,6 @@ Self-contained pure-PyTorch CUDA/CPU implementation (zero `tilelang` or `transfo
      - Exact `Gate` (`sqrtsoftplus + bias`, top-6) + FP8 shared expert + MXFP4 SwiGLU (`swiglu_limit=10.0`) routed experts (`--load-mode selective` loads only active experts; `--load-mode full-layer` preloads all 384 packed experts per layer).
    - Measures **TRUE 40-layer contextualized `U(1), U(6), U(16), U(32), U(64), U(128)`** across mixed distinct requests, single-sequence contiguous windows, per-domain batches, AND **shared-KV sibling-vs-sibling draft trees** (`K=8` candidate continuation tokens attending to the exact same prefix KV cache at the same position!).
    - Verifies 40-layer mathematical fidelity via next-token LM-head top-5 sanity checks.
-
-3. **`--mode capture-traces` (Out-of-Core Single-Spark `.ds41trace` Exporter)**
-   - Runs 1 layer at a time on GB10 GPU and writes verified `.ds41trace` v1/v2 records directly via `train/eagle3/extract_teacher_traces.py` (`TraceWriter`, `build_anchor_record_from_teacher`, `Ds41TraceDataset`):
-     - Real `L37/L38/L39` 4-stream mHC means (`taps_bf16`, `[3, 5120]`) captured right before layers 37, 38, 39 attention.
-     - Real top-64 teacher logits + exact excluded-tail and full `logsumexp`.
-     - Real full-vocab `Philox4x32` coupled Gumbel-Max winners (bit-exact with `include/ds41_sampler.hpp`).
-     - Real 40-layer `route_overlap`, `incremental_experts`, and 8-group `coarse_router_probs`.
-     - Real direct-seek Engram rows (`L14/L15` from `model-00048` when present; auto-fallback to live `L1` Engram rows from `model-00047`).
 
 ---
 
@@ -64,7 +56,7 @@ Executed inside `nvcr.io/nvidia/pytorch:26.07-py3` (PyTorch `2.13.0a0`, CUDA `13
 | **Adjacent Sequence Tokens `(t, t+1)`** | **`2.131 / 6` (35.5%)** | — | — | — |
 | **Cross-Domain Distinct Tokens** | **`0.574 / 6` (9.6%)** | — | — | — |
 
-### 4. Fable #D Takeaway
+### 4. Routing & Concurrency Takeaway
 - **Both regimes are now grounded on real 40-layer 1214 weights:**
   - **Single-domain / contiguous C1 (`U(64) = 89.64–103.78`)** sits right around the **`~95`** regime.
   - **Heterogeneous 4-domain C16/C32 distinct serving (`U(64) = 139.69`, `U(16) = 62.33`, `U(32) = 96.92`)** sits slightly above **`130`** — still **`42.7%` below uniform (`243.85`)**!
@@ -90,14 +82,4 @@ docker run --rm --gpus all --ipc=host \
   nvcr.io/nvidia/pytorch:26.07-py3 \
   python3 -u /work/tools/golden_teacher_1214.py \
     --model-dir /model --mode golden-forward --seq-len 136 --json-out /work/golden_forward.json
-
-# 3. Single-Spark out-of-core `.ds41trace` v2 golden trace exporter
-docker run --rm --gpus all --ipc=host \
-  -v "$HOME/models/DeepSeek-V4.1-Flash-1214:/model:ro" \
-  -v "$PWD":/work \
-  nvcr.io/nvidia/pytorch:26.07-py3 \
-  python3 -u /work/tools/golden_teacher_1214.py \
-    --model-dir /model --mode capture-traces \
-    --seq-len 64 --rollout-steps 8 --engram-tap-layer 14 \
-    --trace-out /work/golden_1214.ds41trace
 ```

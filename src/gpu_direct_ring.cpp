@@ -1143,7 +1143,7 @@ void GpuDirectRingProxy::stop() {
 }
 
 bool GpuDirectRingProxy::wait_direct_sends_drained(uint32_t timeout_ms) const noexcept {
-    // Pass 13-AstraFix P0-4: Drain both Direct-MR pending send CQEs AND legacy-QP proxy
+    // Pass 13 P0-4: Drain both Direct-MR pending send CQEs AND legacy-QP proxy
     // completion (`last_completed_seq_ >= gpu_seq_counter`) so warm CUDA graph replays on
     // legacy-QP fallback can never overlap shared QPs/staging buffers with Engram gathers.
     const uint64_t target_seq = ctrl_ ? ring_host_load_acquire(&ctrl_->gpu_seq_counter) : cfg_.initial_seq;

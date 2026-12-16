@@ -3,7 +3,7 @@
 // ============================================================================
 // include/ds41_dspark_diet_p20a.hpp — Pass 20A DSpark Diet Policy, Env Gates,
 //   MSE-Optimal FP8->MXFP4 Weight Quantizer, Per-Row Symmetric INT8 Markov-256
-//   Quantizer, Direct-MR Body Gating, and Astra 1-AG Shortlist Host Reference
+//   Quantizer, Direct-MR Body Gating, and 1-AG Shortlist Host Reference
 //
 // Strictly 100% lossless (`TVD = 0.0`, `BINV = 1`):
 //   - Target verification (BlockVerify / Shared-Gumbel) guarantees exact target
@@ -84,7 +84,7 @@ inline bool should_use_dspark_mk_int8(
     return !save_draft_logits;
 }
 
-// Opt 1 Bonus: Astra 1-AG Shortlist Rollout (opt-in default 0)
+// Opt 1 Bonus: 1-AG Shortlist Rollout (opt-in default 0)
 inline constexpr int kShortlistTopS       = 128; // Top-128 per rank -> 512 global candidates/step
 inline constexpr int kShortlistMaxDim     = 256; // D_mk == 256
 inline constexpr int kShortlistMaxDepth   = 8;   // K <= 8
@@ -219,7 +219,7 @@ struct DsparkMxfp4SharedBundle {
     }
 };
 
-// Compact 272-byte Astra 1-AG shortlist candidate carrying its own INT8 Markov row
+// Compact 272-byte 1-AG shortlist candidate carrying its own INT8 Markov row
 // (works seamlessly whether `eff_mk_head` is sharded `[V_local, 256]` or replicated `[V_full, 256]`!).
 struct alignas(16) ShortlistCandI8 {
     int32_t tok_id;
@@ -417,7 +417,7 @@ inline void dequantize_mxfp4_matrix_host(
     }
 }
 
-// Host reference Astra 1-AG shortlist rollout (greedy GCOUPLE=0):
+// Host reference 1-AG shortlist rollout (greedy GCOUPLE=0):
 // Given gathered `[world_size, K, S]` `ShortlistCandI8` candidates and `mk_embed [V_emb, 256]`,
 // performs the exact K-step deterministic rollout with canonical tie-breaking.
 inline void shortlist_1ag_rollout_host_ref(

@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_dspark_p17f.cuh — Pass 17F DSpark Drafter Latency Crusher
+// include/ds41_dspark_p17f.cuh — Pass 17F DSpark Drafter Latency Optimization
 //   (Blackwell GB10 sm_121a, 100% 0-ULP Bit-Exact, BINV=1, CUDA-Graph Safe)
 //
 // Three coordinated pillars gated by `DS41_DSPARK_FAST_P17F` (default 1):
@@ -889,7 +889,7 @@ inline cudaError_t restore_raw_head(p37d::HeadView view, const int8_t*& raw, cud
 }
 
 // ============================================================================
-// 4. Pass 17F.3: Crushed Asym-12 Wave-Parallel Markov Part + Parallel FinalPack
+// 4. Pass 17F.3: Fused Asym-12 Wave-Parallel Markov Part + Parallel FinalPack
 //    + 0-Stack-Frame Parallel Bayes-16 Scorer (100% 0-ULP Bit-Exact!)
 // ============================================================================
 

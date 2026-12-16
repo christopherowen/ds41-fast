@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // ds41_prefill_w1w3_p24d.cuh — Pass 24D: Blackwell sm_121a 96x192x128 TMA +
-//   `setmaxnreg` Warp-Specialized Prefill MoE W1W3 Crusher
+//   `setmaxnreg` Warp-Specialized Prefill MoE W1W3 Kernel
 //
 //   Pass 30C keeps one CTA per (expert, N tile) when
 //   DS41_P24D_MTILE_REUSE=1. The default is one CTA per M tile.

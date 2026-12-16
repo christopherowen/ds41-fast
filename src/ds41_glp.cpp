@@ -1,6 +1,11 @@
 #include "ds41_glp.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -315,6 +320,7 @@ bool read_float_meta(BinReader& r, uint32_t vtype, float& out) {
 
 bool parse_strict_uint(const std::string& s, int& out) {
     if (s.empty() || s.size() > 6) return false;
+    if (s.size() > 1 && s[0] == '0') return false; // reject leading zeros (e.g. direction.01)
     int val = 0;
     for (char ch : s) {
         if (ch < '0' || ch > '9') return false;
@@ -324,7 +330,8 @@ bool parse_strict_uint(const std::string& s, int& out) {
     return true;
 }
 
-// Parses layer index from canonical GLP tensor names:
+// Parses layer index from canonical Weightless GLP & ds41 tensor names:
+//   - "direction.<L>" (official msuiche/weightless GLP v1/v2/v3 spec)
 //   - "glp.layer.<L>.direction"
 //   - "glp.layers.<L>.direction"
 //   - "blk.<L>.glp.direction"
@@ -333,14 +340,54 @@ bool parse_glp_layer_index(const std::string& name, int& out_layer) {
     auto match_prefix_suffix = [&](const std::string& prefix, const std::string& suffix) -> bool {
         if (name.size() <= prefix.size() + suffix.size()) return false;
         if (name.compare(0, prefix.size(), prefix) != 0) return false;
-        if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
+        if (!suffix.empty() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
         const std::string mid = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
         return parse_strict_uint(mid, out_layer);
     };
-    return match_prefix_suffix("glp.layer.", ".direction") ||
+    return match_prefix_suffix("direction.", "") ||
+           match_prefix_suffix("glp.layer.", ".direction") ||
            match_prefix_suffix("glp.layers.", ".direction") ||
            match_prefix_suffix("blk.", ".glp.direction") ||
            match_prefix_suffix("layer.", ".direction");
+}
+
+bool parse_hex64(const std::string& hex, std::array<uint8_t, 32>& out) noexcept {
+    if (hex.size() != 64u) return false;
+    auto nibble = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < 32u; ++i) {
+        const int hi = nibble(hex[i * 2]);
+        const int lo = nibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+bool parse_layer_id_list(const std::string& csv, std::set<int>& out) {
+    out.clear();
+    if (csv.empty()) return false;
+    size_t pos = 0;
+    while (pos <= csv.size()) {
+        size_t comma = csv.find(',', pos);
+        if (comma == std::string::npos) comma = csv.size();
+        size_t b = pos;
+        size_t e = comma;
+        while (b < e && (csv[b] == ' ' || csv[b] == '\t')) ++b;
+        while (e > b && (csv[e - 1] == ' ' || csv[e - 1] == '\t')) --e;
+        int lid = -1;
+        if (!parse_strict_uint(csv.substr(b, e - b), lid) || lid < 0 || lid >= kMaxLayers) {
+            return false;
+        }
+        if (!out.insert(lid).second) return false;
+        if (comma == csv.size()) break;
+        pos = comma + 1;
+    }
+    return !out.empty();
 }
 
 inline size_t align_up(size_t value, size_t alignment) noexcept {
@@ -412,32 +459,53 @@ bool load_glp_gguf(
     float alpha_override
 ) {
     out = GlpFile{};
-    if (has_alpha_override && !std::isfinite(alpha_override)) {
-        set_err(err, "alpha_override must be finite");
-        return false;
+    if (has_alpha_override) {
+        if (!std::isfinite(alpha_override) || alpha_override < 0.0f || alpha_override > kGlpAlphaMax) {
+            set_err(err, "alpha_override must be finite and in [0.0, 8.0]");
+            return false;
+        }
     }
 
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
+    // Open non-blocking and require a regular file (refuse FIFOs, sockets, devices, directories).
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
         set_err(err, "failed to open GLP file: " + path);
         return false;
     }
-    const std::streamoff fsize = ifs.tellg();
-    if (fsize <= 0) {
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } fd_guard{fd};
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        set_err(err, "GLP path is not a regular file: " + path);
+        return false;
+    }
+    if (st.st_size <= 0) {
         set_err(err, "GLP file is empty");
         return false;
     }
     static constexpr size_t kMaxFileBytes = 256u * 1024u * 1024u;
-    if (static_cast<uint64_t>(fsize) > kMaxFileBytes) {
+    if (static_cast<uint64_t>(st.st_size) > kMaxFileBytes) {
         set_err(err, "GLP file exceeds 256 MiB safety cap");
         return false;
     }
 
-    std::vector<uint8_t> raw(static_cast<size_t>(fsize));
-    ifs.seekg(0, std::ios::beg);
-    if (!ifs.read(reinterpret_cast<char*>(raw.data()), fsize)) {
-        set_err(err, "failed to read GLP file bytes");
-        return false;
+    std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    while (got < raw.size()) {
+        const ssize_t n = ::read(fd, raw.data() + got, raw.size() - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            set_err(err, "failed to read GLP file bytes");
+            return false;
+        }
+        if (n == 0) {
+            set_err(err, "unexpected EOF reading GLP file");
+            return false;
+        }
+        got += static_cast<size_t>(n);
     }
 
     BinReader r{raw.data(), raw.size(), 0};
@@ -470,8 +538,17 @@ bool load_glp_gguf(
     bool has_glp_version = false;
     uint32_t glp_version = 0;
     std::string mode = "project";
+    bool has_hook_point = false;
+    std::string hook_point_str = kGlpHookPostLayer;
     std::string base_model;
+    std::string base_org;
+    std::string base_name;
+    bool has_file_alpha = false;
     float file_alpha = 1.0f;
+    bool has_declared_content_sha = false;
+    std::string declared_content_sha;
+    bool has_layer_ids_meta = false;
+    std::string layer_ids_meta;
     size_t alignment = 32;
     std::unordered_set<std::string> seen_keys;
 
@@ -487,12 +564,16 @@ bool load_glp_gguf(
             return false;
         }
 
-        if (key == "glp.version") {
+        if (key == "glp.version" || key == "glp.spec_version") {
             int64_t iv = 0;
             if (!read_integer_meta(r, vtype, iv) ||
                 iv < static_cast<int64_t>(kGlpMinVersion) ||
                 iv > static_cast<int64_t>(kGlpMaxVersion)) {
-                set_err(err, "glp.version must be 1 or 2");
+                set_err(err, "glp.spec_version/glp.version must be 1, 2, or 3");
+                return false;
+            }
+            if (has_glp_version && glp_version != static_cast<uint32_t>(iv)) {
+                set_err(err, "conflicting glp.version and glp.spec_version metadata");
                 return false;
             }
             glp_version = static_cast<uint32_t>(iv);
@@ -506,11 +587,41 @@ bool load_glp_gguf(
                 set_err(err, "unsupported glp.mode (only 'project' is supported)");
                 return false;
             }
-        } else if (key == "glp.alpha") {
-            if (!read_float_meta(r, vtype, file_alpha) || !std::isfinite(file_alpha)) {
-                set_err(err, "glp.alpha must be a finite float");
+        } else if (key == "glp.hook_point") {
+            if (vtype != GGUF_TYPE_STRING || !r.read_string(hook_point_str)) {
+                set_err(err, "glp.hook_point must be a string");
                 return false;
             }
+            if (hook_point_str != kGlpHookPostLayer && hook_point_str != kGlpHookHcFoldPreEngram) {
+                set_err(err, "unsupported glp.hook_point (expected 'residual_stream_post_layer' or 'hc_fold_pre_engram'): " + hook_point_str);
+                return false;
+            }
+            has_hook_point = true;
+        } else if (key == "glp.alpha" || key == "glp.alpha_default") {
+            float parsed_alpha = 0.0f;
+            if (!read_float_meta(r, vtype, parsed_alpha) || !std::isfinite(parsed_alpha) ||
+                parsed_alpha < 0.0f || parsed_alpha > kGlpAlphaMax) {
+                set_err(err, "glp.alpha/glp.alpha_default must be a finite float in [0.0, 8.0]");
+                return false;
+            }
+            if (has_file_alpha && file_alpha != parsed_alpha) {
+                set_err(err, "conflicting glp.alpha and glp.alpha_default metadata");
+                return false;
+            }
+            file_alpha = parsed_alpha;
+            has_file_alpha = true;
+        } else if (key == "glp.content_sha256") {
+            if (vtype != GGUF_TYPE_STRING || !r.read_string(declared_content_sha)) {
+                set_err(err, "glp.content_sha256 must be a string");
+                return false;
+            }
+            has_declared_content_sha = true;
+        } else if (key == "glp.layer_ids_zero_based") {
+            if (vtype != GGUF_TYPE_STRING || !r.read_string(layer_ids_meta)) {
+                set_err(err, "glp.layer_ids_zero_based must be a string");
+                return false;
+            }
+            has_layer_ids_meta = true;
         } else if (key == "glp.hidden_size") {
             int64_t iv = 0;
             if (!read_integer_meta(r, vtype, iv) || iv != static_cast<int64_t>(kExpectedHiddenSize)) {
@@ -530,6 +641,16 @@ bool load_glp_gguf(
                 return false;
             }
             alignment = static_cast<size_t>(iv);
+        } else if (key == "general.base_model.0.organization") {
+            if (vtype != GGUF_TYPE_STRING || !r.read_string(base_org)) {
+                set_err(err, "invalid string metadata for " + key);
+                return false;
+            }
+        } else if (key == "general.base_model.0.name") {
+            if (vtype != GGUF_TYPE_STRING || !r.read_string(base_name)) {
+                set_err(err, "invalid string metadata for " + key);
+                return false;
+            }
         } else if (key == "glp.base_model" || key == "glp.model" || key == "general.name") {
             std::string s;
             if (vtype != GGUF_TYPE_STRING || !r.read_string(s)) {
@@ -547,10 +668,29 @@ bool load_glp_gguf(
         }
     }
 
+    if (base_model.empty() && !base_org.empty() && !base_name.empty()) {
+        base_model = base_org + "/" + base_name;
+    }
+
     if (!has_glp_version) {
-        set_err(err, "missing required glp.version metadata");
+        set_err(err, "missing required glp.spec_version / glp.version metadata");
         return false;
     }
+    if (glp_version == 3u && !has_hook_point) {
+        set_err(err, "glp.spec_version=3 requires explicit glp.hook_point metadata");
+        return false;
+    }
+    if (hook_point_str == kGlpHookHcFoldPreEngram && glp_version < 3u) {
+        set_err(err, "glp.hook_point='hc_fold_pre_engram' requires glp.spec_version=3");
+        return false;
+    }
+    if (!has_file_alpha && !has_alpha_override) {
+        set_err(err, "missing glp.alpha / glp.alpha_default and no --glp-alpha override supplied");
+        return false;
+    }
+    const GlpHookPoint parsed_hook = (hook_point_str == kGlpHookHcFoldPreEngram)
+        ? GlpHookPoint::HcFoldPreEngram
+        : GlpHookPoint::PostLayerResidual;
 
     struct TensorEntry {
         std::string name;
@@ -684,7 +824,39 @@ bool load_glp_gguf(
         }
     );
 
-    const float eff_alpha = has_alpha_override ? alpha_override : file_alpha;
+    // Compute canonical content SHA-256 over raw FP32 tensor bytes in ascending layer order
+    // (matches msuiche/weightless glp.content_sha256 specification).
+    Sha256Ctx content_sha_ctx;
+    for (const auto& entry : loaded_layers) {
+        content_sha_ctx.update(
+            reinterpret_cast<const uint8_t*>(entry.direction.data()),
+            entry.direction.size() * sizeof(float));
+    }
+    const auto content_digest = content_sha_ctx.finish();
+    const std::string content_hex = sha256_to_hex(content_digest);
+
+    if (has_declared_content_sha) {
+        std::array<uint8_t, 32> decl_bytes{};
+        if (!parse_hex64(declared_content_sha, decl_bytes)) {
+            set_err(err, "glp.content_sha256 must be 64 hex digits");
+            return false;
+        }
+        if (decl_bytes != content_digest) {
+            set_err(err, "glp.content_sha256 mismatch against direction tensor bytes");
+            return false;
+        }
+    }
+
+    if (has_layer_ids_meta) {
+        std::set<int> declared_layers;
+        if (!parse_layer_id_list(layer_ids_meta, declared_layers) || declared_layers != seen_layers) {
+            set_err(err, "glp.layer_ids_zero_based does not match direction tensor layer indices");
+            return false;
+        }
+    }
+
+    const float raw_eff_alpha = has_alpha_override ? alpha_override : file_alpha;
+    const float eff_alpha = (raw_eff_alpha == 0.0f) ? 0.0f : raw_eff_alpha;
     const auto file_digest = sha256_bytes(raw.data(), raw.size());
     const std::string file_hex = sha256_to_hex(file_digest);
 
@@ -692,11 +864,15 @@ bool load_glp_gguf(
     out.gguf_version = version;
     out.glp_version = glp_version;
     out.mode = std::move(mode);
+    out.hook_point_str = std::move(hook_point_str);
+    out.hook_point = parsed_hook;
     out.base_model = std::move(base_model);
-    out.file_alpha = file_alpha;
+    out.file_alpha = has_file_alpha ? ((file_alpha == 0.0f) ? 0.0f : file_alpha) : 0.0f;
     out.effective_alpha = eff_alpha;
     out.file_sha256 = file_digest;
     out.file_sha256_hex = file_hex;
+    out.content_sha256 = content_digest;
+    out.content_sha256_hex = content_hex;
     out.cache_namespace_id = compute_glp_cache_namespace(
         out.file_sha256_hex,
         out.effective_alpha,
@@ -718,29 +894,7 @@ bool write_synthetic_glp_gguf(
         return false;
     }
 
-    BinWriter w;
-    w.write_le(kGgufMagic);
-    w.write_le(spec.gguf_version);
-    w.write_le(static_cast<uint64_t>(spec.layer_dirs.size()));
-
-    uint64_t kv_count = 5; // glp.version, glp.mode, glp.alpha, glp.rank, general.alignment
-    if (!spec.base_model.empty()) ++kv_count;
-    if (spec.write_hidden_size_meta) ++kv_count;
-    w.write_le(kv_count);
-
-    w.write_kv_u32("glp.version", spec.glp_version);
-    w.write_kv_str("glp.mode", spec.mode);
-    w.write_kv_f32("glp.alpha", spec.alpha);
-    w.write_kv_u32("glp.rank", 1u);
-    w.write_kv_u32("general.alignment", spec.alignment);
-    if (!spec.base_model.empty()) {
-        w.write_kv_str("glp.base_model", spec.base_model);
-    }
-    if (spec.write_hidden_size_meta) {
-        w.write_kv_u32("glp.hidden_size", spec.hidden_size_meta);
-    }
-
-    // Prepare payload buffers and compute relative offsets
+    // Prepare payload buffers first so optional content_sha256 and layer_ids can be emitted in metadata.
     std::vector<std::vector<float>> payloads;
     payloads.reserve(spec.layer_dirs.size());
     std::vector<uint64_t> offsets;
@@ -763,9 +917,70 @@ bool write_synthetic_glp_gguf(
         payloads.push_back(std::move(vec));
     }
 
+    std::string computed_content_sha;
+    std::string computed_layer_ids;
+    if (spec.write_content_sha256 || spec.write_layer_ids) {
+        std::vector<size_t> order(spec.layer_dirs.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return spec.layer_dirs[a].first < spec.layer_dirs[b].first;
+        });
+        Sha256Ctx sha_ctx;
+        for (size_t k = 0; k < order.size(); ++k) {
+            const size_t idx = order[k];
+            sha_ctx.update(
+                reinterpret_cast<const uint8_t*>(payloads[idx].data()),
+                payloads[idx].size() * sizeof(float));
+            if (k > 0) computed_layer_ids.push_back(',');
+            computed_layer_ids += std::to_string(spec.layer_dirs[idx].first);
+        }
+        computed_content_sha = spec.content_sha256_override.empty()
+            ? sha256_to_hex(sha_ctx.finish())
+            : spec.content_sha256_override;
+        if (!spec.layer_ids_override.empty()) {
+            computed_layer_ids = spec.layer_ids_override;
+        }
+    }
+
+    BinWriter w;
+    w.write_le(kGgufMagic);
+    w.write_le(spec.gguf_version);
+    w.write_le(static_cast<uint64_t>(spec.layer_dirs.size()));
+
+    uint64_t kv_count = 5; // version, mode, alpha, rank, general.alignment
+    if (!spec.hook_point.empty()) ++kv_count;
+    if (!spec.base_model.empty()) ++kv_count;
+    if (spec.write_hidden_size_meta) ++kv_count;
+    if (spec.write_content_sha256) ++kv_count;
+    if (spec.write_layer_ids) ++kv_count;
+    w.write_le(kv_count);
+
+    w.write_kv_u32(spec.use_weightless_keys ? "glp.spec_version" : "glp.version", spec.glp_version);
+    w.write_kv_str("glp.mode", spec.mode);
+    if (!spec.hook_point.empty()) {
+        w.write_kv_str("glp.hook_point", spec.hook_point);
+    }
+    w.write_kv_f32(spec.use_weightless_keys ? "glp.alpha_default" : "glp.alpha", spec.alpha);
+    w.write_kv_u32("glp.rank", 1u);
+    w.write_kv_u32("general.alignment", spec.alignment);
+    if (!spec.base_model.empty()) {
+        w.write_kv_str("glp.base_model", spec.base_model);
+    }
+    if (spec.write_hidden_size_meta) {
+        w.write_kv_u32("glp.hidden_size", spec.hidden_size_meta);
+    }
+    if (spec.write_content_sha256) {
+        w.write_kv_str("glp.content_sha256", computed_content_sha);
+    }
+    if (spec.write_layer_ids) {
+        w.write_kv_str("glp.layer_ids_zero_based", computed_layer_ids);
+    }
+
     for (size_t i = 0; i < spec.layer_dirs.size(); ++i) {
         const int layer_idx = spec.layer_dirs[i].first;
-        const std::string tname = "glp.layer." + std::to_string(layer_idx) + ".direction";
+        const std::string tname = spec.use_weightless_keys
+            ? ("direction." + std::to_string(layer_idx))
+            : ("glp.layer." + std::to_string(layer_idx) + ".direction");
         w.write_string(tname);
         w.write_le(static_cast<uint32_t>(1u)); // 1D vector
         w.write_le(static_cast<uint64_t>(payloads[i].size()));
@@ -815,6 +1030,74 @@ void apply_glp_rows_cpu(float* x, const float* dir, int active_m, int H, float a
     if (!x || !dir || active_m <= 0 || H <= 0) return;
     for (int m = 0; m < active_m; ++m) {
         apply_glp_row_cpu(x + static_cast<size_t>(m) * static_cast<size_t>(H), dir, H, alpha);
+    }
+}
+
+float bf16_to_f32_cpu(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+uint16_t f32_to_bf16_rn_cpu(float v) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u); // quiet NaN
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t rounding_bias = 0x00007FFFu + lsb;
+    return static_cast<uint16_t>((u + rounding_bias) >> 16);
+}
+
+void apply_glp_row_bf16_cpu(uint16_t* row, const float* dir, int H, float alpha) {
+    if (alpha == 0.0f) return; // Bit-exact 0-ULP no-op
+    if (!row || !dir || H <= 0) return;
+
+    double dot = 0.0;
+    for (int h = 0; h < H; ++h) {
+        dot += static_cast<double>(bf16_to_f32_cpu(row[h])) * static_cast<double>(dir[h]);
+    }
+    const float neg_alpha_dot = -alpha * static_cast<float>(dot);
+    if (neg_alpha_dot == 0.0f) return;
+    for (int h = 0; h < H; ++h) {
+        const float x = bf16_to_f32_cpu(row[h]);
+        row[h] = f32_to_bf16_rn_cpu(std::fmaf(neg_alpha_dot, dir[h], x));
+    }
+}
+
+void apply_glp_rows_bf16_cpu(uint16_t* x, const float* dir, int active_m, int H, float alpha) {
+    if (alpha == 0.0f) return;
+    if (!x || !dir || active_m <= 0 || H <= 0) return;
+    for (int m = 0; m < active_m; ++m) {
+        apply_glp_row_bf16_cpu(x + static_cast<size_t>(m) * static_cast<size_t>(H), dir, H, alpha);
+    }
+}
+
+void apply_glp_mhc4_mean_bf16_cpu(uint16_t* h4, const float* dir, int active_tokens, int H, float alpha) {
+    if (alpha == 0.0f) return; // Bit-exact 0-ULP no-op
+    if (!h4 || !dir || active_tokens <= 0 || H <= 0) return;
+    const size_t stride4 = static_cast<size_t>(kMhcStreams) * static_cast<size_t>(H);
+    for (int t = 0; t < active_tokens; ++t) {
+        uint16_t* tok = h4 + static_cast<size_t>(t) * stride4;
+        double dot = 0.0;
+        for (int h = 0; h < H; ++h) {
+            const float mean_h = 0.25f * (
+                bf16_to_f32_cpu(tok[0 * H + h]) +
+                bf16_to_f32_cpu(tok[1 * H + h]) +
+                bf16_to_f32_cpu(tok[2 * H + h]) +
+                bf16_to_f32_cpu(tok[3 * H + h]));
+            dot += static_cast<double>(mean_h) * static_cast<double>(dir[h]);
+        }
+        const float neg_alpha_dot = -alpha * static_cast<float>(dot);
+        if (neg_alpha_dot == 0.0f) continue;
+        for (int s = 0; s < kMhcStreams; ++s) {
+            uint16_t* row = tok + static_cast<size_t>(s) * static_cast<size_t>(H);
+            for (int h = 0; h < H; ++h) {
+                row[h] = f32_to_bf16_rn_cpu(std::fmaf(neg_alpha_dot, dir[h], bf16_to_f32_cpu(row[h])));
+            }
+        }
     }
 }
 

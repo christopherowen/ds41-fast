@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_prefill_attn_opt.cuh — Pass 13D 0-ULP Exact Prefill Dense
-//   MXFP8/BF16 GEMM & SWA-128 + CSA2 Top-512 FlashAttention TC Crusher
+//   MXFP8/BF16 GEMM & SWA-128 + CSA2 Top-512 FlashAttention TC Kernels
 //   (NVIDIA Blackwell GB10 sm_121a: 48 SMs, 24 MiB L2)
 //
 // Self-contained header in `namespace ds41::prefill_attn_opt` with zero symbol
@@ -268,7 +268,7 @@ __device__ __forceinline__ uint32_t pa_load_u32_scale(const uint8_t* p) {
 }
 
 // ============================================================================
-// 1. Prefill Dense MXFP8 GEMM Crusher A: 128x128x64 3-Stage 256T TRUE 2-CTA/SM
+// 1. Prefill Dense MXFP8 GEMM A: 128x128x64 3-Stage 256T 2-CTA/SM
 //    - SMEM = 49,944 B <= 50,176 B -> GUARANTEED 2 CTAs/SM (16 warps/SM)!
 //    - 2x arithmetic intensity vs 64x128 (64x32/warp = 16 MMAs per kb_in, 0.375 ldmatrix/MMA!)
 //    - Native Blackwell `byte_id=0..1` direct UE8M0 scale selection (ZERO bit shifts!)
@@ -913,7 +913,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_shared_w1w3_128x64_k64_s3_k
 }
 
 // ============================================================================
-// 3. Prefill Dense BF16 GEMM Crusher: 64x128x64 2-Stage 256T TRUE 2-CTA/SM
+// 3. Prefill Dense BF16 GEMM: 64x128x64 2-Stage 256T 2-CTA/SM
 //    - Saturates GB10 BF16 TC + DRAM on Router (N=384) & Compressor (N=512)!
 //    - SMEM = 49,152 B -> TRUE 2 CTAs/SM (16 warps/SM)!
 //    - W pinned in L2 (`evict_last`), X streamed (`evict_first`), L2-swizzled CTAs!
@@ -1140,7 +1140,7 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_bf16_64x128_k64_opt_kernel(
 }
 
 // ============================================================================
-// 4. Prefill SWA-128 + CSA2 Top-512 MQA FlashAttention TC Crusher (0-ULP Exact!)
+// 4. Prefill SWA-128 + CSA2 Top-512 MQA FlashAttention TC (0-ULP Exact)
 //    128T (4 Warps) x 2 CTAs/SM (50,176 B SMEM exact, 225 regs, 0 spills!)
 //    - 3-Stage Zero-Stall Warp-Parallel Top-512 Prefetch:
 //        * Stage 1 (before dequant): lanes 0..7 load `comp_topk` (L2::evict_first)

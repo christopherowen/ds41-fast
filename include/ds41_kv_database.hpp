@@ -15,7 +15,7 @@
 namespace ds41 {
 
 // ============================================================================
-// Fable #D Breakthroughs #3 & #4 + Astra #E §E9-E10:
+// Content-Addressed Prefix KV Cache & Shared-Load Planner:
 //   1. ContentAddressedKvDb        (RAM + NVMe, 890 B/tok/rank, 0-ULP Prefix DAG)
 //   2. SharedLoadFlashMlaPlanner   (Shared-Prefix Wave Planner for F forks)
 //   3. ShadowRerenderScheduler     (Tool-Call Window Speculative Post-Tool Prefill)
@@ -158,7 +158,7 @@ inline ChunkKey128 compute_kv_chunk_key(
 }
 
 // ============================================================================
-// 1. ContentAddressedKvDb (Fable #D Breakthrough #3 + Astra #E §E9)
+// 1. ContentAddressedKvDb
 // ============================================================================
 enum class KvStorageTier : uint8_t {
     kNone = 0,
@@ -1015,7 +1015,7 @@ private:
 };
 
 // ============================================================================
-// 2. SharedLoadFlashMlaPlanner (Astra #E §E10)
+// 2. SharedLoadFlashMlaPlanner
 //
 // Groups F concurrent agentic forks sharing physical RAM prefix pages in
 // ContentAddressedKvDb into Shared-Prefix Waves so FlashMLA loads the shared
@@ -1438,7 +1438,7 @@ private:
 };
 
 // ============================================================================
-// 3. ShadowRerenderScheduler (Fable #D Breakthrough #4)
+// 3. ShadowRerenderScheduler
 //
 // Exploits the 100-2000 ms external tool-execution window to speculatively
 // prefill the canonicalized post-tool assistant prefix (e.g., with <think>...</think>

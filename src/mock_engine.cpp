@@ -1,13 +1,19 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
+#include "ds41_glp.hpp"
 #include "ds41_kv_state.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_vision_inject.hpp"
 
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <new>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -23,6 +29,10 @@ struct MockReq {
 
 struct ds41_engine_t {
     ds41_init_cfg_t cfg{};
+    ds41::GlpFile glp_file{};
+    uint16_t glp_steered_layers = 0u;
+    uint64_t startup_digest = 0xD541121400000001ULL;
+    uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
     std::mutex mu;
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41_metrics_t metrics{};
@@ -32,14 +42,52 @@ extern "C" {
 
 ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out_engine) {
     if (!cfg || !out_engine) return DS41_ERR_INVALID_ARG;
+    *out_engine = nullptr;
     if (cfg->abi_version != DS41_ABI_VERSION) return DS41_ERR_ABI_MISMATCH;
     if (cfg->max_slots == 0 || cfg->max_slots > static_cast<uint32_t>(ds41::kMaxSlots)) {
         return DS41_ERR_INVALID_ARG;
     }
-    auto* eng = new ds41_engine_t();
-    eng->cfg = *cfg;
-    *out_engine = eng;
-    return DS41_OK;
+    if (cfg->reserved_flags[0] != 0u || cfg->reserved_flags[1] != 0u) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    const bool has_glp_path = (cfg->glp_path != nullptr && cfg->glp_path[0] != '\0');
+    if (cfg->glp_has_alpha != 0u && !has_glp_path) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    const bool has_vision_pack = (cfg->vision_pack_path != nullptr && cfg->vision_pack_path[0] != '\0');
+    if (has_vision_pack && cfg->enable_vision == 0u) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    try {
+        auto eng = std::make_unique<ds41_engine_t>();
+        eng->cfg = *cfg;
+        if (has_glp_path) {
+            std::string glp_err;
+            if (!ds41::load_glp_gguf(cfg->glp_path, eng->glp_file, &glp_err,
+                                     cfg->glp_has_alpha != 0u, cfg->glp_alpha)) {
+                std::fprintf(stderr, "[ds41_mock] GLP load failed: %s\n", glp_err.c_str());
+                return DS41_ERR_INVALID_ARG;
+            }
+            eng->glp_steered_layers = static_cast<uint16_t>(eng->glp_file.layers.size());
+            eng->cache_namespace_id = eng->glp_file.cache_namespace_id;
+            // Mix full effective GLP digest into startup_digest so any GLP/alpha difference is observable.
+            uint64_t h = eng->startup_digest;
+            for (uint8_t b : eng->glp_file.effective_digest) {
+                h ^= static_cast<uint64_t>(b);
+                h *= 1099511628211ULL;
+            }
+            eng->startup_digest = h;
+            if (eng->glp_file.is_noop()) {
+                std::vector<ds41::GlpLayerDirection>().swap(eng->glp_file.layers);
+            }
+        }
+        *out_engine = eng.release();
+        return DS41_OK;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
 }
 
 void ds41_engine_destroy(ds41_engine_t* engine) {
@@ -53,12 +101,30 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     out_info->capabilities = DS41_CAP_LOSSLESS_0ULP | DS41_CAP_REUSE_EXACT |
                              DS41_CAP_DSPARK_NATIVE | DS41_CAP_SKELETON_SAM |
                              DS41_CAP_CONF_ROW_ALLOC | DS41_CAP_SHORT_PF_INTERLV |
-                             DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_VISION_PACK_1214;
-    out_info->startup_digest = 0xD541121400000001ULL;
+                             DS41_CAP_ENGRAM_DRAFT_PF | DS41_CAP_WEIGHTLESS_GLP |
+                             (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL);
+    out_info->startup_digest = engine->startup_digest;
+    out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;
     out_info->kv_pool_tokens = engine->cfg.kv_pool_tokens ? engine->cfg.kv_pool_tokens : 2097152u;
     out_info->max_slots = engine->cfg.max_slots;
     out_info->prefill_shared_replicated = engine->cfg.enable_prefill_repl ? 1u : 0u;
+    out_info->glp_alpha = engine->glp_file.enabled ? engine->glp_file.effective_alpha : 0.0f;
+    out_info->glp_steered_layers = engine->glp_steered_layers;
+    out_info->glp_enabled = engine->glp_file.enabled ? 1u : 0u;
+    out_info->glp_active =
+        (engine->glp_file.enabled && !engine->glp_file.is_noop() && engine->glp_steered_layers > 0u) ? 1u : 0u;
+    out_info->glp_hook_point = !engine->glp_file.enabled
+        ? DS41_GLP_HOOK_NONE
+        : (engine->glp_file.hook_point == ds41::GlpHookPoint::HcFoldPreEngram
+               ? DS41_GLP_HOOK_HC_FOLD_PRE_ENGRAM
+               : DS41_GLP_HOOK_POST_LAYER_RESIDUAL);
+    out_info->vision_active = engine->cfg.enable_vision ? 1u : 0u;
+    out_info->vision_weights_zero_copy =
+        (engine->cfg.enable_vision &&
+         (engine->cfg.vision_pack_path == nullptr || engine->cfg.vision_pack_path[0] == '\0'))
+            ? 1u
+            : 0u;
     std::snprintf(out_info->engine_name, sizeof(out_info->engine_name), "ds41-fast-mock-v1");
     return DS41_OK;
 }
@@ -89,6 +155,43 @@ ds41_status_t ds41_engine_submit(
     return DS41_OK;
 }
 
+ds41_status_t ds41_engine_submit_vl(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_image_input_t* images,
+    size_t num_images
+) {
+    try {
+        if (num_images == 0u) {
+            return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+        }
+        if (!engine || !params || !prompt_tokens || !images) return DS41_ERR_INVALID_ARG;
+        if (!engine->cfg.enable_vision) return DS41_ERR_INVALID_ARG;
+        std::vector<ds41::vision::ImageSpanMeta> spans(num_images);
+        for (size_t i = 0u; i < num_images; ++i) {
+            if (!images[i].patches_f32) return DS41_ERR_INVALID_ARG;
+            spans[i] = {
+                images[i].n_vit_h,
+                images[i].n_vit_w,
+                images[i].n_llm_h,
+                images[i].n_llm_w,
+                images[i].span_start,
+                images[i].span_len,
+            };
+        }
+        if (!ds41::vision::validate_vl_image_spans(prompt_tokens, prompt_len, spans.data(), spans.size())) {
+            return DS41_ERR_INVALID_ARG;
+        }
+        return ds41_engine_submit(engine, params, prompt_tokens, prompt_len);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
 ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
     if (!engine) return DS41_ERR_INVALID_ARG;
     std::lock_guard<std::mutex> lk(engine->mu);
@@ -96,6 +199,21 @@ ds41_status_t ds41_engine_cancel(ds41_engine_t* engine, uint64_t request_id) {
     if (it == engine->reqs.end()) return DS41_ERR_NOT_FOUND;
     it->second.cancelled = true;
     return DS41_OK;
+}
+
+ds41_status_t ds41_engine_abort_all(ds41_engine_t* engine) {
+    if (!engine) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        engine->reqs.clear();
+        engine->metrics.active_slots = 0u;
+        engine->metrics.kv_used_tokens = 0u;
+        return DS41_OK;
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
 }
 
 ds41_status_t ds41_engine_step(

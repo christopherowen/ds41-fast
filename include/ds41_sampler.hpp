@@ -9,7 +9,7 @@
 namespace ds41 {
 
 // ============================================================================
-// Exact FP64 Philox4x32-10 Coupled Gumbel-Max Sampler (Fable-reviewed)
+// Exact FP64 Philox4x32-10 Coupled Gumbel-Max Sampler
 //
 // Fixes & Guarantees:
 //  1. Uses 52 random bits mapped to u = (bits52 + 0.5) * 2^-52:

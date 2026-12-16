@@ -1,5 +1,5 @@
 // ============================================================================
-// include/ds41_prefill_opt.cuh — Pass 7B 0-ULP Exact Prefill Compute Crusher
+// include/ds41_prefill_opt.cuh — Pass 7B 0-ULP Exact Prefill Compute Kernels
 //                                (Blackwell GB10 sm_121a, M >= 129 ONLY)
 //
 // Included inside `namespace ds41::runtime { namespace { ... } }` from
@@ -2069,7 +2069,7 @@ __global__ __maxnreg__(112) void rt_prefill_moe_w2_c4_opt_kernel(
                     if (lane == 0) ready = (dev_ld_acquire_gpu_u32(tptr) == slot) ? 1 : 0;
                     ready = __shfl_sync(0xFFFFFFFFu, ready, 0);
                     if (!ready) continue;
-                    // Pass 13-AstraFix P1-2: Establish warp-wide memory ordering after lane-0
+                    // Pass 13 P1-2: Establish warp-wide memory ordering after lane-0
                     // acquire-gpu load before any lane reads global partial sums!
                     __syncwarp();
 

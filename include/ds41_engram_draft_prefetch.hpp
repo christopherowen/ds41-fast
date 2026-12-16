@@ -345,7 +345,8 @@ inline void build_incremental_toks4(
     int32_t stride,
     int32_t bi,
     int32_t depth,
-    int64_t out_toks4[4]
+    int64_t out_toks4[4],
+    bool mask_vision_boundary = false
 ) noexcept {
     auto tok_at_rel = [&](int32_t rel_d) noexcept -> int64_t {
         // rel_d >= 0 => draft_toks[rel_d]
@@ -364,9 +365,16 @@ inline void build_incremental_toks4(
         return static_cast<int64_t>(ds41::kEngramPadTokenId);
     };
     out_toks4[0] = tok_at_rel(depth);
-    out_toks4[1] = tok_at_rel(depth - 1);
-    out_toks4[2] = tok_at_rel(depth - 2);
-    out_toks4[3] = tok_at_rel(depth - 3);
+    out_toks4[1] = ds41::kEngramPadTokenId;
+    out_toks4[2] = ds41::kEngramPadTokenId;
+    out_toks4[3] = ds41::kEngramPadTokenId;
+    if (!mask_vision_boundary || out_toks4[0] != static_cast<int64_t>(ds41::kImageTokenId)) {
+        for (int32_t sh = 1; sh < 4; ++sh) {
+            const int64_t tv = tok_at_rel(depth - sh);
+            if (mask_vision_boundary && tv == static_cast<int64_t>(ds41::kImageTokenId)) break;
+            out_toks4[sh] = tv;
+        }
+    }
 }
 
 } // namespace ds41::engram_dpf

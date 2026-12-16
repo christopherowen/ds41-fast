@@ -14,7 +14,7 @@
 //        - EPILOGUE=3: Fused MXFP8 re-quant (`wo_a` grouped)
 //   4. Fused Blackwell MXFP4 Sharded QKV + Direct-MR QKV AllGather (`QkvDirectMrSink`)
 //   5. Fused Blackwell MXFP4 Shared Expert `W1 + W3 + SwiGLU + MXFP8 Quant`
-//   6. Astra 1-AG Top-128 Shortlist Extract + 0-Barrier K-Step GPU Rollout
+//   6. 1-AG Top-128 Shortlist Extract + 0-Barrier K-Step GPU Rollout
 // ============================================================================
 
 #include "ds41_dspark_diet_p20a.hpp"
@@ -1204,7 +1204,7 @@ inline void launch_dspark_shared_w1w3_swiglu_quant_mxfp4_p20a(
 }
 
 // ============================================================================
-// 6. Bonus: Astra 1-AG Top-128 Shortlist Extract + 0-Barrier K-Step GPU Rollout
+// 6. Bonus: 1-AG Top-128 Shortlist Extract + 0-Barrier K-Step GPU Rollout
 //    Deletes 4 of 5 serial RoCE barriers in Gumbel-free (`GCOUPLE=0`) TP4 mode!
 // ============================================================================
 

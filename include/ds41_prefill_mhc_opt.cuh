@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_prefill_mhc_opt.cuh — Pass 13E 0-ULP Exact Prefill mHC + W2
-//                                    Compute & Memory Bandwidth Crusher
+//                                    Compute & Memory Bandwidth Optimization
 //                                    (Blackwell GB10 sm_121a)
 //
 // Included inside `namespace ds41::runtime { namespace { ... } }` from
@@ -98,7 +98,7 @@ inline int ds41_mhc_p13e_grid(int M, int sm_count = 48, int write_x_norm = 1) {
 // 1. Pass 13E Super-Fused Prefill mHC Kernel (`M_TILE=16`, 128T, 2 CTAs/SM):
 //    - FP32 Knuth TwoSum `(hi, lo)` flushed ONCE per d_blk -> eliminates GB10's
 //      1/64-rate FP64 pipe bottleneck (40x fewer FP64 ops!) while preserving
-//      0-ULP exact parity (including Astra P0-6 high-dynamic-range witness!).
+//      0-ULP exact parity (including high-dynamic-range inputs).
 //    - Vectorized range check across 4 pairs per stream (4 checks/d_blk instead
 //      of 40!) with exact FP64 fallback for extreme BF16 exponents (<2^-62 or >=2^64).
 //    - Persistent grid support + L2-pinned `out_x_norm` scratch reuse when
@@ -456,7 +456,7 @@ __global__ __launch_bounds__(128, 2) void rt_mhc_post_update_next_fused_p13e_ker
 }
 
 // ============================================================================
-// 1b. Pass 16C (Fable h4_b-Skip): 0-ULP Exact Fused FFN Post-Update + Next
+// 1b. Pass 16C (h4_b-Skip): 0-ULP Exact Fused FFN Post-Update + Next
 //     Attn Pre-mHC with On-The-Fly BF16-Rounded h4_b Recompute!
 //     - Eliminates the 167.8 MB intermediate h4_b DRAM write after attention
 //       (recomputes bit-exact BF16-rounded h4_b from h4_a + 41.9 MB attn_sub_bf16).

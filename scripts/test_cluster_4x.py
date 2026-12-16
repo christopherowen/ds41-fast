@@ -1,4 +1,4 @@
-"""Offline v0.6 launcher checks. No SSH, listeners or model files required."""
+"""Offline v0.7 launcher checks. No SSH, listeners or model files required."""
 
 import os
 from pathlib import Path
@@ -33,7 +33,8 @@ class LauncherTests(unittest.TestCase):
     def test_defaults_and_roles(self):
         for config in ("", EXAMPLE.read_text()):
             out = self.invoke("--port", "8200", config=config)
-            self.assertIn("v0.6 TP4", out)
+            self.assertIn("v0.7 TP4", out)
+            self.assertIn("glp=off", out)
             self.assertNotIn("--glp", out)
             self.assertEqual(out.count("--bind"), 1)
             self.assertIn("--bind 127.0.0.1:8200", out)
@@ -89,19 +90,112 @@ class LauncherTests(unittest.TestCase):
         self.invoke(DS41_KV_TOKENS="2048", DS41_MAX_MODEL_LEN="2049", reject="cannot exceed")
 
     def test_unsupported_and_reserved_flags(self):
-        for flag, value in (("--glp", "vector"), ("--glp-alpha", "1"), ("--bind", "0.0.0.0:8199")):
-            reason = "127.0.0.1" if flag == "--bind" else "GLP"
-            for args in ([flag, value], [f"{flag}={value}"]):
-                self.invoke(*args, reject=reason)
-                self.invoke(config=f"DS41_EXTRA_ARGS=({' '.join(args)})", reject=reason)
-        for key in ("DS41_GLP_FILE", "DS41_GLP_ALPHA"):
-            self.invoke(reject="GLP", **{key: "1"})
-            self.invoke(config=f"{key}=1", reject="GLP")
-            self.invoke(config=f"DS41_ENV=({key}=1)", reject="GLP")
+        for args in (["--bind", "0.0.0.0:8199"], ["--bind=0.0.0.0:8199"]):
+            self.invoke(*args, reject="127.0.0.1")
+            self.invoke(config=f"DS41_EXTRA_ARGS=({' '.join(args)})", reject="127.0.0.1")
+        for args in (["--glp", "vector"], ["--glp=vector"], ["--glp-alpha", "1"], ["--glp-alpha=1"]):
+            self.invoke(config=f"DS41_EXTRA_ARGS=({' '.join(args)})", reject="cannot override")
+        for key in ("DS41_GLP_FILE", "DS41_GLP_ALPHA", "DS41_VISION", "DS41_VISION_PACK"):
+            self.invoke(config=f"DS41_ENV=({key}=1)", reject="cannot override")
         for flag in ("--worker", "--rank=1", "--world-size=1", "--max-slots=0",
                      "--lib=/tmp/a.so", "--pack=/tmp/r.ds41", "--peers=10.0.0.1:1",
                      "--verbs=roce", "--tokenizer=/tmp/tok.json"):
             self.invoke(config=f"DS41_EXTRA_ARGS=({flag})", reject="cannot override")
+
+    def test_glp_opt_in_and_validation(self):
+        # 1. Valid CLI opt-in GLP (with and without spaces, ~/..., and --glp-alpha)
+        out = self.invoke("--glp", "/path/with spaces/my vector.gguf", "--glp-alpha", "0")
+        self.assertIn("glp=/path/with spaces/my vector.gguf(alpha=0)", out)
+        self.assertEqual(out.count("--glp /path/with spaces/my vector.gguf --glp-alpha 0"), 4)
+
+        out = self.invoke("--glp=~/my vectors/v3.gguf", "--glp-alpha=0.65")
+        self.assertIn("glp=~/my vectors/v3.gguf(alpha=0.65)", out)
+        self.assertEqual(out.count("--glp ~/my vectors/v3.gguf --glp-alpha 0.65"), 4)
+
+        out = self.invoke(DS41_GLP_FILE="/opt/glp/dir.gguf", DS41_GLP_ALPHA="1.25")
+        self.assertIn("glp=/opt/glp/dir.gguf(alpha=1.25)", out)
+        self.assertEqual(out.count("--glp /opt/glp/dir.gguf --glp-alpha 1.25"), 4)
+
+        out = self.invoke(config='DS41_GLP_FILE="~/vectors/a b.gguf"\nDS41_GLP_ALPHA=0.5\n')
+        self.assertIn("glp=~/vectors/a b.gguf(alpha=0.5)", out)
+        self.assertEqual(out.count("--glp ~/vectors/a b.gguf --glp-alpha 0.5"), 4)
+
+        # 2. Reject empty values, flag-like values, duplicates, and --glp-alpha without --glp
+        for bad_args, err_sub in (
+            (["--glp", ""], "--glp requires"),
+            (["--glp="], "--glp requires"),
+            (["--glp", "--glp-alpha=0.5"], "--glp requires"),
+            (["--glp=--dry-run"], "--glp requires"),
+            (["--glp", "a.gguf", "--glp", "b.gguf"], "duplicate --glp"),
+            (["--glp=a.gguf", "--glp=b.gguf"], "duplicate --glp"),
+            (["--glp", "a.gguf", "--glp=b.gguf"], "duplicate --glp"),
+            (["--glp", "a.gguf", "--glp-alpha", ""], "--glp-alpha requires"),
+            (["--glp", "a.gguf", "--glp-alpha="], "--glp-alpha requires"),
+            (["--glp", "a.gguf", "--glp-alpha", "--port"], "--glp-alpha requires"),
+            (["--glp", "a.gguf", "--glp-alpha=--dry-run"], "--glp-alpha requires"),
+            (["--glp", "a.gguf", "--glp-alpha", "0", "--glp-alpha", "1"], "duplicate --glp-alpha"),
+            (["--glp", "a.gguf", "--glp-alpha=0", "--glp-alpha=1"], "duplicate --glp-alpha"),
+            (["--glp-alpha", "0.5"], "requires --glp"),
+            (["--glp-alpha=0"], "requires --glp"),
+            (["--glp", "a.gguf", "--glp-alpha", "-0.1"], "DS41_GLP_ALPHA"),
+            (["--glp", "a.gguf", "--glp-alpha", "8.1"], "DS41_GLP_ALPHA"),
+            (["--glp", "a.gguf", "--glp-alpha", "nan"], "DS41_GLP_ALPHA"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                self.invoke(*bad_args, reject=err_sub)
+
+        self.invoke(DS41_GLP_ALPHA="0.5", reject="requires --glp")
+        self.invoke(config="DS41_GLP_ALPHA=0.5\n", reject="requires --glp")
+
+        # 3. Missing value before --dry-run MUST fail at CLI parse without ever touching SSH!
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+        base_env["DS41_SSH"] = "false"
+        base_env["DS41_PEERS"] = "10.0.0.1:29610,10.0.0.2:29610,10.0.0.3:29610,10.0.0.4:29610"
+        for bad_cli, err_sub in (
+            (["--glp", "--dry-run"], "--glp requires"),
+            (["--glp", "vec.gguf", "--glp-alpha", "--dry-run"], "--glp-alpha requires"),
+        ):
+            res = subprocess.run(["bash", START, *bad_cli], env=base_env,
+                                 capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(err_sub, res.stderr)
+
+        # 4. Verify remote LAUNCH_SCRIPT expands ~/... GLP and vision-pack paths identically to
+        #    PREFLIGHT_SCRIPT while preserving spaces as a single argument!
+        start_src = START.read_text()
+        self.assertIn(
+            'GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21',
+            start_src,
+        )
+        self.assertIn('GLP_FILE="$(expand "$GLP_IN")"', start_src)
+        self.assertIn('VIS_PACK_FILE="$(expand "$VIS_PACK_IN")"', start_src)
+        with tempfile.TemporaryDirectory() as work:
+            home = Path(work) / "remote home"
+            glp_rel = "~/my vectors/glp v3.gguf"
+            glp_abs = home / "my vectors" / "glp v3.gguf"
+            glp_abs.parent.mkdir(parents=True)
+            glp_abs.write_bytes(b"GLP-TEST")
+            probe = (
+                'expand() { case "$1" in "~/"*) printf "%s\\n" "$HOME/${1#\\~/}" ;; *) printf "%s\\n" "$1" ;; esac; }\n'
+                'GLP_IN="$1"; GLP_ALPHA_IN="$2"\n'
+                'EXTRA_GLP=()\n'
+                'if [ -n "$GLP_IN" ]; then\n'
+                '  GLP_FILE="$(expand "$GLP_IN")"\n'
+                '  EXTRA_GLP=(--glp "$GLP_FILE")\n'
+                '  if [ -n "$GLP_ALPHA_IN" ]; then EXTRA_GLP+=(--glp-alpha "$GLP_ALPHA_IN"); fi\n'
+                'fi\n'
+                'printf "<%s>\\n" ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"}\n'
+            )
+            env = {**base_env, "HOME": str(home)}
+            res = subprocess.run(
+                ["bash", "-c", probe, "probe", glp_rel, "0.65"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                res.stdout.splitlines(),
+                ["<--glp>", f"<{glp_abs}>", "<--glp-alpha>", "<0.65>"],
+            )
 
     def test_cache_size(self):
         for value in ("auto", "0", "16384"):
@@ -182,6 +276,79 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('[ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"', start_src)
         self.assertIn('LOW_STREAK=0', start_src)
         self.assertIn('if [ "$LOW_STREAK" -ge 3 ]; then', start_src)
+
+    def test_opt_in_vision_flags(self):
+        # Default: vision is OFF
+        out_off = self.invoke()
+        self.assertNotIn("--vision", out_off)
+        self.assertNotIn("vision=on", out_off)
+
+        # --vision enables zero-copy vision across all 4 ranks
+        out_on = self.invoke("--vision")
+        self.assertIn("vision=on(zero-copy)", out_on)
+        self.assertEqual(out_on.count("--vision"), 4)
+        self.assertNotIn("--vision-pack", out_on)
+
+        # --vision-pack implies --vision on all 4 ranks and passes --vision-pack only to rank 0
+        out_pack = self.invoke("--vision-pack", "/tmp/vision_1214.ds41")
+        self.assertIn("vision=on(pack=/tmp/vision_1214.ds41)", out_pack)
+        self.assertEqual(out_pack.count(" --vision "), 4)
+        self.assertEqual(out_pack.count("--vision-pack"), 1)
+        self.assertEqual(out_pack.count(" --vision --vision-pack /tmp/vision_1214.ds41"), 1)
+
+        # DS41_EXTRA_ARGS cannot bypass managed --vision / --vision-pack
+        self.invoke(config="DS41_EXTRA_ARGS=(--vision)", reject="cannot override")
+        self.invoke(config="DS41_EXTRA_ARGS=(--vision-pack=/tmp/v.ds41)", reject="cannot override")
+
+        # Reject duplicate/empty/--flag values on --vision / --vision-pack
+        for bad_args, err_sub in (
+            (["--vision", "--vision"], "duplicate --vision"),
+            (["--vision-pack", ""], "--vision-pack requires"),
+            (["--vision-pack="], "--vision-pack requires"),
+            (["--vision-pack", "--glp"], "--vision-pack requires"),
+            (["--vision-pack=--dry-run"], "--vision-pack requires"),
+            (["--vision-pack", "a.ds41", "--vision-pack", "b.ds41"], "duplicate --vision-pack"),
+            (["--vision-pack=a.ds41", "--vision-pack=b.ds41"], "duplicate --vision-pack"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                self.invoke(*bad_args, reject=err_sub)
+
+    def test_combined_vision_and_glp_dry_run(self):
+        # Combined --vision + --glp + --glp-alpha
+        out = self.invoke("--vision", "--glp", "~/vec.gguf", "--glp-alpha", "0.5")
+        self.assertIn("v0.7 TP4", out)
+        self.assertIn("glp=~/vec.gguf(alpha=0.5)", out)
+        self.assertIn("vision=on(zero-copy)", out)
+        self.assertEqual(out.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 4)
+        self.assertNotIn("--vision-pack", out)
+
+        # Combined --vision-pack + --glp + --glp-alpha
+        out_vp = self.invoke(
+            "--vision-pack", "~/models/vision 1214.ds41", "--glp", "~/vec.gguf", "--glp-alpha", "0.5"
+        )
+        self.assertIn("glp=~/vec.gguf(alpha=0.5)", out_vp)
+        self.assertIn("vision=on(pack=~/models/vision 1214.ds41)", out_vp)
+        self.assertEqual(out_vp.count(" --vision "), 4)
+        self.assertEqual(out_vp.count(" --vision --vision-pack ~/models/vision 1214.ds41 --glp ~/vec.gguf --glp-alpha 0.5"), 1)
+        self.assertEqual(out_vp.count(" --vision --glp ~/vec.gguf --glp-alpha 0.5"), 3)
+
+        # Both cluster_4x_start.sh --dry-run and cluster_4x_stop.sh --dry-run must accept
+        # the exact same combined config file with DS41_VISION, DS41_VISION_PACK, DS41_GLP_FILE, DS41_GLP_ALPHA.
+        combined_cfg = (
+            "DS41_VISION=1\n"
+            'DS41_VISION_PACK="~/models/vision 1214.ds41"\n'
+            'DS41_GLP_FILE="~/vec.gguf"\n'
+            "DS41_GLP_ALPHA=0.5\n"
+        )
+        start_cfg_out = self.invoke(config=combined_cfg)
+        self.assertIn("vision=on(pack=~/models/vision 1214.ds41)", start_cfg_out)
+        self.assertIn("glp=~/vec.gguf(alpha=0.5)", start_cfg_out)
+        self.assertEqual(start_cfg_out.count(" --vision "), 4)
+        self.assertEqual(start_cfg_out.count("--vision-pack ~/models/vision 1214.ds41"), 1)
+        self.assertEqual(start_cfg_out.count("--glp ~/vec.gguf --glp-alpha 0.5"), 4)
+
+        stop_cfg_out = self.invoke(script=STOP, config=combined_cfg)
+        self.assertEqual(stop_cfg_out.count("acquire "), 4)
 
 
 if __name__ == "__main__":

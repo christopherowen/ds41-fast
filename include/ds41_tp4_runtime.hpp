@@ -33,6 +33,8 @@
 #include "ds41_block_verify.hpp"
 #include "ds41_causal_refiner.cuh"
 #include "ds41_config.h"
+#include "ds41_glp.hpp"
+#include "ds41_vision_inject.hpp"
 #include "ds41_kv_layout.hpp"
 #include "ds41_dspark_diet_p20a.hpp"
 #include "ds41_prefill_w2_p16l_plan.hpp"
@@ -72,9 +74,11 @@ struct RuntimeBridge;
 #include "ds41_decode_attn_swa_p17g.hpp"
 #include "ds41_decode_graph.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <string>
@@ -176,6 +180,8 @@ struct DenseTensorView {
     uint32_t    dtype  = ds41::pack::DTYPE_BF16; // DTYPE_BF16 or DTYPE_F32
     int         rows   = 0;
     int         cols   = 0;
+    uint64_t    nbytes = 0;
+    uint32_t    ndim   = 0;
 
     bool valid() const noexcept { return data != nullptr && rows > 0; }
 };
@@ -275,6 +281,7 @@ struct LayerWeights {
     // 4. MoE FFN
     DenseTensorView  ffn_gate_weight; // [384, 5120]
     DenseTensorView  ffn_gate_bias;   // [384]
+    DenseTensorView  ffn_gate_bias_vl; // [384] optional VL routing bias (1214 native VL)
     ds41::p20bd::CertInt8RouterView cert_router; // Pass 20D-1: per-row INT8 + certified L2 residual bound
     Fp8WeightView    shared_w1;       // [I_shared, 5120]
     Fp8WeightView    shared_w3;       // [I_shared, 5120]
@@ -1330,6 +1337,49 @@ public:
     void set_op_profiler(RuntimeOpProfile* prof) noexcept { op_prof_ = prof; }
     const PrefillDiag& last_prefill_diag() const noexcept { return last_prefill_diag_; }
 
+    // v0.7 Native Vision: opt-in gate (default OFF -> zero prefill scan / descriptor work!)
+    void set_vision_enabled(bool en) noexcept {
+        vision_enabled_ = en;
+        if (!en) {
+            pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
+            vis_chunk_active_ = false;
+        }
+    }
+    bool vision_enabled() const noexcept { return vision_enabled_; }
+    bool has_pending_vision_inject() const noexcept { return pending_vision_inject_.num_embeds > 0u; }
+
+    // Verify all bound MoE layers carry exact [384] BF16 or F32 `layers.{L}.ffn.gate.bias_vl`.
+    bool has_all_bias_vl() const noexcept {
+        if (!weights_) return false;
+        bool any = false;
+        for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
+            if (!weights_->has_layer(L)) continue;
+            any = true;
+            const auto& bv = weights_->layer(L).ffn_gate_bias_vl;
+            if (!bv.valid()) return false;
+            if (bv.ndim != 1u || bv.rows != kNumRoutedExperts || bv.cols != 1) return false;
+            const uint64_t expected_bytes =
+                (bv.dtype == ds41::pack::DTYPE_BF16)
+                    ? (static_cast<uint64_t>(kNumRoutedExperts) * 2u)
+                : (bv.dtype == ds41::pack::DTYPE_F32)
+                    ? (static_cast<uint64_t>(kNumRoutedExperts) * 4u)
+                : 0u;
+            if (expected_bytes == 0u || bv.nbytes != expected_bytes) return false;
+        }
+        return any;
+    }
+
+    // v0.7 Native Vision: arm a one-shot embedding injection descriptor for the next
+    // `forward_tokens()` call (immediately consumed and cleared at entry; text-only calls
+    // never set this and execute the exact 0-ULP unchanged path).
+    void set_next_vision_inject(const ds41::vision::VisionInjectDesc* desc) noexcept {
+        if (vision_enabled_ && desc && desc->num_embeds > 0u) {
+            pending_vision_inject_ = *desc;
+        } else {
+            pending_vision_inject_ = ds41::vision::VisionInjectDesc{};
+        }
+    }
+
     // Full 40-layer forward pass for both prefill (M = 1..4096) and decode (M = 1..64).
     //
     // Parameters:
@@ -1559,7 +1609,7 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Pass 15G (Astra P1-4): Stage calibrated `(base_scale, mk_scale)` into the 8-byte device POD
+    // Pass 15G: Stage calibrated `(base_scale, mk_scale)` into the 8-byte device POD
     // (`d_proposal_scales_`), skipping H2D when unchanged and using 0 extra CUDA graph variants!
     bool set_proposal_scales(
         float base_scale,
@@ -1754,7 +1804,7 @@ public:
         uint64_t seed              = 0;    // per-step independent Philox seed
         uint64_t base_pos          = 0;    // sequence position of first drafted token X_0
         float    target_temp       = 1.0f; // target temperature T > 0
-        double   draft_temp        = 1.0;  // effective draft temperature T * gcouple > 0 (Pass 14D Astra P0-5 FP64 exact!)
+        double   draft_temp        = 1.0;  // effective draft temperature T * gcouple > 0 (Pass 14D FP64 exact)
         int32_t  draft_tokens[kMaxSpecK]{};
         // Pass 15M: Per-depth Stochastic SAM proposal spec (100% lossless TVD = 0):
         //   sam_kind[j]: 0 = PureNeural, 1 = Mixture ((1-alpha)*q_DSpark + alpha*1[v==sam_tok]), 2 = PointMass (1[v==sam_tok])
@@ -1793,7 +1843,7 @@ public:
     bool ensure_dspark_int4_head(std::string* err_out = nullptr);
     // Pass 15S: Ensure tiny scratch buffers for L2-resident Rank-256 INT8 SVD drafter head.
     bool ensure_dspark_svd_scratch(int min_rows, int rank_svd, int rescore_k, std::string* err_out = nullptr);
-    // Pass 20A: DSpark Diet — L2-resident INT8 Markov-256 head, Astra 1-AG shortlist scratch,
+    // Pass 20A: DSpark Diet — L2-resident INT8 Markov-256 head, 1-AG shortlist scratch,
     // and on-load Blackwell MXFP4 quantization of DSpark's own 3-layer body dense weights + main_proj.
     bool ensure_dspark_mk_int8_head(const DenseTensorView& eff_mk_head, int V_local, int vocab_off,
                                     std::string* err_out = nullptr);
@@ -1846,6 +1896,33 @@ public:
         TokenSampleOutput* out_tok,
         std::string* err_out = nullptr
     );
+
+    // Opt-in Weightless GLP (GGUF Layer Projection) runtime steering (OFF by default, 0 extra VRAM when OFF or alpha == 0).
+    // Invalidates cached decode graphs on change; supports both `residual_stream_post_layer` (v1/v2/v3)
+    // and DeepSeek-V4.1-Flash mHC `hc_fold_pre_engram` (v3) hook points across prefill, decode & CUDA graphs.
+    bool set_glp(const ds41::GlpFile& glp, std::string* err_out = nullptr);
+    void clear_glp() noexcept;
+    bool has_glp() const noexcept { return glp_enabled_; }
+    bool glp_active() const noexcept { return glp_enabled_ && glp_alpha_ != 0.0f && glp_steered_count_ > 0; }
+    bool glp_blocks_pingpong() const noexcept {
+        if (!glp_active()) return false;
+        const char* e = std::getenv("DS41_CED_PREFILL");
+        const bool ced_on = (!e || e[0] == '\0') ? true : (std::atoi(e) != 0);
+        const bool ced_active = ced_on && (cfg_.start_layer <= 20) && (cfg_.end_layer == kNumLayers);
+        const int pp_end = ced_active
+            ? std::min(cfg_.end_layer, 20)
+            : std::min(cfg_.end_layer, (dspark_num_taps_ > 0 && dspark_tap_layers_[0] > cfg_.start_layer)
+                                           ? dspark_tap_layers_[0]
+                                           : cfg_.end_layer);
+        for (int L = cfg_.start_layer; L < pp_end; ++L) {
+            if (glp_layer_active(L)) return true;
+        }
+        return ced_active && pp_end == 20 && glp_hc_fold_layer_active(20);
+    }
+    float glp_alpha() const noexcept { return glp_alpha_; }
+    ds41::GlpHookPoint glp_hook_point() const noexcept { return glp_hook_point_; }
+    uint64_t glp_cache_namespace_id() const noexcept { return glp_cache_namespace_id_; }
+    size_t glp_device_bytes() const noexcept { return glp_device_bytes_; }
 
     // Pass 6A/12A: Single-Graph / 3-Segment Overlapped Engram Decode Capture controls
     void invalidate_decode_graphs() noexcept;
@@ -1988,7 +2065,8 @@ private:
         bool force_prefill_kernels = false,
         bool sp_cyclic4 = false,
         int c4_trim_off = 0,
-        bool last_moe_only = false, uint64_t* moe_stamps = nullptr, bool short_prompt_lpt = false
+        bool last_moe_only = false, uint64_t* moe_stamps = nullptr, bool short_prompt_lpt = false,
+        bool glp_pre_applied = false
     );
     bool run_kv_source_write(
         int layer_id,
@@ -2445,6 +2523,30 @@ private:
     int32_t*       d_dspark_prev_toks_   = nullptr; // [max_slots]
     float*         d_dspark_conf_        = nullptr; // [max_slots] confidence_proj probs
 
+    bool glp_layer_active(int layer_id) const noexcept {
+        return glp_enabled_ && glp_alpha_ != 0.0f && d_glp_dirs_ != nullptr &&
+               layer_id >= 0 && layer_id < kNumLayers && glp_layer_mask_[layer_id] != 0u;
+    }
+    bool glp_post_layer_active(int layer_id) const noexcept {
+        return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::PostLayerResidual;
+    }
+    bool glp_hc_fold_layer_active(int layer_id) const noexcept {
+        return glp_layer_active(layer_id) && glp_hook_point_ == ds41::GlpHookPoint::HcFoldPreEngram;
+    }
+    const float* glp_layer_dir(int layer_id) const noexcept {
+        return d_glp_dirs_ + static_cast<size_t>(layer_id) * static_cast<size_t>(kHiddenSize);
+    }
+
+    // Opt-in Weightless GLP device state (d_glp_dirs_ == nullptr when OFF or alpha == 0 -> 0 extra VRAM)
+    bool glp_enabled_ = false;
+    float glp_alpha_ = 0.0f;
+    ds41::GlpHookPoint glp_hook_point_ = ds41::GlpHookPoint::PostLayerResidual;
+    uint64_t glp_cache_namespace_id_ = ds41::glp::kStockCacheNamespaceId;
+    int glp_steered_count_ = 0;
+    std::array<uint8_t, kNumLayers> glp_layer_mask_{};
+    float* d_glp_dirs_ = nullptr; // [kNumLayers, kHiddenSize] FP32 unit directions when active
+    size_t glp_device_bytes_ = 0u;
+
     // Official 128-token DSpark SWA KV cache (`window_kv_cache[m][slot, 128, 512]` BF16) + seeding scratch
     std::array<__nv_bfloat16*, kDsparkLayers> d_dspark_win_kv_{}; // [max_slots, 128, 512] BF16 per MTP layer
     __nv_bfloat16* d_dspark_seed_taps_   = nullptr; // [128, dspark_num_taps_ * 5120] BF16
@@ -2480,7 +2582,7 @@ private:
     int              dspark_mk_i8_v_local_  = 0;
     int              dspark_mk_i8_d_mk_     = 0;
     int              dspark_mk_i8_head_off_ = 0;
-    // Pass 20A Opt 1 Bonus: Astra 1-AG Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
+    // Pass 20A Opt 1 Bonus: 1-AG Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
     void*            d_dspark_sl_local_     = nullptr; // [cap_k * 128] ShortlistCandI8
     void*            d_dspark_sl_gather_    = nullptr; // [kWorldSize * cap_k * 128] ShortlistCandI8
     bool             gumbel_1ag_ready_      = false;
@@ -2585,7 +2687,7 @@ private:
     int32_t*         d_dspark_dedup_ids_    = nullptr; // [max_slots + 1]
     int32_t*         h_dspark_dedup_ids_    = nullptr; // pinned [max_slots + 1]
     __nv_bfloat16*   dspark_conf_x_pre_ptr_ = nullptr; // alias to d_o_local_ (P15D) or d_h4_b_ (legacy)
-    // Pass 15G (Astra P1-4): 8-byte device POD for online proposal scale calibration (0 extra graphs!)
+    // Pass 15G: 8-byte device POD for online proposal scale calibration (0 extra graphs)
     void*            d_proposal_scales_     = nullptr; // DeviceProposalScales (8 bytes)
     bool             proposal_scales_dynamic_ = false;
     float            proposal_base_scale_   = 1.0f;
@@ -2797,6 +2899,15 @@ private:
     uint64_t        dspark_override_digest_u64_ = 0ULL;
     // Pass 15N: Optional 0-ULP Z2B-MXFP8 decode bridge (owned, fail-closed fallback to raw FP8)
     ds41::z2b::RuntimeBridge* z2b_bridge_ = nullptr;
+    // v0.7 Native Vision: opt-in gate + one-shot embedding injection descriptor & lazy device staging buffers
+    // (0 bytes allocated and 0 kernels launched on text-only servers!)
+    bool                           vision_enabled_ = false;
+    ds41::vision::VisionInjectDesc pending_vision_inject_{};
+    uint32_t* d_vis_chunk_rows_ = nullptr;
+    uint32_t* d_vis_embed_idx_  = nullptr;
+    uint8_t*  d_vis_row_mask_   = nullptr;
+    int       vis_buf_cap_      = 0;
+    bool      vis_chunk_active_ = false;
 
     // Pass 15Q: GPU-HBM self-resetting / monotonic wave sync for Wormhole 4-Wave RoCE (`wo_b`, `shared_w2`, `W2`).
     void*           d_wormhole_wave_sync_       = nullptr;

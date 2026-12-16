@@ -1,0 +1,121 @@
+# Weightless GLP Steering (`--glp`)
+
+`ds41-fast` v0.7.0 adds opt-in activation steering from **GLP (GGUF Layer Projection)** vector files. It removes or dampens a chosen direction in the model's activations at inference time.
+
+- **Off by default.** Without `--glp`, no GLP code runs, no extra VRAM is allocated and every fusion path is unchanged.
+- **Weights stay untouched.** This covers the `rank{0..3}.ds41` packs, Engram shards and DSpark drafter. Upgrading from v0.6.0 needs no repacking.
+- **No vectors ship.** You supply, validate and evaluate any vector you use.
+- **No refusal or quality claims.** Results depend on the vector, the checkpoint and the dose (`--glp-alpha`). Measure them on your own prompts.
+
+GLP is the steering format from Matt Suiche's [Weightless](https://github.com/msuiche/weightless) project, based on directional ablation ([Arditi et al.](https://arxiv.org/abs/2406.11717)). The reader (`include/ds41_glp.hpp`, `src/ds41_glp.cpp`) and kernels (`kernels/ds41_glp.cu`) are clean-room implementations, with no vendored code. See [CREDITS.md](../CREDITS.md).
+
+## Live 4-Spark Verification
+
+| Check | Result |
+| :--- | :--- |
+| `--glp-alpha 0.0` | **0-ULP** no-op vs stock, 0&nbsp;B extra VRAM, 0 extra kernels |
+| `--glp-alpha 1.0` | **PASS**, steering active |
+| `--glp-alpha 1.0` with `--vision` | **PASS**, steering active |
+| Cache isolation | `cache_namespace_id` is unique per `(file_sha256, alpha)` |
+| ConnectX-7 `packet_seq_err` | **16/16** counters at `delta=0` |
+| Free RAM per node | **5.2–6.3&nbsp;GiB** |
+
+## 4-Stream mHC Hook Points
+
+DeepSeek-V4.1-Flash-1214 has no single residual stream. It carries a **4-stream Manifold-Constrained Hyper-Connections (mHC)** tensor $h_4 \in \mathbb{R}^{M \times 4 \times 5120}$ (BF16) through its 40 layers (`0..39`):
+
+- Per-layer Sinkhorn-20 doubly-stochastic matrices $H_{\text{comb}} \in \mathbb{R}^{4 \times 4}$ mix the streams.
+- $H_{\text{pre}} \in \mathbb{R}^4$ collapses them before each Attention/FFN RMSNorm and before the LM head.
+- Engram memory is injected before Attention on layers `1` and `14`.
+- DSpark taps read the 4-stream mean $\frac{1}{4}\sum_{s=0}^{3} h^{(s)}$ before layers `{37, 38, 39}`.
+
+Both GLP hook points work in prefill (non-SP, Block-SP, Cyclic-4 SP, CED exact-trim), eager decode, and 1-segment and 3-segment **CUDA Graph** decode.
+
+### 1. `residual_stream_post_layer` (GLP `spec_version` 1, 2, or 3)
+
+- **Site:** Immediately after Layer $L$'s FFN mHC post-update (`rt_mhc_post_update*`), before Layer $L+1$'s Engram/Attention/DSpark taps (and before final RMSNorm + LM head after Layer `39`).
+- **Operation:** Applies the rank-1 projection independently to **all 4 mHC streams** $s \in \{0, 1, 2, 3\}$ (`4 * M` BF16 rows of width `5120` in `kernels/ds41_glp.cu`):
+  $$h^{(s)} \leftarrow \operatorname{bf16\_rn}\!\left(h^{(s)} - \alpha \,(h^{(s)} \cdot \hat{d}_L)\,\hat{d}_L\right)$$
+- **Why all 4 streams:** The projection is linear, so steering each stream also steers every downstream mix of them: $\sum_s w_s P_{\hat{d}_L,\alpha}(h^{(s)}) = P_{\hat{d}_L,\alpha}(\sum_s w_s h^{(s)})$. The direction cannot bypass the projection through an unsteered skip stream.
+
+### 2. `hc_fold_pre_engram` (GLP `spec_version` 3 — mHC fold + companion `o_proj` writer)
+
+- **Site A (mHC fold, pre-Engram):** At the entry of Layer $L$, **before** Engram injection (layers `1` and `14`), Layer `20` CED KV writes and the Attention mHC pre-mix. It computes the 4-stream mean and subtracts its projection from all 4 streams (`launch_ds41_glp_project_mhc4_mean_bf16`):
+  $$h_{\text{mean}} = \frac{1}{4}\sum_{s=0}^{3} h^{(s)}, \qquad h^{(s)} \leftarrow \operatorname{bf16\_rn}\!\left(h^{(s)} - \alpha \,(h_{\text{mean}} \cdot \hat{d}_L)\,\hat{d}_L\right) \quad \forall s \in \{0,1,2,3\}$$
+  This projects the 4-stream mean along $\hat{d}_L$ while preserving inter-stream differences $(h^{(s)} - h^{(s')})$.
+- **Site B (companion Attention `o_proj` / `wo_b` writer):** Inside Layer $L$, after the Attention AllReduce or ReduceScatter and before the Attention mHC post-update. It uses the same $\hat{d}_L$ and $\alpha$. Steered layers always use the full FP32 Attention AllReduce, which keeps all batch sizes, SP modes and ranks bit-exact under `DS41_BATCH_INVARIANT_EXACT=1`:
+  $$\text{attn\_out} \leftarrow \operatorname{bf16\_rn}\!\left(\operatorname{bf16\_rn}(\text{attn\_out}) - \alpha \,(\operatorname{bf16\_rn}(\text{attn\_out}) \cdot \hat{d}_L)\,\hat{d}_L\right)$$
+
+### Note on DSpark Tap Layers (`37..39`)
+
+The DSpark drafter reads its taps before layers `{37, 38, 39}`, so steering late layers can change draft acceptance. GLP files can cover any subset of layers. Compare a range that skips the taps (for example `10..35`) with a full-depth range on your own prompts.
+
+GLP never modifies DSpark's own 3 MTP layers. Speculative verification stays distribution-exact with respect to the steered model.
+
+## Overhead
+
+| Mode | Extra VRAM | Extra kernels | Output vs stock |
+| :--- | ---: | :--- | :--- |
+| GLP off (default) | 0&nbsp;B | 0 | `0-ULP` |
+| `--glp-alpha 0` | 0&nbsp;B | 0 | `0-ULP` |
+| `--glp` with alpha > 0 | 800&nbsp;KiB | 1 per steered layer (`residual_stream_post_layer`) or 2 (`hc_fold_pre_engram`) | Steered as configured |
+
+With alpha > 0, some optimizations are switched off around steered layers:
+
+- Cross-layer mHC and PDL fusions stop only at steered layer boundaries.
+- Prefill ping-pong is disabled for its whole range if any steered layer falls inside it. This includes Layer `20` under `hc_fold_pre_engram` with CED active.
+
+## Accepted GGUF v3 Profile (Fail-Closed)
+
+`ds41::load_glp_gguf` treats the file as untrusted input, opens it non-blocking (`O_NONBLOCK`), requires a regular file (`S_ISREG`, <= 256 MiB), and refuses the entire file on any violation:
+
+- **Container:** GGUF magic `"GGUF"`, version `3`, power-of-2 `general.alignment` in `[1..65536]`, bounds-checked strings/metadata/tensor ranges, zero overlapping tensor payloads.
+- **Version:** `glp.spec_version` (or `glp.version`) in `{1, 2, 3}`.
+- **Mode & rank:** `glp.mode = "project"`, optional `glp.rank = 1` (rank-1 only).
+- **Hook point:** `glp.hook_point` must be `"residual_stream_post_layer"` (v1/v2/v3, default if omitted in v1/v2) or `"hc_fold_pre_engram"` (requires `spec_version = 3`). Version 3 files must declare `glp.hook_point` explicitly.
+- **Alpha:** `glp.alpha_default` (or `glp.alpha`) and optional `--glp-alpha` override must be finite and in `[0.0, 8.0]` (a warning is logged above `4.0`; `-0.0` canonicalizes to `+0.0`).
+- **Tensors:** 1..40 FP32 (`GGML_TYPE_F32`) 1-D (or `[5120,1]`/`[1,5120]`) vectors of width `5120`, finite, unit-normalized within `|‖d‖₂ - 1| <= 1e-3`, unique layer indices in `0..39`, named `direction.<L>` (or `glp.layer.<L>.direction`, `glp.layers.<L>.direction`, `blk.<L>.glp.direction`, `layer.<L>.direction`).
+- **Integrity metadata (verified when present):** `glp.content_sha256` (64-hex SHA-256 over raw FP32 tensor bytes in ascending layer order) and `glp.layer_ids_zero_based` (comma-separated zero-based layer set matching tensors exactly).
+
+## Server & Cluster Usage
+
+GLP is fixed at startup on all four ranks. The vector file must exist at the same path on every node. Preview with `--dry-run`, then start with alpha `0` as an identity control:
+
+```bash
+scripts/cluster_4x_start.sh --config cluster.conf \
+  --glp /path/to/vector.gguf --glp-alpha 0 --dry-run
+```
+
+`DS41_GLP_FILE` and `DS41_GLP_ALPHA` in `cluster.conf` do the same. GLP and `--vision` can be used together.
+
+Or pass flags directly to `ds41-serve` on each rank:
+
+```bash
+ds41-serve --lib /path/to/libds41_fast.so \
+  --rank 0 --world-size 4 \
+  --pack /path/to/rank0.ds41 \
+  --peers ... --verbs ... \
+  --glp /path/to/vector.gguf \
+  --glp-alpha 0.65
+```
+
+### Safety checks
+
+- **Same vector everywhere.** The launcher compares the file's SHA-256 across all four hosts. At startup the ranks exchange `StartupAgreement`, which covers the enabled state, vector file and effective alpha. Any mismatch aborts before a request is admitted.
+- **Separate caches.** Stock runs use `cache_namespace_id = 0`. Every `--glp` run, including alpha `0`, gets a non-zero ID derived from the file's SHA-256 and the alpha. Prefix and speculative caches never mix between stock and GLP runs, or between two vectors or alphas.
+
+To return to stock serving, restart all four ranks without `--glp` or `--glp-alpha`. Also clear `DS41_GLP_FILE` and `DS41_GLP_ALPHA` if you set them.
+
+## Run the Tests
+
+```bash
+# Host (macOS or Linux): parser, CPU reference, cache isolation, startup agreement
+make test-all
+
+# Rust frontend: CLI, FFI and fail-closed loading with a synthetic GGUF v3 file
+cargo test --manifest-path front/Cargo.toml
+
+# GB10: compile all kernels, then test GPU projection and CUDA Graph replay
+make cuda-check
+make test-glp-gpu
+```

@@ -65,7 +65,7 @@ __global__ void ds41_mhc_post_residual_kernel(
     const float* ds = ds16 + m * 16;
     const float* hp = h_post + m * 4;
     // Exact official 1214 `model.py:967` orientation:
-    //   y[r] = hp[r]*sub + sum_{i=0..3} comb[i*4 + r] * x4_in[i]  (Fixes Astra P1-04!)
+    //   y[r] = hp[r]*sub + sum_{i=0..3} comb[i*4 + r] * x4_in[i]
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
         float acc = __fmul_rn(ds[0 * 4 + r], s0);
@@ -225,7 +225,7 @@ __global__ void ds41_mla_fp4kv_splitk_kernel(
         const int batch = min(4, j_end - j0);
         if (tid < 256) {
             // Exact official 1214 `model.py:760`: Compressed KV uses groups of 16 with 32 E4M3 scales (288B)!
-            // tid = 0..255 covers 2 dims each (512 dims) -> group of 16 dims = tid >> 3 (0..31)! (Fixes Astra P0-08!)
+            // tid = 0..255 covers 2 dims each (512 dims) -> group of 16 dims = tid >> 3 (0..31)
             const int blk = tid >> 3;
             for (int b = 0; b < batch; ++b) {
                 const int32_t kv_id = idx_ptr[j0 + b];

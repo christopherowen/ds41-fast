@@ -2,7 +2,7 @@
 
 // ============================================================================
 // include/ds41_decode_moe_opt.cuh — Pass 13C Blackwell GB10 (sm_121a) 0-ULP
-//   Exact Decode MoE (M=1..96) Bandwidth Crusher & Paced L2 Weight Prefetch
+//   Exact Decode MoE (M=1..96) Bandwidth Optimization & Paced L2 Weight Prefetch
 //
 // Target hardware: NVIDIA GB10 (sm_121a), 48 SMs, 24 MiB L2, 96 KiB SMEM/SM,
 //                  ~239-262 GB/s cold DRAM (`ld.global.L2::cache_hint`).

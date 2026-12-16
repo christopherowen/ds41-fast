@@ -1,6 +1,10 @@
-# Running ds41-fast v0.6 on four DGX Sparks
+# Running ds41-fast v0.7 on four DGX Sparks
 
-This guide builds the CUDA library and Rust frontend once, packs the complete text model, and runs a single TP4 server. Only rank 0 listens for HTTP on `127.0.0.1:8199`. Ranks 1–3 run in worker mode.
+This guide builds the CUDA library and Rust frontend once, packs the model, and runs a single TP4 server. Only rank 0 listens for HTTP on `127.0.0.1:8199`. Ranks 1–3 run in worker mode.
+
+- **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
+- **Already on v0.6.0:** follow [Upgrading from v0.6.0](#upgrading-from-v060).
+- **Vision or steering:** see [Opt-in features](#opt-in-features).
 
 ## Verified NVIDIA DGX Spark stack
 
@@ -14,7 +18,24 @@ This guide builds the CUDA library and Rust frontend once, packs the complete te
 | RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
-The v0.6 transport requires a **200G RoCE switch** for the full mesh of six rank pairs. Switchless four-Spark ring transport is planned for v0.7.
+The v0.7 transport requires a **200G RoCE switch** for the full mesh of six rank pairs. A switchless four-Spark ring is still planned. The [porting guide](switchless-ring.md) is open to community contributors.
+
+## Upgrading from v0.6.0
+
+**No repacking is needed.** Keep your v0.6.0 packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
+
+1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
+2. Check out v0.7.0 and run the [build step](#1-build-on-gb10) on rank 0.
+3. Copy both files to the workers and relaunch:
+
+```bash
+for host in spark-02 spark-03 spark-04; do
+  rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} "$host:ds41-run/"
+done
+scripts/cluster_4x_start.sh --config cluster.conf
+```
+
+Adding `--vision` does not change this. It binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have.
 
 ## From Hugging Face to the first request
 
@@ -111,6 +132,30 @@ curl -fsS http://127.0.0.1:8199/v1/chat/completions \
   -d '{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":64}'
 ```
 
+## Opt-in features
+
+Both features are off by default and cost nothing while off: `0 B` extra VRAM and `0` extra kernels. Turn them on at launch. They can be combined.
+
+| Feature | Launcher flag | `cluster.conf` setting | Guide |
+| :--- | :--- | :--- | :--- |
+| Native Vision | `--vision` | `DS41_VISION=1` | [vision.md](vision.md) |
+| External vision pack (rarely needed) | `--vision-pack FILE` | `DS41_VISION_PACK` | [vision.md](vision.md#external-vision-pack) |
+| GLP vector file | `--glp FILE` | `DS41_GLP_FILE` | [glp.md](glp.md) |
+| GLP strength, `0.0` to `8.0` | `--glp-alpha A` | `DS41_GLP_ALPHA` | [glp.md](glp.md) |
+
+```bash
+# Vision
+scripts/cluster_4x_start.sh --config cluster.conf --vision
+
+# Steering, starting with the alpha 0 identity control
+scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --glp-alpha 0
+```
+
+- Vision reserves a 211.30&nbsp;MiB workspace and adds 0.00&nbsp;MiB of weight RAM.
+- The GLP file must exist at the same path on all four nodes. The launcher compares its SHA-256.
+- Without `--vision`, image requests get HTTP `400`.
+- To change either feature, stop the cluster and launch again.
+
 ## What to check before measuring
 
 The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.
@@ -124,13 +169,14 @@ done
 ```
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
-- Check for `ds41-fast-sm121a-v0.6-tp4`, `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
+- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The v0.7.0 engine still logs this v0.6 name, so it does not mean an old build is running.
+- Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
 
 ## Configuration reference
 
-Use [the example config](../scripts/cluster.conf.example) for the v0.6 release. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
+Use [the example config](../scripts/cluster.conf.example) for the v0.7 release. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
 
 | Setting | Release recipe | Meaning |
 | --- | --- | --- |
@@ -147,9 +193,9 @@ Use [the example config](../scripts/cluster.conf.example) for the v0.6 release. 
 | `DS41_DSPARK_GUMBEL_1AG` | 0 | Experimental C1 Shared-Gumbel rollout. Set to 1 on all four ranks to gather 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
 | `DS41_PREFILL_CHUNK`, `DS41_PREFILL_HYBRID_16K_W1W3` | 16384, 1 | Enable the large-prompt hybrid prefill path |
 
-The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. GLP steering is unsupported.
+The four ranks process the same sequences. Count the aggregate pool once. Launching the Rust binary directly defaults to 64 slots, 2,097,152 KV tokens and port 18899. Use the launcher for this recipe. The launcher reserves the HTTP bind address and worker roles. Set Vision and GLP through the [launcher flags or settings](#opt-in-features). The launcher rejects them inside `DS41_ENV` and `DS41_EXTRA_ARGS`.
 
-Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The v0.6 engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
+Use `ibv_devinfo` to check the devices and port state. Match the GID index to the RoCEv2 interface on every node. The v0.7 engine reads the ordered `DS41_PEERS` list. The legacy `DS41_PEERS_RAIL1` list does not configure a second set of engine peers. Keep the four endpoints reachable over the fabric.
 
 The launcher defaults to a preflight and watchdog floor of 3072 MiB available RAM. It also attempts optional memory compaction before launch. Set `DS41_PREBOOT_COMPACT=0` to skip that step.
 

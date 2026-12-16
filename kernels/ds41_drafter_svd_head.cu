@@ -1,5 +1,5 @@
 // ============================================================================
-// ds41_drafter_svd_head.cu — Breakthrough #3: Rank-256 Int8 SVD LM-Head Screen
+// ds41_drafter_svd_head.cu — Rank-256 Int8 SVD LM-Head Screen
 //                            ONLY Inside Drafter (DSpark / Causal EAGLE-3)
 //
 // Physics on GB10 (235 GB/s sustained):
@@ -76,7 +76,7 @@ __global__ void ds41_svd_screen_int8_dp4a_kernel(
     const int sub_lane = lane & 7;  // 0..7 (each reads 32 bytes = two int4s -> 256 bytes/row!)
     const int v = v_base * 4 + sub_row;
 
-    __shared__ int32_t sm_z[64]; // 256 int8 = 64 int32 (load BEFORE v >= V guard! Astra P2 fix)
+    __shared__ int32_t sm_z[64]; // 256 int8 = 64 int32 (load before v >= V guard so all threads participate)
     const int tid = threadIdx.y * 32 + threadIdx.x;
     const int32_t* z_i32 = reinterpret_cast<const int32_t*>(z_q + static_cast<size_t>(m) * R);
     if (tid < 64) sm_z[tid] = z_i32[tid];

@@ -7,8 +7,12 @@
 # Options:
 #   --config FILE         Read DS41_* settings from FILE (parsed line by line, never executed).
 #   --tokenizer FILE      Tokenizer JSON path on each node (default: <DS41_PACK_DIR>/tokenizer.json; verified by sha256sum across all 4 ranks).
+#   --glp FILE            Opt-in Weightless GLP GGUF v3 file path on each node (verified by sha256sum across all 4 ranks; default: off).
+#   --glp-alpha FLOAT     Optional GLP alpha override in [0.0, 8.0] (requires --glp; 0.0 is 0-ULP no-op).
 #   --max-slots N         Maximum concurrent request slots 1..64 (default: 64).
 #   --port PORT           Rank-0 loopback HTTP port strictly bound to 127.0.0.1 (default: 8199).
+#   --vision              Enable opt-in native 1214 Vision across all 4 ranks (zero-copy from rank0.ds41; default OFF).
+#   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (implies --vision).
 #   --dry-run             Validate settings and print the exact 4 remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
@@ -24,6 +28,8 @@
 #   DS41_PACK_DIR         Directory holding rank{0..3}.ds41     (default: ~/models/ds41-pack-tp4)
 #   DS41_PACK_MANIFEST    Pack manifest verified across 4 ranks (default: <DS41_PACK_DIR>/pack_manifest.json)
 #   DS41_TOKENIZER        Tokenizer JSON verified across 4 ranks (default: <DS41_PACK_DIR>/tokenizer.json)
+#   DS41_GLP_FILE         Opt-in Weightless GLP GGUF v3 path on each node (default: unset / off)
+#   DS41_GLP_ALPHA        Optional GLP alpha override in [0.0, 8.0] (requires DS41_GLP_FILE)
 #   DS41_MAX_SLOTS        Concurrent request slots 1..64        (default: 64)
 #   DS41_KV_TOKENS        Aggregate KV tokens per rank, 1024..33554432 (default: 20971520)
 #   DS41_MAX_MODEL_LEN    Per-request context, 1024..1048576 and <= KV tokens (default: 1048576)
@@ -54,8 +60,8 @@ HTTP_BIND_HOST="127.0.0.1"
 HARD_MEM_FLOOR_MIB=3072
 
 SETTINGS="DS41_HOSTS DS41_PEERS DS41_PEERS_RAIL1 DS41_VERBS DS41_SERVE_BIN DS41_LIB
-  DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_MAX_SLOTS
-  DS41_KV_PACKED_ONLY DS41_ENGRAM_SAFETY_FLOOR_MIB
+  DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_GLP_FILE DS41_GLP_ALPHA DS41_MAX_SLOTS
+  DS41_KV_PACKED_ONLY DS41_ENGRAM_SAFETY_FLOOR_MIB DS41_VISION DS41_VISION_PACK
   DS41_KV_TOKENS DS41_MAX_MODEL_LEN DS41_PORT DS41_MIN_FREE_MIB DS41_PREBOOT_COMPACT DS41_CUDA_LIB_DIR
   DS41_RUN_DIR DS41_HEALTH_TIMEOUT DS41_STOP_TIMEOUT DS41_SSH DS41_EXTRA_ARGS DS41_ENV"
 
@@ -68,8 +74,16 @@ die()   { echo "$SCRIPT_NAME: $*" >&2; exit 1; }
 CONFIG_FILE=""
 DRY_RUN=0
 CLI_TOKENIZER=""
+CLI_GLP_FILE=""
+CLI_GLP_ALPHA=""
+SEEN_CLI_GLP=0
+SEEN_CLI_GLP_ALPHA=0
 CLI_MAX_SLOTS=""
 CLI_PORT=""
+CLI_VISION=""
+CLI_VISION_PACK=""
+SEEN_CLI_VISION=0
+SEEN_CLI_VISION_PACK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -77,12 +91,41 @@ while [[ $# -gt 0 ]]; do
     --config=*)    CONFIG_FILE="${1#*=}"; shift ;;
     --tokenizer)   [[ $# -ge 2 ]] || die "--tokenizer requires a file path"; CLI_TOKENIZER="$2"; shift 2 ;;
     --tokenizer=*) CLI_TOKENIZER="${1#*=}"; shift ;;
-    --glp|--glp=*|--glp-alpha|--glp-alpha=*) die "GLP is unsupported by ds41-serve v0.6" ;;
+    --glp)
+      [[ "$SEEN_CLI_GLP" == 0 ]] || die "duplicate --glp option"
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--glp requires a non-empty file path"
+      SEEN_CLI_GLP=1; CLI_GLP_FILE="$2"; shift 2 ;;
+    --glp=*)
+      [[ "$SEEN_CLI_GLP" == 0 ]] || die "duplicate --glp option"
+      val="${1#*=}"
+      [[ -n "$val" && "$val" != --* ]] || die "--glp requires a non-empty file path"
+      SEEN_CLI_GLP=1; CLI_GLP_FILE="$val"; shift ;;
+    --glp-alpha)
+      [[ "$SEEN_CLI_GLP_ALPHA" == 0 ]] || die "duplicate --glp-alpha option"
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--glp-alpha requires a non-empty float"
+      SEEN_CLI_GLP_ALPHA=1; CLI_GLP_ALPHA="$2"; shift 2 ;;
+    --glp-alpha=*)
+      [[ "$SEEN_CLI_GLP_ALPHA" == 0 ]] || die "duplicate --glp-alpha option"
+      val="${1#*=}"
+      [[ -n "$val" && "$val" != --* ]] || die "--glp-alpha requires a non-empty float"
+      SEEN_CLI_GLP_ALPHA=1; CLI_GLP_ALPHA="$val"; shift ;;
     --bind|--bind=*) die "HTTP is restricted to 127.0.0.1; use --port" ;;
     --max-slots)   [[ $# -ge 2 ]] || die "--max-slots requires an integer"; CLI_MAX_SLOTS="$2"; shift 2 ;;
     --max-slots=*) CLI_MAX_SLOTS="${1#*=}"; shift ;;
     --port)        [[ $# -ge 2 ]] || die "--port requires a port"; CLI_PORT="$2"; shift 2 ;;
     --port=*)      CLI_PORT="${1#*=}"; shift ;;
+    --vision)
+      [[ "$SEEN_CLI_VISION" == 0 ]] || die "duplicate --vision option"
+      SEEN_CLI_VISION=1; CLI_VISION=1; shift ;;
+    --vision-pack)
+      [[ "$SEEN_CLI_VISION_PACK" == 0 ]] || die "duplicate --vision-pack option"
+      [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "--vision-pack requires a non-empty file path"
+      SEEN_CLI_VISION_PACK=1; CLI_VISION=1; CLI_VISION_PACK="$2"; shift 2 ;;
+    --vision-pack=*)
+      [[ "$SEEN_CLI_VISION_PACK" == 0 ]] || die "duplicate --vision-pack option"
+      val="${1#*=}"
+      [[ -n "$val" && "$val" != --* ]] || die "--vision-pack requires a non-empty file path"
+      SEEN_CLI_VISION_PACK=1; CLI_VISION=1; CLI_VISION_PACK="$val"; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             die "unknown option: '$1' (use --help)" ;;
@@ -111,7 +154,6 @@ load_config() {
     [[ -z "$line" || "$line" == \#* ]] && continue
     if [[ "$line" =~ $CFG_SCALAR_RE ]] || [[ "$line" =~ $CFG_ARRAY_RE ]]; then
       name="${BASH_REMATCH[1]}"
-      case "$name" in DS41_GLP_*) die "$file:$n: GLP is unsupported by ds41-serve v0.6" ;; esac
       is_setting "$name" || die "$file:$n: unknown setting '$name'"
       eval "$line"
     else
@@ -152,9 +194,10 @@ DS41_PACK_MANIFEST="${DS41_PACK_MANIFEST:-${DS41_PACK_DIR}/pack_manifest.json}"
 DS41_TOKENIZER="${DS41_TOKENIZER:-${DS41_PACK_DIR}/tokenizer.json}"
 [[ -n "$CLI_TOKENIZER" ]] && DS41_TOKENIZER="$CLI_TOKENIZER"
 
-if [[ -n "${DS41_GLP_FILE:-}" || -n "${DS41_GLP_ALPHA:-}" ]]; then
-  die "GLP is unsupported by ds41-serve v0.6; remove DS41_GLP_FILE and DS41_GLP_ALPHA"
-fi
+DS41_GLP_FILE="${DS41_GLP_FILE:-}"
+[[ -n "$CLI_GLP_FILE" ]] && DS41_GLP_FILE="$CLI_GLP_FILE"
+DS41_GLP_ALPHA="${DS41_GLP_ALPHA:-}"
+[[ -n "$CLI_GLP_ALPHA" ]] && DS41_GLP_ALPHA="$CLI_GLP_ALPHA"
 
 DS41_MAX_SLOTS="${DS41_MAX_SLOTS:-64}"
 [[ -n "$CLI_MAX_SLOTS" ]] && DS41_MAX_SLOTS="$CLI_MAX_SLOTS"
@@ -164,6 +207,12 @@ DS41_MAX_MODEL_LEN="${DS41_MAX_MODEL_LEN-1048576}"
 
 DS41_PORT="${DS41_PORT:-8199}"
 [[ -n "$CLI_PORT" ]] && DS41_PORT="$CLI_PORT"
+
+DS41_VISION="${DS41_VISION:-0}"
+DS41_VISION_PACK="${DS41_VISION_PACK:-}"
+[[ -n "$CLI_VISION" ]] && DS41_VISION="$CLI_VISION"
+[[ -n "$CLI_VISION_PACK" ]] && DS41_VISION_PACK="$CLI_VISION_PACK"
+[[ -n "$DS41_VISION_PACK" ]] && DS41_VISION=1
 
 DS41_MIN_FREE_MIB="${DS41_MIN_FREE_MIB:-3072}"
 DS41_PREBOOT_COMPACT="${DS41_PREBOOT_COMPACT:-1}"
@@ -270,15 +319,30 @@ validate_config() {
     || die "DS41_MIN_FREE_MIB ($DS41_MIN_FREE_MIB) must be >= hard floor ${HARD_MEM_FLOOR_MIB} MiB"
   [[ "$DS41_PREBOOT_COMPACT" =~ ^[01]$ ]] \
     || die "DS41_PREBOOT_COMPACT must be 0 or 1 (got '$DS41_PREBOOT_COMPACT')"
+  [[ "$DS41_VISION" =~ ^[01]$ ]] \
+    || die "DS41_VISION must be 0 or 1 (got '$DS41_VISION')"
+  [[ "$DS41_VISION_PACK" != *"$nl"* ]] \
+    || die "DS41_VISION_PACK must be single-line"
   (( DS41_HEALTH_TIMEOUT >= 1 && DS41_STOP_TIMEOUT >= 1 )) \
     || die "DS41_HEALTH_TIMEOUT and DS41_STOP_TIMEOUT must be >= 1"
   for n in DS41_SERVE_BIN DS41_LIB DS41_PACK_DIR DS41_PACK_MANIFEST DS41_TOKENIZER DS41_CUDA_LIB_DIR DS41_RUN_DIR; do
     [[ -n "${!n}" && "${!n}" != *"$nl"* ]] || die "$n must be non-empty and single-line"
   done
+  if [[ -n "$DS41_GLP_ALPHA" && -z "$DS41_GLP_FILE" ]]; then
+    die "--glp-alpha / DS41_GLP_ALPHA requires --glp / DS41_GLP_FILE"
+  fi
+  if [[ -n "$DS41_GLP_FILE" ]]; then
+    [[ "$DS41_GLP_FILE" != *"$nl"* ]] || die "DS41_GLP_FILE must be single-line"
+  fi
+  if [[ -n "$DS41_GLP_ALPHA" ]]; then
+    [[ "$DS41_GLP_ALPHA" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v a="$DS41_GLP_ALPHA" 'BEGIN { exit !(a >= 0.0 && a <= 8.0) }' \
+      || die "DS41_GLP_ALPHA must be a non-negative decimal in [0.0, 8.0] (got '$DS41_GLP_ALPHA')"
+  fi
   for p in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
     [[ "$p" =~ ^[A-Za-z_][A-Za-z0-9_]*= && "$p" != *"$nl"* ]] || die "DS41_ENV entry is not VAR=value: '$p'"
     case "$p" in
-      DS41_GLP_*) die "GLP is unsupported by ds41-serve v0.6" ;;
+      DS41_GLP_*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --glp / --glp-alpha" ;;
+      DS41_VISION=*|DS41_VISION_PACK=*) die "DS41_ENV cannot override launcher setting ${p%%=*}; use --vision / --vision-pack" ;;
       DS41_BIND=*|DS41_HTTP_BIND=*|DS41_PORT=*|DS41_RANK=*|DS41_WORLD_SIZE=*|DS41_MAX_SLOTS=*|DS41_KV_TOKENS=*|DS41_MAX_MODEL_LEN=*|DS41_MIN_FREE_MIB=*)
         die "DS41_ENV cannot override launcher setting ${p%%=*}" ;;
       DS41_ENGRAM_SAFETY_FLOOR_MIB=*)
@@ -294,7 +358,8 @@ validate_config() {
   for p in ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; do
     [[ "$p" != *"$nl"* ]] || die "DS41_EXTRA_ARGS entries must not contain newlines"
     case "${p%%=*}" in
-      --glp|--glp-alpha) die "GLP is unsupported by ds41-serve v0.6" ;;
+      --glp|--glp-alpha) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --glp / --glp-alpha" ;;
+      --vision|--vision-pack) die "DS41_EXTRA_ARGS cannot override ${p%%=*}; use launcher --vision / --vision-pack" ;;
       --bind|--worker|--rank|--world-size|--max-slots|--lib|--pack|--peers|--verbs|--tokenizer)
         die "DS41_EXTRA_ARGS cannot override ${p%%=*}; managed by cluster launcher (only rank 0 binds to 127.0.0.1)" ;;
     esac
@@ -358,10 +423,21 @@ show_rank_output() {
 }
 
 mode_summary() {
-  local compact_str="compact=off"
+  local compact_str="compact=off" glp_str="glp=off" vis_str=""
   [[ "$DS41_PREBOOT_COMPACT" == 1 ]] && compact_str="compact=on(non-fatal)"
-  printf 'ds41-fast v0.6 TP4 | slots=%d | kv=%d ctx=%d | %s | MemAvailable>=%d MiB\n' \
-    "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$DS41_MIN_FREE_MIB"
+  if [[ -n "$DS41_GLP_FILE" ]]; then
+    glp_str="glp=${DS41_GLP_FILE}"
+    [[ -n "$DS41_GLP_ALPHA" ]] && glp_str="${glp_str}(alpha=${DS41_GLP_ALPHA})"
+  fi
+  if [[ "$DS41_VISION" == 1 ]]; then
+    if [[ -n "$DS41_VISION_PACK" ]]; then
+      vis_str=" | vision=on(pack=${DS41_VISION_PACK})"
+    else
+      vis_str=" | vision=on(zero-copy)"
+    fi
+  fi
+  printf 'ds41-fast v0.7 TP4 | slots=%d | kv=%d ctx=%d | %s | %s | MemAvailable>=%d MiB%s\n' \
+    "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" "$compact_str" "$glp_str" "$DS41_MIN_FREE_MIB" "$vis_str"
 }
 
 # ---------------------------------------------------------------------------------------------------------
@@ -372,19 +448,31 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo "launch generation: ${LAUNCH_GEN_ID} (per-rank flock: ${DS41_RUN_DIR}/rank<r>.lock)"
   echo "rank 0 HTTP bind: http://${HTTP_BIND_HOST}:${DS41_PORT} (loopback only; ranks 1..3 bind no HTTP port)"
   echo "peers: ${DS41_PEERS} | verbs=${DS41_VERBS}"
+  glp_preview=""
+  if [[ -n "$DS41_GLP_FILE" ]]; then
+    glp_preview=" --glp ${DS41_GLP_FILE}"
+    [[ -n "$DS41_GLP_ALPHA" ]] && glp_preview="${glp_preview} --glp-alpha ${DS41_GLP_ALPHA}"
+  fi
   for idx in $RANKS; do
     role_arg="--worker"
     [[ "$idx" == 0 ]] && role_arg="--tokenizer ${DS41_TOKENIZER} --bind ${HTTP_BIND_HOST}:${DS41_PORT}"
+    vis_arg=""
+    if [[ "$DS41_VISION" == 1 ]]; then
+      vis_arg=" --vision"
+      if [[ "$idx" == 0 && -n "$DS41_VISION_PACK" ]]; then
+        vis_arg+=" --vision-pack ${DS41_VISION_PACK}"
+      fi
+    fi
     echo "  $(rank_label "$idx"):"
     echo "    env DS41_RANK=${idx} DS41_WORLD_SIZE=4 DS41_PEERS=${DS41_PEERS} DS41_PEERS_RAIL1=${DS41_PEERS_RAIL1} DS41_VERBS=${DS41_VERBS} DS41_PACK_DIR=${DS41_PACK_DIR} DS41_PACK_MANIFEST=${DS41_PACK_MANIFEST} DS41_TOKENIZER=${DS41_TOKENIZER} DS41_MAX_SLOTS=${DS41_MAX_SLOTS} DS41_KV_TOKENS=${DS41_KV_TOKENS} DS41_MAX_MODEL_LEN=${DS41_MAX_MODEL_LEN} DS41_MIN_FREE_MIB=${DS41_MIN_FREE_MIB} ${ENV_WORDS[*]+"${ENV_WORDS[*]}"} \\"
-    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size 4 --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
+    echo "      ${DS41_SERVE_BIN} --lib ${DS41_LIB} --rank ${idx} --world-size 4 --pack ${DS41_PACK_DIR}/rank${idx}.ds41 --max-slots ${DS41_MAX_SLOTS} --peers ${DS41_PEERS} --verbs ${DS41_VERBS} ${role_arg}${vis_arg}${glp_preview} ${EXTRA_ARGS[*]+"${EXTRA_ARGS[*]}"}"
   done
   if [[ "$DS41_PREBOOT_COMPACT" == 1 ]]; then
     echo "pre-boot compact: sync && echo 1 > /proc/sys/vm/compact_memory (DS41_PREBOOT_COMPACT=1; non-fatal, skipped if passwordless sudo unavailable)"
   else
     echo "pre-boot compact: disabled (DS41_PREBOOT_COMPACT=0)"
   fi
-  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer) across 4 ranks + rank packs + L1/L14 Engram + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
+  echo "pre-flight: identical sha256sum(ds41-serve, libds41_fast.so, pack_manifest, tokenizer${DS41_GLP_FILE:+, glp}) across 4 ranks + rank packs + L1/L14 Engram + engram_hash_meta_1214.bin + MemAvailable >= ${DS41_MIN_FREE_MIB} MiB"
   exit 0
 fi
 
@@ -476,13 +564,22 @@ pid_state() {
 }
 '
 
-PREFLIGHT_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; BIN_IN="$3"; LIB_IN="$4"; PACK_DIR_IN="$5"; MANIFEST_IN="$6"; TOKENIZER_IN="$7"; MIN_FREE_MIB="$8"; PREBOOT_COMPACT="${9:-1}"
+PREFLIGHT_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; BIN_IN="$3"; LIB_IN="$4"; PACK_DIR_IN="$5"; MANIFEST_IN="$6"; TOKENIZER_IN="$7"; MIN_FREE_MIB="$8"; PREBOOT_COMPACT="${9:-1}"; GLP_IN="${10:-}"; VIS_PACK_IN="${11:-}"
 '"$PRELUDE"'
 BIN="$(expand "$BIN_IN")"
 LIB="$(expand "$LIB_IN")"
 PACK_DIR="$(expand "$PACK_DIR_IN")"
 MANIFEST="$(expand "$MANIFEST_IN")"
 TOKENIZER="$(expand "$TOKENIZER_IN")"
+GLP_FILE=""
+if [ -n "$GLP_IN" ]; then
+  GLP_FILE="$(expand "$GLP_IN")"
+  [ -f "$GLP_FILE" ] && [ -r "$GLP_FILE" ] && [ -s "$GLP_FILE" ] || fail "missing or empty GLP file $GLP_FILE"
+fi
+if [ "$RANK" = "0" ] && [ -n "$VIS_PACK_IN" ]; then
+  VIS_PACK_FILE="$(expand "$VIS_PACK_IN")"
+  [ -f "$VIS_PACK_FILE" ] && [ -r "$VIS_PACK_FILE" ] && [ -s "$VIS_PACK_FILE" ] || fail "missing or empty vision pack $VIS_PACK_FILE"
+fi
 [ -f "$BIN" ] && [ -x "$BIN" ] || fail "ds41-serve not executable at $BIN"
 [ -f "$LIB" ] && [ -r "$LIB" ] || fail "libds41_fast.so not readable at $LIB"
 [ -f "$PACK_DIR/rank$RANK.ds41" ] && [ -r "$PACK_DIR/rank$RANK.ds41" ] || fail "missing TP4 pack $PACK_DIR/rank$RANK.ds41"
@@ -533,10 +630,14 @@ SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $
 SHA_LIB="$(sha256sum "$LIB" | awk "{print \$1}")" || fail "sha256sum failed on $LIB"
 SHA_MAN="$(sha256sum "$MANIFEST" | awk "{print \$1}")" || fail "sha256sum failed on $MANIFEST"
 SHA_TOK="$(sha256sum "$TOKENIZER" | awk "{print \$1}")" || fail "sha256sum failed on $TOKENIZER"
+SHA_GLP="0000000000000000000000000000000000000000000000000000000000000000"
+if [ -n "$GLP_FILE" ]; then
+  SHA_GLP="$(sha256sum "$GLP_FILE" | awk "{print \$1}")" || fail "sha256sum failed on $GLP_FILE"
+fi
 echo "COMPACT $COMPACT_STATUS"
 echo "MEM $A"
 echo "PACK $PACK_DIR/rank$RANK.ds41"
-echo "SHA $SHA_BIN $SHA_LIB $SHA_MAN $SHA_TOK"
+echo "SHA $SHA_BIN $SHA_LIB $SHA_MAN $SHA_TOK $SHA_GLP"
 '
 
 WD_BODY='PID="$1"; START="$2"; FLOOR="$3"; LOG="$4"
@@ -565,7 +666,7 @@ while alive; do
 done
 '
 
-LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; NENV="${17}"; shift 17
+LAUNCH_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; GEN_ID="$3"; BIN_IN="$4"; LIB_IN="$5"; PACK_DIR_IN="$6"; MANIFEST_IN="$7"; TOKENIZER_IN="$8"; CUDA_LIB="$9"; FLOOR_MIB="${10}"; MAX_SLOTS="${11}"; KV_TOKENS="${12}"; MAX_MODEL_LEN="${13}"; PEERS="${14}"; PEERS_R1="${15}"; VERBS="${16}"; GLP_IN="${17}"; GLP_ALPHA_IN="${18}"; VIS_ON="${19}"; VIS_PACK_IN="${20}"; NENV="${21}"; shift 21
 '"$PRELUDE"'
 '"WD_BODY=$(printf '%q' "$WD_BODY")"'
 ENV_WORDS=(); i=0; while [ "$i" -lt "$NENV" ]; do ENV_WORDS+=("$1"); shift; i=$((i + 1)); done
@@ -574,6 +675,22 @@ LIB="$(expand "$LIB_IN")"
 PACK_DIR="$(expand "$PACK_DIR_IN")"
 MANIFEST="$(expand "$MANIFEST_IN")"
 TOKENIZER="$(expand "$TOKENIZER_IN")"
+EXTRA_GLP=()
+if [ -n "$GLP_IN" ]; then
+  GLP_FILE="$(expand "$GLP_IN")"
+  EXTRA_GLP=(--glp "$GLP_FILE")
+  if [ -n "$GLP_ALPHA_IN" ]; then
+    EXTRA_GLP+=(--glp-alpha "$GLP_ALPHA_IN")
+  fi
+fi
+EXTRA_VIS=()
+if [ "$VIS_ON" = "1" ]; then
+  EXTRA_VIS=(--vision)
+  if [ "$RANK" = "0" ] && [ -n "$VIS_PACK_IN" ]; then
+    VIS_PACK_FILE="$(expand "$VIS_PACK_IN")"
+    EXTRA_VIS+=(--vision-pack "$VIS_PACK_FILE")
+  fi
+fi
 LIB_DIR="$(dirname "$LIB")"
 make_run_dir
 acquire_rank_lock
@@ -606,7 +723,7 @@ if [ "$RANK" = "0" ]; then
 fi
 RUN_ENV+=(${ENV_WORDS[@]+"${ENV_WORDS[@]}"})
 [ -s "$LOG" ] && mv -f "$LOG" "${LOG}.prev"
-setsid env "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" "${EXTRA_TOK[@]}" "$@" >"$LOG" 2>&1 </dev/null 9>&- &
+setsid env "${RUN_ENV[@]}" "$BIN" --lib "$LIB" --rank "$RANK" --world-size 4 --pack "$PACK_DIR/rank$RANK.ds41" --max-slots "$MAX_SLOTS" --peers "$PEERS" --verbs "$VERBS" ${EXTRA_TOK[@]+"${EXTRA_TOK[@]}"} ${EXTRA_VIS[@]+"${EXTRA_VIS[@]}"} ${EXTRA_GLP[@]+"${EXTRA_GLP[@]}"} "$@" >"$LOG" 2>&1 </dev/null 9>&- &
 PID=$!
 START="$(proc_start "$PID")" || fail "rank $RANK exited immediately: $(tail -n 5 "$LOG" | tr "\n" "|")"
 end=$((SECONDS + 10)); ok=0
@@ -657,7 +774,7 @@ echo "OK MemAvailable=$(avail_mib) MiB"
 preflight_rank() {
   remote "${HOSTS[$1]}" "$PREFLIGHT_SCRIPT" "$DS41_RUN_DIR" "$1" "$DS41_SERVE_BIN" "$DS41_LIB" \
     "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$DS41_MIN_FREE_MIB" \
-    "$DS41_PREBOOT_COMPACT"
+    "$DS41_PREBOOT_COMPACT" "$DS41_GLP_FILE" "$DS41_VISION_PACK"
 }
 
 launch_rank() {
@@ -673,6 +790,7 @@ launch_rank() {
     "$DS41_PACK_DIR" "$DS41_PACK_MANIFEST" "$DS41_TOKENIZER" "$DS41_CUDA_LIB_DIR" \
     "$DS41_MIN_FREE_MIB" "$DS41_MAX_SLOTS" "$DS41_KV_TOKENS" "$DS41_MAX_MODEL_LEN" \
     "$DS41_PEERS" "$DS41_PEERS_RAIL1" "$DS41_VERBS" \
+    "$DS41_GLP_FILE" "$DS41_GLP_ALPHA" "$DS41_VISION" "$DS41_VISION_PACK" \
     "${#ENV_WORDS[@]}" ${ENV_WORDS[@]+"${ENV_WORDS[@]}"} "${args[@]}"
 }
 
@@ -707,7 +825,7 @@ for idx in $RANKS; do
   pack="$(sed -n 's/^PACK //p' "$out" | tail -n 1)"
   mem="$(sed -n 's/^MEM //p' "$out" | tail -n 1)"
   compact="$(sed -n 's/^COMPACT //p' "$out" | tail -n 1)"
-  if [[ ! "$sha" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}$ ]]; then
+  if [[ ! "$sha" =~ ^[0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}\ [0-9a-f]{64}$ ]]; then
     echo "$(rank_label "$idx"): missing or malformed SHA-256 pre-flight report" >&2
     show_rank_output preflight_rank "$idx"
     rc=1
@@ -717,15 +835,15 @@ for idx in $RANKS; do
   if [[ -z "$ref" ]]; then
     ref="$sha"
   elif [[ "$sha" != "$ref" ]]; then
-    echo "$(rank_label "$idx"): SHA-256 mismatch vs rank 0 (bin/lib/manifest/tokenizer)" >&2
+    echo "$(rank_label "$idx"): SHA-256 mismatch vs rank 0 (bin/lib/manifest/tokenizer/glp)" >&2
     echo "  rank 0: $ref" >&2
     echo "  rank $idx: $sha" >&2
     rc=1
   fi
 done
 [[ "$rc" == 0 && -n "$ref" ]] || die "pre-flight failed; nothing started"
-read -r ref_bin ref_lib ref_man ref_tok <<<"$ref"
-echo "pre-flight OK (ds41-serve ${ref_bin}, libds41_fast.so ${ref_lib}, manifest ${ref_man}, tokenizer ${ref_tok})"
+read -r ref_bin ref_lib ref_man ref_tok ref_glp <<<"$ref"
+echo "pre-flight OK (ds41-serve ${ref_bin}, libds41_fast.so ${ref_lib}, manifest ${ref_man}, tokenizer ${ref_tok}${DS41_GLP_FILE:+, glp ${ref_glp}})"
 
 trap 'abort_start "interrupted"' INT TERM
 START_LAUNCHED=1

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Out-of-Core Layer-by-Layer DeepSeek-V4.1-Flash-1214 Golden Teacher & Real U(M) Routing Profiler.
 
-Fable #D Breakthrough #0 — runs on a SINGLE DGX Spark (GB10, 128 GB unified memory)
+Single-Spark golden teacher — runs on a SINGLE DGX Spark (GB10, 128 GB unified memory)
 against the real 40-layer DeepSeek-V4.1-Flash-1214 checkpoint (`47/48` or `48/48` shards)
 with ~2 GB peak RAM (`--mode profile-routing`) or ~2.5-8.5 GB peak RAM (`--mode golden-forward`
 and `--mode capture-traces`).
@@ -24,7 +24,7 @@ Modes:
        requests, per-domain, contiguous sequence, AND shared-KV sibling draft tokens!) plus
        next-token logit sanity verification.
   3. `capture-traces`:
-       Out-of-core single-Spark golden `.ds41trace` exporter for EAGLE-3 / Fable #D training.
+       Out-of-core single-Spark golden `.ds41trace` exporter for EAGLE-3 / drafter training.
        Records real L37/L38/L39 4-stream mHC means, real top-64 teacher logits + exact tail
        logsumexp, real full-vocab Philox4x32 Gumbel-Max winners, real MoE router telemetry,
        and real direct-seek Engram rows (`model-00048` L14 / `model-00047` L1) into the exact
@@ -2029,9 +2029,9 @@ def _print_u_table(
         u64_ctg = mean_contig[64]
         u64_uni = uniform_expected_u(64, cfg.n_routed_experts, cfg.num_experts_per_tok)
         print(
-            f"Fable #D U(64) Verdict: Mixed-Distinct U(64) = {u64_mix:.2f} | "
+            f"U(64) Verdict: Mixed-Distinct U(64) = {u64_mix:.2f} | "
             f"Contiguous-Seq U(64) = {u64_ctg:.2f} | Uniform = {u64_uni:.2f} "
-            f"(vs Fable #D hypothesis 95 vs 130)"
+            f"(vs analytical model 95 vs 130)"
         )
     if extra_note:
         print(extra_note)

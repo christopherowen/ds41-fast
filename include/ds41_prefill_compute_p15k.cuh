@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_prefill_compute_p15k.cuh — Pass 15K Prefill Compute Breakthrough
+// include/ds41_prefill_compute_p15k.cuh — Pass 15K Prefill Compute Kernels
 //   0-ULP Bit-Exact Kernels for Blackwell GB10 (sm_121a: 48 SMs, 24 MiB L2)
 //
 // Self-contained header in `namespace ds41::prefill_p15k` — zero symbol
@@ -19,8 +19,8 @@
 //      - 100% 0-ULP bit-exact vs `unpack + 4x wo_b + reduce4_to_bf16`
 //   3. Fused SP QKV AllGather MXFP8 KV Pack & Unpack (`1856 B/row` vs `2352 B/row`)
 //      - `-21.1%` QKV AllGather wire traffic, 100% 0-ULP bit-exact!
-//   4. Breakthrough Prefill SWA-128 + CSA2 Top-512 FlashAttention (0-ULP exact!)
-//   5. Breakthrough Prefill MoE `w1w3` 2-CTA/SM 3-Stage MXFP8xMXFP4 Crusher (0-ULP exact!)
+//   4. Prefill SWA-128 + CSA2 Top-512 FlashAttention (0-ULP exact)
+//   5. Prefill MoE `w1w3` 2-CTA/SM 3-Stage MXFP8xMXFP4 Kernel (0-ULP exact)
 // ============================================================================
 
 #include "ds41_config.h"
@@ -960,7 +960,7 @@ inline cudaError_t launch_p15k_wo_b_sp_a2a_64x128_k128(
 
 
 // ============================================================================
-// 2. Breakthrough Prefill SWA-128 + CSA2 Top-512 FlashAttention (0-ULP Exact!)
+// 2. Prefill SWA-128 + CSA2 Top-512 FlashAttention (0-ULP Exact)
 //    P15K-HalfQ-2CTA (V4_5): 128T (4 Warps) x 2 CTAs/SM = 8 Warps/SM
 //    - Half-Q in registers (`qreg[16][4]` = 64 regs/thread -> 50% fewer smQ ldmatrix!)
 //    - Un-aliased `smRed` & `sm_win_ptrs` in freed lower-Q SMEM -> eliminates

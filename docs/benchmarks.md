@@ -7,7 +7,7 @@ We strictly separate **live hardware measurements** (executed on real Blackwell 
 ## 1. Live Blackwell GB10 Measurements (`spark-01`, 2026-12-14)
 
 - **Host:** `spark-01` (NVIDIA GB10 `sm_121a`, driver `595.91.07`, CUDA `13.0.88`, 121 GiB LPDDR5X, idle system)
-- **Commands:** `./build/bench_gb10_mxfp4` and `./build/bench_gb10_breakthroughs`
+- **Historical microbenchmarks:** archived standalone GB10 kernel harnesses
 
 ### MXFP4 MoE Decode & Hybrid 1b/2b Scale LUT (`H=5120, I/rank=576`, 24 experts, 100 iters)
 
@@ -48,7 +48,7 @@ Built directly from real `1214` `model-00002-of-00048.safetensors` (`embed.weigh
   - `M=1` (Causal EAGLE-3 step): **`0.063 ms`** vs `1.383 ms` full BF16 (**`22.0×` speedup, saves `1.320 ms/step`!**)
   - `M=5` (DSpark 5-token block): **`0.083 ms`** vs `~1.45 ms` tiled full BF16 (**`17.5×` speedup!**)
 
-### Live GB10 Higham-Certified CSA2 Pruning (`tests/bench_gb10_csa2.cu`, `N = 65,536`, Top-512)
+### Live GB10 Higham-Certified CSA2 Pruning (`N = 65,536`, Top-512)
 
 - **Exactness:** **`0/512`** exact top-k differences vs brute-force FP32; unfinalized open sub-page never pruned.
 - **Pruning & Speed:** Pruned **`1,011 / 1,023`** finalized sub-pages (**`98.8%`**); GPU time dropped **`0.0905 ms → 0.0123 ms` (`7.36×` speedup!)**.
@@ -109,7 +109,7 @@ Loaded REAL `DeepSeek-V4.1-Flash-1214` Layer-2 weights (`ffn_norm.weight`, `gate
 
 ### Round-2 Blackwell GB10 (`sm_121a`) Hardware Physics Gates & Native `MXFP8 × MXFP4` MMA (`spark-01`, 2026-12-14)
 
-#### Gate 1 — True GB10 `sm_121a` Register-Resident Peak TFLOPS (`tests/bench_gb10_r2_gates.cu`)
+#### Gate 1 — True GB10 `sm_121a` Register-Resident Peak TFLOPS
 
 | Tensor Core Instruction (`sm_121a`, 48 SMs) | Measured Peak (1× GB10) | 4× GB10 Aggregate | FLOP/clk/SM @ 2.2 GHz |
 |---|---:|---:|---:|
@@ -123,7 +123,7 @@ Loaded REAL `DeepSeek-V4.1-Flash-1214` Layer-2 weights (`ffn_norm.weight`, `gate
 - **Gate 3 (`L2::evict_first` + `L2::evict_last`):** Re-reading `12.8 MB` (exact size of Shared Expert `8.85 MB` + Router Gate `3.93 MB`) after streaming `64 MB` of routed MoE weights: default caching = `0.0397 ms` (`330.5 GB/s`) vs **`createpolicy.fractional.L2::evict_first/last` = `0.0135 ms` (`969.5 GB/s`, `2.93×` faster!)**.
 - **Gate 4 (80× Segmented CUDA Graphs):** 320-kernel 40-layer eager launch = `0.536 ms` vs 80× segmented graphs = `0.491 ms` (plus eliminates all 40 router→MoE CPU sync bubbles without GPU-polling reset risk).
 
-#### Native `sm_121a` `MXFP8 × MXFP4` Grouped MoE (`tests/bench_gb10_blackwell_mxfp4_mma.cu`)
+#### Native `sm_121a` `MXFP8 × MXFP4` Grouped MoE
 
 Verified **`max_abs = 4.77e-7, max_rel = 2.18e-7`** against official `1214` `act_quant(32, ue8m0) + fp4_gemm` CPU reference (`kernels/ds41_mxfp4_blackwell_mma.cu`):
 
@@ -137,10 +137,10 @@ Verified **`max_abs = 4.77e-7, max_rel = 2.18e-7`** against official `1214` `act
 
 - **Real `1214` Layer-2 Shared Expert FP8 (`tests/test_full_layer_1214.cu`, `shard 05`):** `max_abs = 3.73e-8`, `rel_err = 4.07e-7`, **`0.0314 ms`** (`1.26 ms` × 40L, **`282.0 GB/s`**).
 - **Real `1214` `attn_sink` + Split-K=8 Shared-Latent FP4-KV FlashDecoding (`M=6, 16H, D=512`):** `attn_err = 3.17e-8`, **`0.3489 ms → 0.0522 ms` (`13.95 ms → 2.09 ms` × 40L, `6.68×` speedup!)**.
-- **CUDA-Graphed 3-Layer DSpark (`mtp.0/1/2`, `block=5`, cold L2, `tests/bench_gb10_dspark_graph.cu`):** Full BF16 head = `2.202 ms` vs **Rank-256 Int8 SVD head = `0.842 ms` (`2.61×` faster, saves `1.360 ms/step`)**.
+- **CUDA-Graphed 3-Layer DSpark (`mtp.0/1/2`, `block=5`, cold L2):** Full BF16 head = `2.202 ms` vs **Rank-256 Int8 SVD head = `0.842 ms` (`2.61×` faster, saves `1.360 ms/step`)**.
 - **Live `spark-01` NVMe Engram `QD=12` Draft-Time Prefetch (`tests/bench_engram_nvme.cpp`, `12 × 16 KiB O_DIRECT`):** Sync `QD=1` = `3.408 ms`, parallel `QD=12` = **`0.416 ms` (`8.19×`)**, overlapped behind `0.85 ms` DSpark = **`0.011 ms` exposed stall (`99.7%` hidden!)**.
-- **R5c Kill-Gate (`tests/bench_gb10_cert_lmhead.cu` on real `1214` `embed.weight` `[129280, 5120]`):** Rank-256 SVD leaves `75.3%` residual L2 norm (`||r_v|| = 6.24` vs `||W_v|| = 8.29`) → Cauchy-Schwarz certifies only **`18.8%` peaked / `0.0%` mixed** → **SVD Target Cert KILLED!** (Rank-256 SVD stays **KEPT** for the drafter head.)
-- **FP8-Coarse Certified Target LM Head (`kernels/ds41_cert_lmhead.cu`, `tests/bench_gb10_cert_fp8_head.cu` on real `1214` TP4 slice `[32320, 5120]`):** Switching from SVD to an 8-bit FP8 E4M3 coarse copy drops relative row residual from `75.3% → 2.85%` (`avg B_v = 0.194` vs `avg ||W_v|| = 6.818`) → **`0/64` mismatches (`0 ULP` exact)**, **`99.997%` pruned at median (`median = 1`, `p95 = 2`, `max = 3` survivors out of `32,320`)**, and **Cold-L2 latency drops `1.6189 ms → 0.8022 ms` (`2.02×` faster, saving `0.8167 ms/step`!)**.
+- **R5c Kill-Gate (real `1214` `embed.weight` `[129280, 5120]`):** Rank-256 SVD leaves `75.3%` residual L2 norm (`||r_v|| = 6.24` vs `||W_v|| = 8.29`) → Cauchy-Schwarz certifies only **`18.8%` peaked / `0.0%` mixed** → **SVD Target Cert KILLED!** (Rank-256 SVD stays **KEPT** for the drafter head.)
+- **FP8-Coarse Certified Target LM Head (`kernels/ds41_cert_lmhead.cu` on real `1214` TP4 slice `[32320, 5120]`):** Switching from SVD to an 8-bit FP8 E4M3 coarse copy drops relative row residual from `75.3% → 2.85%` (`avg B_v = 0.194` vs `avg ||W_v|| = 6.818`) → **`0/64` mismatches (`0 ULP` exact)**, **`99.997%` pruned at median (`median = 1`, `p95 = 2`, `max = 3` survivors out of `32,320`)**, and **Cold-L2 latency drops `1.6189 ms → 0.8022 ms` (`2.02×` faster, saving `0.8167 ms/step`!)**.
 
 ---
 

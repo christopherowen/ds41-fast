@@ -3,7 +3,7 @@
 // ============================================================================
 // ds41_engram_hot_cache.hpp — Deterministic Sub-500 MB/rank 2-Tier Engram
 //                             Hot-RAM Cache + Previous-Turn Replay Cache
-//                             (DS4.1-Fast v0.5.0, Astra 6.3 High §E14-E18)
+//                             (DS4.1-Fast v0.5.0)
 //
 // Strictly 100% lossless / 0-ULP deterministic design:
 //   - Physical lookup accounting (DeepSeek-V4.1-Flash-1214):

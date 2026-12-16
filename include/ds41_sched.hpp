@@ -66,9 +66,9 @@ inline bool reset_runtime_slot(Runtime& runtime, int slot) {
 }
 
 // ============================================================================
-// Rank-Invariant Lockstep TP4 Scheduler (Fable-reviewed)
+// Rank-Invariant Lockstep TP4 Scheduler
 //
-// Fixes applied per Claude Fable High's review:
+// Safety invariants:
 //  1. Never exceeds `total_row_budget` even when active streams > budget
 //     (admits first `total_row_budget` streams in canonical request_id order).
 //  2. Real marginal row-cost stop threshold: stops adding speculative rows
@@ -94,7 +94,7 @@ struct RowAllocation {
 };
 
 // ============================================================================
-// BREAKTHROUGH #1: Dinkelbach Marginal-Cost Dynamic-K Row Controller
+// Dinkelbach Marginal-Cost Dynamic-K Row Controller
 //
 // Physics on 4x GB10 (235 GB/s sustained):
 //  - 1 unique routed expert across 40 layers = 40 * 4.48 MB / 235 GB/s = 0.763 ms
