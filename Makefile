@@ -428,6 +428,10 @@ $(BUILD)/test_p42b_f4_ytree_host: tests/test_p42b_f4_ytree_host.cpp $(P41C_HEADE
 $(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp -lpthread -o $@
 
+$(BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_moe_tetris.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+test-host: $(BUILD)/test_default_flags_parity_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_p42b_f4_ytree_host
 test-host: $(BUILD)/test_p39f_prewarm_selz2b_host $(BUILD)/test_p40a_engram_exact_host $(BUILD)/test_p39h_pbc_expert_tree_host $(BUILD)/test_p40d_iso_c64_host
@@ -562,6 +566,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p41c_gpu_pipeline_host
 	./$(BUILD)/test_p42b_f4_ytree_host
 	./$(BUILD)/test_v07_vision_host
+	./$(BUILD)/test_default_flags_parity_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
 	bash -n scripts/cluster_4x_start.sh && bash -n scripts/cluster_4x_stop.sh
 	python3 -B scripts/test_cluster_4x.py

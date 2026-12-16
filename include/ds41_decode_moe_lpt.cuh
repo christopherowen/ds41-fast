@@ -85,7 +85,7 @@ struct W2Rows {
 };
 
 inline bool inline_w2_enabled() noexcept {
-    return c1::opt_in(std::getenv("DS41_INLINE_W2_SCALES"));
+    return c1::default_on(std::getenv("DS41_INLINE_W2_SCALES"));
 }
 
 #ifdef __CUDACC__

@@ -95,8 +95,10 @@ void test_17h1_smooth_lead_cap_conf_sam_and_causality() {
     REQUIRE(GlobalScoredPrefixBudget::smooth_lead_depth_cap(10, 5, 16, false) == 5);
     REQUIRE(GlobalScoredPrefixBudget::smooth_lead_depth_cap(16, 5, 16, false) == 0);
 
-    // 1c. Smooth progressive hard cap MUST bind EVEN WHEN BUDGET HAS SLACK (C4 budget=24 -> 20 draft rows)!
+    // 1c. Smooth progressive hard cap MUST bind EVEN WHEN BUDGET HAS SLACK (override slack budget=26 -> 21 draft rows)!
     {
+        REQUIRE(setenv("DS41_B18_BUDGET_C4", "24", 1) == 0);
+        REQUIRE(setenv("DS41_B18_BUDGET_C8", "32", 1) == 0);
         // 5 slots with huge slack budget=64 and 0.99 copy-draft survival probabilities!
         // Leads relative to slot 0 (rem=100):
         //   slot 0: rem=100 (lead=0)  -> cap 5
@@ -126,6 +128,8 @@ void test_17h1_smooth_lead_cap_conf_sam_and_causality() {
             batch_confidence_threshold(5), 5, 64, 0u, nullptr, nullptr, &rem, &mt);
         REQUIRE(ks_bin[0] == 5 && ks_bin[1] == 5 && ks_bin[2] == 5 && ks_bin[3] == 5 && ks_bin[4] == 0);
         unsetenv("DS41_B18_SMOOTH_LEAD_CAP");
+        unsetenv("DS41_B18_BUDGET_C4");
+        unsetenv("DS41_B18_BUDGET_C8");
     }
 
     // 1d. Adaptive post-DSpark SAM_CHAIN concurrency gate (`DS41_SAM_CHAIN_MAX_B`, default 2)
@@ -313,8 +317,8 @@ void test_17h3_17h4_budgets_cost_model_and_graph_caches() {
 
     // 3a. Canonical Certified-INT8 PB-B18 budgets (strictly inside M <= 64!) + K_max = 5 for B >= 5
     REQUIRE(GlobalScoredPrefixBudget::row_budget(2, 3) == 12);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(4, 3) == 24);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(8, 3) == 32);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(4, 3) == 20);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(8, 3) == 24);
     REQUIRE(GlobalScoredPrefixBudget::row_budget(16, 3) == 64);
     REQUIRE(GlobalScoredPrefixBudget::row_budget(16, 3) <= 64);
     REQUIRE(GlobalScoredPrefixBudget::max_proposals_per_slot(1, 3) == 6);

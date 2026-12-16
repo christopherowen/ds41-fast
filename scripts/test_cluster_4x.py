@@ -45,9 +45,11 @@ class LauncherTests(unittest.TestCase):
                         "W2_DIRECT_MR_CDFP16=0", "ENGRAM_CACHE_MIB=8192", "SPEC_MEM=0",
                         "ENGRAM_SAFETY_FLOOR_MIB=4096"):
                 self.assertEqual(out.count("DS41_" + key + " "), 4, key)
-        for flag in ("DS41_C64_K0_MIN_SLOTS=48", "DS41_C1_TREE_MAX_FORKS=4",
-                     "DS41_SPEC_K=5", "DS41_SPEC_VERIFY_MODE=gumbel", "DS41_PROFILE_SKEW=0"):
+        for flag in ("DS41_SPEC_K=5", "DS41_ENGRAM_CACHE_MIB=8192", "DS41_DRIVER_BURST_CAP_US=12000"):
             self.assertEqual(out.count(flag + " "), 4, flag)
+        for promoted in ("DS41_C64_K0_MIN_SLOTS=", "DS41_C1_TREE_MAX_FORKS=",
+                         "DS41_SPEC_VERIFY_MODE=", "DS41_PROFILE_SKEW="):
+            self.assertNotIn(promoted, out, promoted)
         self.assertEqual(self.invoke(script=STOP, config=EXAMPLE.read_text()).count("acquire "), 4)
 
     def test_engram_metadata_preflight(self):

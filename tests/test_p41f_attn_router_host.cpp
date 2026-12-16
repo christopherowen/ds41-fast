@@ -46,10 +46,10 @@ static void router() {
 static void scales() {
     using namespace decode_moe_lpt;
     unsetenv("DS41_INLINE_W2_SCALES");
-    assert(!inline_w2_enabled());
+    assert(inline_w2_enabled());
     for (auto v : {"", "0", "y", "10", "1", "1 "}) {
         setenv("DS41_INLINE_W2_SCALES", v, 1);
-        assert(inline_w2_enabled() == (std::strcmp(v, "1") == 0));
+        assert(inline_w2_enabled() == (v[0] == '\0' || std::strcmp(v, "1") == 0));
     }
     uint8_t bytes[64]{};
     uint32_t word{};

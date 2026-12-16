@@ -155,7 +155,7 @@ inline Rate env_hurdle(Rate global) noexcept {
             return tps > 0. ? Rate::from(float(tps), 1000000) : global;
         }
     }
-    return global.cost_us ? global : Rate::from(120.f, 1000000);
+    return global.cost_us ? global : Rate::from(90.f, 1000000);
 }
 
 inline Rate routing_hurdle() noexcept {

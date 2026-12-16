@@ -1,0 +1,150 @@
+// Verifies exact effective-flag parity between the built-in C++ production
+// defaults (when DS41_* env vars are unset) and the legacy 48-flag
+// scripts/cluster.conf.example release recipe, plus overrideability.
+
+#include "ds41_block_verify.hpp"
+#include "ds41_c1_decode.hpp"
+#include "ds41_c1_gpu_pipeline.cuh"
+#include "ds41_c1_routing_tree.hpp"
+#include "ds41_ced_w2_tiled.cuh"
+#include "ds41_decode_fused.cuh"
+#include "ds41_decode_moe_lpt.cuh"
+#include "ds41_dspark_packed_head.hpp"
+#include "ds41_engram_draft_prefetch.hpp"
+#include "ds41_engram_hot_cache.hpp"
+#include "ds41_gumbel_top8_switch.hpp"
+#include "ds41_kv_layout.hpp"
+#include "ds41_moe_tetris.hpp"
+#include "ds41_prefill_pingpong.hpp"
+#include "ds41_prefill_w1w3_tiled.cuh"
+#include "ds41_prefill_w2_cdfp16_plan.hpp"
+#include "ds41_prefill_w2_reuse_policy.hpp"
+#include "ds41_router_l2_prefetch.hpp"
+#include "ds41_spec.hpp"
+#include "ds41_ytree_cont.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+int main() {
+    // Clear every promoted/default env var from the legacy 48-flag cluster.conf.example.
+    const char* cleared[] = {
+        "DS41_BATCH_INVARIANT_EXACT",
+        "DS41_KV_PACKED_ONLY",
+        "DS41_CDFP16_RS",
+        "DS41_W2_DIRECT_MR_CDFP16",
+        "DS41_SPEC_MEM",
+        "DS41_PREFIX_PARK",
+        "DS41_C64_K0_MIN_SLOTS",
+        "DS41_P41B_DENSE",
+        "DS41_DSPARK_HEAD_PACKED5",
+        "DS41_INLINE_W2_SCALES",
+        "DS41_C1_GPU_PIPELINE",
+        "DS41_C1_ROUTING_TREE",
+        "DS41_C1_TREE_MAX_FORKS",
+        "DS41_C1_ROUTING_HURDLE_TPS",
+        "DS41_C1_TREE_GLOBAL_TPS",
+        "DS41_YTREE_FORK_CONT",
+        "DS41_YTREE_FORK_MAX_LEN",
+        "DS41_DSPARK_INGRAPH_YCONT",
+        "DS41_C1_P43D",
+        "DS41_CED_P42D",
+        "DS41_CED_P42D_FUSE_SHARED",
+        "DS41_CED_W2_P24B_MIN_M",
+        "DS41_PP_M1_P24B",
+        "DS41_PP_W1W3_P43A",
+        "DS41_PP_FUSE_P43B",
+        "DS41_W2_P24A_WEIGHT_REUSE",
+        "DS41_LONGCTX_CERT_PRUNE",
+        "DS41_ENGRAM_DRAFT_PREFETCH_FORKS",
+        "DS41_B18_BUDGET_C4",
+        "DS41_B18_BUDGET_C8",
+        "DS41_B18_CUTOFF_C4",
+        "DS41_B18_CUTOFF_C8",
+        "DS41_B18_CUTOFF_C16",
+        "DS41_MOE_TETRIS_BASE_MS",
+        "DS41_ENGRAM_PRIO_L1",
+        "DS41_SPEC_VERIFY_MODE",
+        "DS41_PB_CERT_BV",
+        "DS41_GSAMPLE_TOP8",
+        "DS41_BAYES_TOP16",
+        "DS41_HYBRID_TOPRACE",
+        "DS41_PREFILL_HYBRID_16K_W1W3",
+        "DS41_C1_W1W3",
+        "DS41_C1_W2",
+        "DS41_ROUTER_SHARED_LDG256",
+    };
+    for (const char* k : cleared) unsetenv(k);
+
+    // 1. Verify exact parity with the legacy 48-flag release profile when unset.
+    assert(ds41::kv_layout::kv_packed_only_from_env() == true);
+    assert(ds41::prefill_p16l::env_w2_direct_mr_cdfp16() == false);
+    assert(ds41::explicit_opt_in("DS41_SPEC_MEM") == false);
+    assert(ds41::explicit_opt_in("DS41_PREFIX_PARK") == false);
+    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 48);
+    assert(ds41::decode_fused::dense_load_mode() == ds41::decode_fused::DenseLoad::Wide);
+    assert(ds41::p37d::env_dspark_head_packed5() == true);
+    assert(ds41::decode_moe_lpt::inline_w2_enabled() == true);
+    assert(ds41::c1_pipe::enabled() == true);
+    assert(ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE")) == true);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 4);
+    assert(ds41::routing::env_hurdle({}).emit_q24 ==
+           ds41::top16_bayes::RenewalRate::from(90.f, 1000000).emit_q24);
+    assert(ds41::ytree_p28a::YTreeForkContConfig::from_env().enabled == true);
+    const auto top8 = ds41::gumbel_top8::parse_top8_switch_config_env();
+    assert(top8.enabled == true);
+    assert(top8.bayes_top16 == true);
+    assert(top8.hybrid_toprace == false);
+    assert(top8.ingraph_ycont == 2);
+    assert(ds41::c1::default_on(std::getenv("DS41_C1_P43D")) == true);
+    assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == true);
+    assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 320);
+    assert(ds41::ced_w2_p24b::env_m1_p24b() == true);
+    assert(ds41::prefill_w1w3_p24d::env_w1w3_p43a() == true);
+    assert(ds41::p37b::reuse_w2_weights() == true);
+    assert(ds41::engram_dpf::draft_forks_enabled(std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS")) == true);
+    assert(ds41::GlobalScoredPrefixBudget::row_budget(4, 3) == 20);
+    assert(ds41::GlobalScoredPrefixBudget::row_budget(8, 3) == 24);
+    const auto tetris = ds41::moe_tetris::TetrisConfig::from_env();
+    assert(std::fabs(tetris.base_ms - 13.5f) < 1e-6f);
+    assert(std::fabs(tetris.cutoff_c4 - 0.55f) < 1e-6f);
+    assert(std::fabs(tetris.cutoff_c8 - 0.60f) < 1e-6f);
+    assert(std::fabs(tetris.cutoff_c16 - 0.62f) < 1e-6f);
+    assert(ds41::engram::engram_prio_l1_mode_from_env() == 2);
+    assert(ds41::bverify::parse_spec_verify_policy_env() == ds41::bverify::SpecVerifyPolicy::Gumbel);
+    assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == true);
+    const auto c1_opts = ds41::c1::options();
+    assert(c1_opts.w1w3 == true && c1_opts.w2 == true);
+    assert(ds41::p20bd::router_ldg256_enabled() == true);
+
+    // 2. Verify explicit env overrides disable or adjust promoted defaults cleanly.
+    setenv("DS41_C64_K0_MIN_SLOTS", "32", 1);
+    assert(ds41::GlobalScoredPrefixBudget::c64_k0_min_slots() == 32);
+    assert(ds41::decode_fused::parse_dense_load("0") == ds41::decode_fused::DenseLoad::P12);
+    assert(ds41::decode_fused::parse_dense_load("1") == ds41::decode_fused::DenseLoad::Async);
+    setenv("DS41_DSPARK_HEAD_PACKED5", "0", 1);
+    assert(ds41::p37d::env_dspark_head_packed5() == false);
+    setenv("DS41_INLINE_W2_SCALES", "0", 1);
+    assert(ds41::decode_moe_lpt::inline_w2_enabled() == false);
+    setenv("DS41_C1_GPU_PIPELINE", "0", 1);
+    assert(ds41::c1_pipe::enabled() == false);
+    setenv("DS41_C1_TREE_MAX_FORKS", "2", 1);
+    assert(ds41::gumbel_top8::env_c1_tree_max_forks(true) == 2);
+    setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);
+    assert(ds41::ced_w2_p24b::env_p42d_fuse_shared() == false);
+    setenv("DS41_CED_W2_P24B_MIN_M", "577", 1);
+    assert(ds41::ced_w2_p24b::env_ced_w2_p24b_min_m() == 577);
+    setenv("DS41_PP_M1_P24B", "0", 1);
+    assert(ds41::ced_w2_p24b::env_m1_p24b() == false);
+    setenv("DS41_ENGRAM_PRIO_L1", "1", 1);
+    assert(ds41::engram::engram_prio_l1_mode_from_env() == 1);
+    setenv("DS41_PREFILL_HYBRID_16K_W1W3", "0", 1);
+    assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == false);
+    assert(ds41::c1::default_on("0") == false);
+    assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
+
+    std::printf("PASS: test_default_flags_parity_host (built-in defaults == legacy 48-flag cluster.conf.example + overrides verified)\n");
+    return 0;
+}

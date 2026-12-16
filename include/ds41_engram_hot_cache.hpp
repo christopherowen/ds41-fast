@@ -1968,7 +1968,7 @@ inline bool engram_direct_dst_enabled_from_env() noexcept {
 //   2 = strict serialize (legacy: L14 waits until L1 finishes NVMe + scatter + pack + dequant)
 inline int engram_prio_l1_mode_from_env() noexcept {
     const char* env = std::getenv("DS41_ENGRAM_PRIO_L1");
-    if (!env || env[0] == '\0') return 1;
+    if (!env || env[0] == '\0') return 2;
     if (std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0 ||
         std::strcmp(env, "off") == 0 || std::strcmp(env, "OFF") == 0 ||
         std::strcmp(env, "no") == 0 || std::strcmp(env, "NO") == 0) {

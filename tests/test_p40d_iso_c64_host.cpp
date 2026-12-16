@@ -230,20 +230,20 @@ void test_predraft() {
     const char* name = "DS41_C64_K0_MIN_SLOTS";
     unsetenv(name);
     const int threshold = B::c64_k0_min_slots();
-    assert(threshold == 32 && !B::target_only(31, threshold));
-    for (int n : {32, 48, 64}) assert(B::target_only(n, threshold));
+    assert(threshold == 48 && !B::target_only(47, threshold));
+    for (int n : {48, 64}) assert(B::target_only(n, threshold));
     for (int n = 1; n <= 16; ++n) {
         assert(!B::target_only(n, threshold));
         assert(B::predraft_slot_cap(n, 0, 7, 96, 0) == 7);
     }
     assert(B::max_proposals_per_slot(1) == 6);
-    setenv(name, "48", 1);
-    assert(!B::target_only(32, B::c64_k0_min_slots()));
-    assert(B::target_only(48, B::c64_k0_min_slots()));
+    setenv(name, "32", 1);
+    assert(!B::target_only(31, B::c64_k0_min_slots()));
+    assert(B::target_only(32, B::c64_k0_min_slots()));
     setenv(name, "0", 1);
     assert(!B::target_only(64, B::c64_k0_min_slots()));
     setenv(name, "bad", 1);
-    assert(B::c64_k0_min_slots() == 32);
+    assert(B::c64_k0_min_slots() == 48);
     unsetenv(name);
     for (int n = 17; n <= 64; ++n) {
         assert(B::row_budget(n) <= 96);

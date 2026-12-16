@@ -204,7 +204,7 @@ done
 
 ## Configuration reference
 
-Use [the example config](../scripts/cluster.conf.example) for the v0.7 release. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
+Use [the example config](../scripts/cluster.conf.example) for the v0.7 release, and see [the tuning reference](tuning.md) for all built-in defaults and advanced `DS41_*` overrides. The parser accepts one assignment per line. Keep each array on a single line. Use absolute paths such as `/path/to/ds41-pack-tp4` for custom locations. The built-in paths resolve under each remote account’s home directory. Put engine options in `DS41_ENV` because exporting arbitrary variables on the launch host does not propagate them to workers.
 
 | Setting | Release recipe | Meaning |
 | --- | --- | --- |

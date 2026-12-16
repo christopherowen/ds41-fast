@@ -76,12 +76,14 @@ inline bool decode_pdl_enabled(int M, int pdl_override = -1) {
     return decode_pdl_env_enabled();
 }
 
-// Keep P12 as the control until both parity and cold GB10 timing are
-// verified. DS41_P41B_DENSE=1 uses hinted cp.async, 2 tests LDG.256.
+// Default to Wide (LDG.256, DS41_P41B_DENSE=2). Set DS41_P41B_DENSE=0 for P12
+// control or =1 for hinted cp.async.
 enum class DenseLoad { P12, Async, Wide };
 
 inline constexpr DenseLoad parse_dense_load(const char* v) noexcept {
-    if (v && v[0] && !v[1]) {
+    if (!v || !*v) return DenseLoad::Wide;
+    if (v[0] && !v[1]) {
+        if (*v == '0') return DenseLoad::P12;
         if (*v == '1') return DenseLoad::Async;
         if (*v == '2') return DenseLoad::Wide;
     }

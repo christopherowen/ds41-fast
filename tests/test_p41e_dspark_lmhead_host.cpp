@@ -123,10 +123,10 @@ int main() {
     static_assert(sizeof(p::Draft5Tile)*8 == 5*512);
     constexpr auto flag = "DS41_DSPARK_HEAD_PACKED5";
     unsetenv(flag);
-    assert(!p::env_dspark_head_packed5());
+    assert(p::env_dspark_head_packed5());
     for (auto s : {"", "0", "1junk", "2", "1"}) {
         setenv(flag,s,1);
-        assert(p::env_dspark_head_packed5() == (std::strcmp(s,"1")==0));
+        assert(p::env_dspark_head_packed5() == (s[0] == '\0' || std::strcmp(s,"1")==0));
     }
     unsetenv(flag);
     assert(!p::can_launch_packed7(1,32320,p::kPbRem,false,false));

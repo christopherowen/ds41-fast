@@ -359,8 +359,15 @@ void test_3_memory_budget_and_policy() {
         c16.worst_rank_free_mib = 16384;
         c16.requested_mode = PingPongMode::kAuto;
         const auto s16 = select_pingpong_mode(c16);
-        CHECK_TRUE(s16.selected_mode == PingPongMode::kFullPingPong,
-                   "Auto @ M=16384 with ample RAM must select Mode 2 Full Ping-Pong by default");
+        CHECK_TRUE(s16.selected_mode == PingPongMode::kHybrid16kW1W3,
+                   "Auto @ M=16384 with ample RAM must select Mode 4 Hybrid 16K by default");
+
+        // Explicit hybrid_16k_w1w3=false restores Mode 2 Full Ping-Pong
+        PingPongConfig c16_m2 = c16;
+        c16_m2.hybrid_16k_w1w3 = false;
+        const auto s16_m2 = select_pingpong_mode(c16_m2);
+        CHECK_TRUE(s16_m2.selected_mode == PingPongMode::kFullPingPong,
+                   "Auto @ M=16384 with hybrid_16k_w1w3=false must select Mode 2 Full Ping-Pong");
 
         // Pass 16A + Pass 22A Hybrid W1W3-vs-W2 Asymmetry opt-in gate (M >= 8193)
         PingPongConfig c16_hyb = c16;
@@ -426,9 +433,11 @@ void test_3_memory_budget_and_policy() {
             const auto su = select_pingpong_mode(cu);
             const PingPongMode exp_auto = (um < kAutoPingPongMinTokens)
                 ? PingPongMode::kSingleBatch
-                : PingPongMode::kAttnPingPongUnifiedMoe;
+                : (um >= kHybrid16kMinTokens
+                       ? PingPongMode::kHybrid16kW1W3
+                       : PingPongMode::kAttnPingPongUnifiedMoe);
             CHECK_TRUE(su.selected_mode == exp_auto,
-                       "Pass 22A Auto policy: Mode 0 for M<=8192, Mode 1 (or Mode 4 if hybrid) for M in [8193, 16384)");
+                       "Auto policy: Mode 0 for M<3584, Mode 1 for 3584..8192, Mode 4 Hybrid for M>=8193");
         }
 
         // Pass 16C: Cluster-wide min(MemAvailable) agreement prevents skewed-rank mode divergence!

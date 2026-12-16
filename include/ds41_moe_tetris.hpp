@@ -467,13 +467,13 @@ struct TetrisConfig {
     bool  renewal_stop   = true;          // DS41_B18_RENEWAL_STOP (default 1; 0 = legacy full-budget + forced snap)
     float exp_ms         = kPhysExpMs235; // DS41_MOE_TETRIS_EXP_MS (40L GB10 physical 179.2MB/235GBs = 0.7626 ms)
     float row_ms         = 0.22f;         // DS41_MOE_TETRIS_ROW_MS (non-MoE attn/norm/head ms per row)
-    float base_ms        = 17.2f;         // DS41_MOE_TETRIS_BASE_MS (fixed step latency floor ms)
+    float base_ms        = 13.5f;         // DS41_MOE_TETRIS_BASE_MS (fixed step latency floor ms)
     float stop_kappa     = 1.00f;         // DS41_MOE_TETRIS_STOP_KAPPA (renewal hurdle multiplier; 0=off)
     float stickiness_w   = 1.00f;         // DS41_MOE_TETRIS_STICKINESS_W (0=pure scalar, 1=full 384-bit mask)
     float cutoff_c2      = 0.32f;         // DS41_B18_CUTOFF_C2 (frozen BINV=1 renewal survival anchor @ C2)
-    float cutoff_c4      = 0.42f;         // DS41_B18_CUTOFF_C4 (frozen BINV=1 renewal survival anchor @ C4)
-    float cutoff_c8      = 0.50f;         // DS41_B18_CUTOFF_C8 (frozen BINV=1 renewal survival anchor @ C8)
-    float cutoff_c16     = 0.56f;         // DS41_B18_CUTOFF_C16 (frozen BINV=1 renewal survival anchor @ C16)
+    float cutoff_c4      = 0.55f;         // DS41_B18_CUTOFF_C4 (frozen BINV=1 renewal survival anchor @ C4)
+    float cutoff_c8      = 0.60f;         // DS41_B18_CUTOFF_C8 (frozen BINV=1 renewal survival anchor @ C8)
+    float cutoff_c16     = 0.62f;         // DS41_B18_CUTOFF_C16 (frozen BINV=1 renewal survival anchor @ C16)
     float e_eff          = 210.0f;        // Zipf effective expert support (matches ExpertUnionCostModel)
     float gamma_rec      = 0.80f;         // 1-step recent-mask stickiness depth decay
     float gamma_win      = 0.92f;         // 4-token window-mask stickiness depth decay
@@ -511,13 +511,13 @@ struct TetrisConfig {
         c.renewal_stop = detail::parse_env_bool("DS41_B18_RENEWAL_STOP", true);
         c.exp_ms       = detail::parse_env_float("DS41_MOE_TETRIS_EXP_MS",       kPhysExpMs235, 0.05f, 3.00f);
         c.row_ms       = detail::parse_env_float("DS41_MOE_TETRIS_ROW_MS",       0.22f,         0.02f, 3.00f);
-        c.base_ms      = detail::parse_env_float("DS41_MOE_TETRIS_BASE_MS",      17.2f,         1.00f, 100.0f);
+        c.base_ms      = detail::parse_env_float("DS41_MOE_TETRIS_BASE_MS",      13.5f,         1.00f, 100.0f);
         c.stop_kappa   = detail::parse_env_float("DS41_MOE_TETRIS_STOP_KAPPA",   1.00f,         0.00f, 2.00f);
         c.stickiness_w = detail::parse_env_float("DS41_MOE_TETRIS_STICKINESS_W", 1.00f,         0.00f, 1.00f);
         c.cutoff_c2    = detail::parse_env_float("DS41_B18_CUTOFF_C2",           0.32f,         0.05f, 0.95f);
-        c.cutoff_c4    = detail::parse_env_float("DS41_B18_CUTOFF_C4",           0.42f,         0.05f, 0.95f);
-        c.cutoff_c8    = detail::parse_env_float("DS41_B18_CUTOFF_C8",           0.50f,         0.05f, 0.95f);
-        c.cutoff_c16   = detail::parse_env_float("DS41_B18_CUTOFF_C16",          0.56f,         0.05f, 0.95f);
+        c.cutoff_c4    = detail::parse_env_float("DS41_B18_CUTOFF_C4",           0.55f,         0.05f, 0.95f);
+        c.cutoff_c8    = detail::parse_env_float("DS41_B18_CUTOFF_C8",           0.60f,         0.05f, 0.95f);
+        c.cutoff_c16   = detail::parse_env_float("DS41_B18_CUTOFF_C16",          0.62f,         0.05f, 0.95f);
         return c;
     }
 };

@@ -90,7 +90,7 @@ inline constexpr bool router_ldg256_shape(int m, int intermediate, int k,
 }
 
 inline bool router_ldg256_enabled() noexcept {
-    static const bool enabled = env_flag_default_off("DS41_ROUTER_SHARED_LDG256");
+    static const bool enabled = env_flag_default_on("DS41_ROUTER_SHARED_LDG256");
     return enabled;
 }
 

@@ -270,15 +270,15 @@ static constexpr int32_t kC1TreeMaxForksCap = c1::TreeBudget::max_forks;
 inline int32_t env_c1_tree_max_forks(bool c1_bayes_dynamic_tree = true,
                                      int capacity = kC1TreeMaxForksCap) noexcept {
     const int cap = std::clamp(capacity, 0, c1::TreeBudget::max_forks);
-    // Pass 16N: Max simultaneous fork branches for C1 Bayes Dynamic Renewal Tree
-    // (`DS41_C1_TREE_MAX_FORKS`: default 2 when DS41_C1_BAYES_DYNAMIC_TREE=1,
-    //  =1 for clean A/B vs Pass 16G 1-row fork, =0 disables fork).
+    // Max simultaneous fork branches for C1 Bayes Dynamic Renewal Tree
+    // (`DS41_C1_TREE_MAX_FORKS`: default 4 when DS41_C1_BAYES_DYNAMIC_TREE=1,
+    //  =1..2 for narrower trees, =0 disables fork).
     if (const char* v = std::getenv("DS41_C1_TREE_MAX_FORKS"); v && v[0] != '\0') {
         const int parsed = std::atoi(v);
         if (parsed <= 0) return 0;
         return std::min(cap, parsed);
     }
-    return std::min(cap, c1_bayes_dynamic_tree ? 2 : 1);
+    return std::min(cap, c1_bayes_dynamic_tree ? 4 : 1);
 }
 
 // BINV always uses request-local prices. Only non-BINV may opt into EMA.
@@ -383,7 +383,7 @@ inline Top8SwitchConfig parse_top8_switch_config_env() noexcept {
     // The existing startup cost digest sees only the legacy discounted
     // price. Include the undiscounted row, one-off setup and fixed rate too.
     const auto cont = ytree_p28a::YTreeForkContConfig::from_env();
-    if (cont.enabled && c1::opt_in(std::getenv("DS41_DSPARK_INGRAPH_YCONT")))
+    if (cont.enabled && c1::default_on(std::getenv("DS41_DSPARK_INGRAPH_YCONT")))
         cfg.ingraph_ycont = static_cast<uint8_t>(cont.max_fork_len - 1);
     const auto y = ytree_p28a::MarkovCost::from(cont);
     const auto rate = ytree_p28a::global_rate();

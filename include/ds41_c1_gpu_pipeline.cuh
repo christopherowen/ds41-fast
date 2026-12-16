@@ -24,7 +24,7 @@ using Top8 = gumbel_top8::DsparkTop8Out;
 constexpr uint32_t kCommandMask = 0xffu << 12;
 inline bool enabled() {
     const char* opt = std::getenv("DS41_C1_GPU_PIPELINE");
-    return opt && std::strcmp(opt, "1") == 0;
+    return !opt || !*opt || std::strcmp(opt, "1") == 0;
 }
 inline bool allow_dyn_k() {
     const char* opt = std::getenv("DS41_C1_PIPE_ALLOW_DYNK");

@@ -74,11 +74,11 @@ inline bool p42d_switch(const char* name, bool fallback = false) noexcept {
 }
 
 inline bool env_p42d_fuse_shared() noexcept {
-    return p42d_switch("DS41_CED_P42D_FUSE_SHARED");
+    return p42d_switch("DS41_CED_P42D_FUSE_SHARED", true);
 }
 
 inline bool env_m1_p24b() noexcept {
-    return p42d_switch("DS41_PP_M1_P24B");
+    return p42d_switch("DS41_PP_M1_P24B", true);
 }
 
 inline uint64_t startup_digest(uint64_t h, bool enabled, int min_m, int max_m,
@@ -121,7 +121,7 @@ DS41_P42D_HD constexpr uint32_t ticket_after(uint32_t slot, bool fused) noexcept
 
 inline int env_ced_w2_p24b_min_m() noexcept {
     const char* v = std::getenv("DS41_CED_W2_P24B_MIN_M");
-    if (!v || !*v) return p42d_switch("DS41_CED_P42D") ? kP42dMinM : kLegacyMinM;
+    if (!v || !*v) return kP42dMinM;
     char* end = nullptr;
     const long parsed = std::strtol(v, &end, 10);
     if (*end || parsed < kP42dMinM || parsed > INT_MAX) return kLegacyMinM;

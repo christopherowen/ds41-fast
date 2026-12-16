@@ -11,7 +11,7 @@ inline bool enabled(const char* name, bool fallback = false) noexcept {
 }
 
 inline bool reuse_w2_weights() noexcept {
-    static const bool on = enabled("DS41_W2_P24A_WEIGHT_REUSE");
+    static const bool on = enabled("DS41_W2_P24A_WEIGHT_REUSE", true);
     return on;
 }
 

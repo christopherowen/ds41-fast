@@ -11,6 +11,11 @@ inline bool opt_in(const char* value) noexcept {
     return value && value[0] == '1' && value[1] == '\0';
 }
 
+inline bool default_on(const char* value) noexcept {
+    if (!value || !*value) return true;
+    return value[0] == '1' && value[1] == '\0';
+}
+
 // C1 verification only. The draft producer retains ownership of available K.
 // Scale the Golden Teacher same-request union increments to the 21.8-expert
 // six-row prose anchor, extending its last marginal to rows seven and eight.
@@ -55,8 +60,8 @@ struct Options {
 };
 
 inline Options options() noexcept {
-    static const Options flags{opt_in(std::getenv("DS41_C1_W1W3")),
-                               opt_in(std::getenv("DS41_C1_W2"))};
+    static const Options flags{default_on(std::getenv("DS41_C1_W1W3")),
+                               default_on(std::getenv("DS41_C1_W2"))};
     return flags;
 }
 

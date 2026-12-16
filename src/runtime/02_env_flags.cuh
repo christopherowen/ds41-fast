@@ -14,7 +14,7 @@ inline bool env_decode_fused()   { return env_flag_default_on("DS41_DECODE_FUSED
 inline bool env_longctx_opt()    { return env_flag_default_on("DS41_LONGCTX_OPT"); }
 inline bool env_longctx_shared_idx() { return env_flag_default_on("DS41_LONGCTX_SHARED_IDX"); }
 inline bool env_longctx_cert_prune() {
-    return ds41::csa2_prune::parse_env_tristate("DS41_LONGCTX_CERT_PRUNE") == 1;
+    return ds41::csa2_prune::parse_env_tristate("DS41_LONGCTX_CERT_PRUNE") != 0;
 }
 inline bool env_wide_sh()        { return env_flag_default_on("DS41_WIDE_SH"); }
 inline bool env_l2pf()           { return env_flag_default_on("DS41_L2PF"); }
@@ -136,7 +136,7 @@ inline bool env_flag_with_alias(const char* primary, const char* alias, bool def
     return default_val;
 }
 inline bool env_pp_fuse_p43b() noexcept {
-    static const bool enabled = env_flag_with_alias("DS41_PP_FUSE_P43B", nullptr, false);
+    static const bool enabled = env_flag_with_alias("DS41_PP_FUSE_P43B", nullptr, true);
     return enabled;
 }
 inline bool env_prefill_w2_l2pin() noexcept {
@@ -157,9 +157,9 @@ inline bool env_prefill_w1w3_p16a() noexcept {
     return env_flag_with_alias("DS41_PREFILL_W1W3_P16A", nullptr, false);
 }
 [[maybe_unused]] inline bool env_prefill_hybrid_16k_w1w3() noexcept {
-    // Pass 16A Hybrid W1W3-vs-W2 Asymmetry schedule: Unified 16K W1W3 (1x cold weights!) +
-    // Partitioned 8K+8K W2 (512-col L2-resident bands overlapping RS A). Env-gated (=1) for A/B!
-    return env_flag_with_alias("DS41_PREFILL_HYBRID_16K_W1W3", nullptr, false);
+    // Hybrid W1W3-vs-W2 Asymmetry schedule: Unified 16K W1W3 (1x cold weights!) +
+    // Partitioned 8K+8K W2 (512-col L2-resident bands overlapping RS A). Default ON (=0 to disable).
+    return env_flag_with_alias("DS41_PREFILL_HYBRID_16K_W1W3", nullptr, true);
 }
 inline bool env_prefill_discard_l2() noexcept {
     // Pass 15Q GB10 silicon receipt: p13e W2 already runs INPLACE_DST=true with L2::evict_first
@@ -212,7 +212,7 @@ inline bool env_cert_int8_in_binv() noexcept {
     return std::atoi(v) != 0;
 }
 inline bool env_pb_cert_bv() noexcept {
-    return env_flag_default_on("DS41_PB_CERT_BV"); // Pass 15P: default ON when MemAvailable >= 8192 + 300 MiB
+    return env_flag_with_alias("DS41_PB_CERT_BV", nullptr, false); // Default OFF (opt-in =1; GB10 TP4 uses Shared-Gumbel gsample_top8/bayes16)
 }
 
 // Pass 15P: Strided DSpark-batched HFD key projection (100% CUDA-Graph capturable).

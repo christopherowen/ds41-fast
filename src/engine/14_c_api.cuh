@@ -133,7 +133,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         eng->c1_tree_max_forks = ds41::gumbel_top8::env_c1_tree_max_forks(eng->c1_bayes_dynamic_tree_enabled);
         eng->c1_tree_min_k     = ds41::gumbel_top8::env_c1_tree_min_k();
         eng->c1_tree_ratio_plan = ds41::gumbel_top8::env_c1_tree_ratio_plan(eng->batch_invariant_exact);
-        eng->c1_routing_tree = ds41::c1::opt_in(std::getenv("DS41_C1_ROUTING_TREE"));
+        eng->c1_routing_tree = ds41::c1::default_on(std::getenv("DS41_C1_ROUTING_TREE"));
         eng->tree_policy = ds41::p36c::TreePolicy::from_env();
         eng->static_spec_cost  = ds41::StaticSpecCostTable::from_env();
         eng->c1_bayes_tree_ctrl.configure_priors(
@@ -388,7 +388,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             fcfg.max_slots = static_cast<int>(cfg->max_slots);
             fcfg.kv_pool_tokens = cfg->kv_pool_tokens ? static_cast<int>(cfg->kv_pool_tokens) : 524288;
             fcfg.max_model_len = cfg->max_model_len ? static_cast<int>(cfg->max_model_len) : ds41::kMaxCtx;
-            int env_chunk = 8192; // Pass 15E: 8K default; set DS41_PREFILL_CHUNK=16384 for 16K Layer-Major MoE Superbatch!
+            int env_chunk = 16384; // Default 16K Layer-Major MoE Superbatch (clamped to 8192 below if MemAvailable is tight).
             if (const char* ec = std::getenv("DS41_PREFILL_CHUNK"); ec && ec[0] != '\0') {
                 int parsed = std::atoi(ec);
                 if (parsed >= 64 && parsed <= ds41::runtime::kMaxPrefillBatch) env_chunk = parsed;

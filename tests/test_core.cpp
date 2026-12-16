@@ -1339,14 +1339,14 @@ static void test_pass15b_global_scored_prefix_budget_and_causality() {
     REQUIRE(GlobalScoredPrefixBudget::row_budget(0, 3) == 0);
     REQUIRE(GlobalScoredPrefixBudget::row_budget(1, 3) == 6);
     REQUIRE(GlobalScoredPrefixBudget::row_budget(2, 3) == 12);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(3, 3) == 18);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(4, 3) == 24);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(5, 3) == 26);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(6, 3) == 28);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(7, 3) == 30);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(8, 3) == 32);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(10, 3) == 40);
-    REQUIRE(GlobalScoredPrefixBudget::row_budget(12, 3) == 48);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(3, 3) == 16);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(4, 3) == 20);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(5, 3) == 21);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(6, 3) == 22);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(7, 3) == 23);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(8, 3) == 24);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(10, 3) == 34);
+    REQUIRE(GlobalScoredPrefixBudget::row_budget(12, 3) == 44);
     REQUIRE(GlobalScoredPrefixBudget::row_budget(16, 3) == 64);
     REQUIRE(GlobalScoredPrefixBudget::row_budget(16, 5) == 28); // tight policy preserved
 

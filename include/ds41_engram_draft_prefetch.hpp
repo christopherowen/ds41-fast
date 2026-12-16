@@ -68,7 +68,7 @@ inline bool parse_engram_draft_prefetch_l14_str(const char* v) noexcept {
 }
 
 inline bool draft_forks_enabled(const char* v) noexcept {
-    return v && *v && parse_engram_draft_prefetch_str(v);
+    return parse_engram_draft_prefetch_str(v);
 }
 
 inline bool draft_l14_for_batch(const char* v, int B) noexcept {

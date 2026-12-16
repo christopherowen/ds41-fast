@@ -3366,12 +3366,12 @@ struct GlobalScoredPrefixBudget {
 
     static int c64_k0_min_slots() noexcept {
         const char* value = std::getenv("DS41_C64_K0_MIN_SLOTS");
-        if (!value || !*value) return 32;
+        if (!value || !*value) return 48;
         char* end = nullptr;
         const long n = std::strtol(value, &end, 10);
         // 0 disables the crossover. Keep the existing C1..C16 policy.
         return *end == '\0' && (n == 0 || (n > 16 && n <= kMaxSlots + 1))
-            ? static_cast<int>(n) : 32;
+            ? static_cast<int>(n) : 48;
     }
 
     static constexpr bool target_only(int slots, int threshold) noexcept {
@@ -3769,23 +3769,23 @@ struct GlobalScoredPrefixBudget {
             return std::min(kVerifyRows, 28 + 2 * (active_slots - 16));
         }
         // Policy 3 (PB-B18 scored), Policy 6 (round-robin control), or fallback:
-        // Pass 17H.3 Canonical anchors: C2=12, C4=24, C8=32, C16=64 (with independent DS41_B18_BUDGET_C* env overrides).
+        // Canonical TP4 production anchors: C2=12, C4=20, C8=24, C16=64 (independent DS41_B18_BUDGET_C* env overrides).
         // Parse only the 1-2 bracketing env anchors needed for `active_slots` to avoid redundant getenv scans!
         if (active_slots == 2) return parse_env_budget_override("DS41_B18_BUDGET_C2", 12, 2);
         if (active_slots < 4) {
             const int b2 = parse_env_budget_override("DS41_B18_BUDGET_C2", 12, 2);
-            const int b4 = parse_env_budget_override("DS41_B18_BUDGET_C4", 24, 4);
-            return std::max(active_slots, b2 + ((active_slots - 2) * (b4 - b2) + 1) / 2); // C=3 -> 18
+            const int b4 = parse_env_budget_override("DS41_B18_BUDGET_C4", 20, 4);
+            return std::max(active_slots, b2 + ((active_slots - 2) * (b4 - b2) + 1) / 2); // C=3 -> 16
         }
-        if (active_slots == 4) return parse_env_budget_override("DS41_B18_BUDGET_C4", 24, 4);
-        if (active_slots == 8) return parse_env_budget_override("DS41_B18_BUDGET_C8", 32, 8);
+        if (active_slots == 4) return parse_env_budget_override("DS41_B18_BUDGET_C4", 20, 4);
+        if (active_slots == 8) return parse_env_budget_override("DS41_B18_BUDGET_C8", 24, 8);
         if (active_slots < 8) {
-            const int b4 = parse_env_budget_override("DS41_B18_BUDGET_C4", 24, 4);
-            const int b8 = parse_env_budget_override("DS41_B18_BUDGET_C8", 32, 8);
-            return std::max(active_slots, b4 + ((active_slots - 4) * (b8 - b4) + 2) / 4); // C=5..7 -> 26..30
+            const int b4 = parse_env_budget_override("DS41_B18_BUDGET_C4", 20, 4);
+            const int b8 = parse_env_budget_override("DS41_B18_BUDGET_C8", 24, 8);
+            return std::max(active_slots, b4 + ((active_slots - 4) * (b8 - b4) + 2) / 4); // C=5..7 -> 21..23
         }
         if (active_slots == 16) return parse_env_budget_override("DS41_B18_BUDGET_C16", 64, 16);
-        const int b8  = parse_env_budget_override("DS41_B18_BUDGET_C8",  32, 8);
+        const int b8  = parse_env_budget_override("DS41_B18_BUDGET_C8",  24, 8);
         const int b16 = parse_env_budget_override("DS41_B18_BUDGET_C16", 64, 16);
         if (active_slots < 16) {
             return std::max(active_slots, b8 + ((active_slots - 8) * (b16 - b8) + 4) / 8); // C=9..15 -> 36..60

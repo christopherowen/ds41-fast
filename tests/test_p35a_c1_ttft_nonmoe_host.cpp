@@ -78,7 +78,7 @@ static void test_prefetch() {
         assert(!draft_l14_for_batch("off", b) && !draft_l14_for_batch("0", b));
         assert(draft_l14_for_batch("1", b));
     }
-    assert(!draft_forks_enabled(nullptr) && !draft_forks_enabled("0"));
+    assert(draft_forks_enabled(nullptr) && !draft_forks_enabled("0"));
     assert(draft_forks_enabled("1"));
     DsparkStreamMailbox box{};
     box.arm_host(1, 1, 5);

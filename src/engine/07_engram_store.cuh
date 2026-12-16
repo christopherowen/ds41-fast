@@ -3582,7 +3582,7 @@ private:
     // worker needed for verify. Demand fetch still covers chosen forks.
     bool draft_pf_forks_ = ds41::engram_dpf::draft_forks_enabled(
         std::getenv("DS41_ENGRAM_DRAFT_PREFETCH_FORKS"));
-    bool c1_p43d_ = ds41::c1::opt_in(std::getenv("DS41_C1_P43D"));
+    bool c1_p43d_ = ds41::c1::default_on(std::getenv("DS41_C1_P43D"));
     bool async_roce_enabled_ = ds41::engram_dpf::engram_async_roce_enabled_from_env();
     bool decode_compact_roce_enabled_ = ds41::engram_dpf::engram_decode_compact_roce_enabled_from_env();
     bool pf_pin_enabled_ = ds41::engram_dpf::engram_pf_pin_enabled_from_env();

@@ -1,0 +1,117 @@
+# Runtime Configuration & Tuning Reference (`DS41_*`)
+
+`ds41-fast` ships with its empirically verified 4× DGX Spark (GB10, `sm_121a`) lossless TP4 profile built in as the C++/CUDA default. You do not need a long list of environment variables in `cluster.conf` to reach release performance or `0-ULP` / `BINV=1` parity.
+
+Every promoted default remains overridable via its `DS41_*` environment variable for A/B experiments, debugging, or non-standard topologies.
+
+---
+
+## 1. Operational Settings (`scripts/cluster.conf.example`)
+
+These are the only settings normally configured per cluster:
+
+| Setting | Default in `cluster.conf.example` | Purpose |
+| :--- | :--- | :--- |
+| `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | Four SSH aliases in rank order `0..3`. |
+| `DS41_PEERS` | `198.51.100.11..14:29610` | Four rank-ordered RoCEv2 IPv4:port endpoints (replace RFC 5737 placeholders before live launch). |
+| `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two RDMA devices sharing the first GID index. |
+| `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
+| `DS41_MAX_SLOTS` | `64` | Maximum concurrent request slots (`1..64`). |
+| `DS41_KV_TOKENS` | `20971520` | Aggregate lossless KV pool tokens per rank (`1024..33554432`). |
+| `DS41_MAX_MODEL_LEN` | `1048576` | Maximum prompt + generation length (`1024..1048576`, `<= DS41_KV_TOKENS`). |
+| `DS41_ENGRAM_SAFETY_FLOOR_MIB` | `4096` | Post-runtime RAM reserve before sizing the Engram hot cache (`>= 3072`). |
+| `DS41_MIN_FREE_MIB` | `3072` | Preflight and watchdog `MemAvailable` floor in MiB (`>= 3072`). |
+| `DS41_PREBOOT_COMPACT` | `1` | Non-fatal pre-launch `compact_memory` pass (`0` to skip). |
+
+### Operational `DS41_ENV` overrides in `cluster.conf.example`
+
+| Variable | Value in `cluster.conf.example` | Library default (when unset) | Purpose |
+| :--- | :--- | :--- | :--- |
+| `DS41_SPEC_K` | `5` | `0` (target-only) | Enables 5-token DSpark speculative decoding in TP4 serving while keeping direct C-API / unit-test callers target-only unless opted in. |
+| `DS41_ENGRAM_CACHE_MIB` | `8192` | `auto` (launcher sets `8192`) | Requested per-rank Engram hot cache size in MiB (`auto` or `0..16384`), clamped by `DS41_ENGRAM_SAFETY_FLOOR_MIB`. |
+| `DS41_DRIVER_BURST_CAP_US` | `12000` | `5000` | Frontend request-arrival burst coalescing window in microseconds (`front/src/main.rs`). |
+
+---
+
+## 2. Built-In Production Defaults (No Longer Needed in `cluster.conf`)
+
+All proven lossless TP4 settings are now the built-in C++/CUDA defaults. Set any variable explicitly in `DS41_ENV=(...)` to override it.
+
+### Correctness, Batch Invariance & Memory Layout
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_BATCH_INVARIANT_EXACT` | `1` | `0-ULP` batch-invariant execution (`BINV=1`). Set `0` only for non-BINV experiments. |
+| `DS41_KV_PACKED_ONLY` | `1` | Native packed FP4 KV pool without duplicate BF16 shadows. Set `0` to allocate BF16 shadows. |
+| `DS41_CDFP16_RS` | `0` | Certified CDFP-16 ReduceScatter codec (opt-in `1`; raw FP32 RS is faster on 200G switch). |
+| `DS41_W2_DIRECT_MR_CDFP16` | `0` | Piggyback CDFP-16 W2 Direct-MR codec (opt-in `1`). |
+| `DS41_SPEC_MEM` | `0` | Persistent NVMe speculative memory (opt-in `1`). |
+| `DS41_PREFIX_PARK` | `0` | Prefix KV parking across requests (opt-in `1`). |
+
+### Decode Kernel & Pipeline Defaults
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_P41B_DENSE` | `2` (`Wide`) | Dense GEMV load mode: `2` = LDG.256 (default), `1` = hinted `cp.async`, `0` = legacy P12 control. |
+| `DS41_DSPARK_HEAD_PACKED5` | `1` | Packed5 DSpark LM head. Set `0` to fall back to INT8/BF16 head. |
+| `DS41_INLINE_W2_SCALES` | `1` | Inline UE8M0 W2 scale descriptors in decode LPT MoE. Set `0` for legacy offset table. |
+| `DS41_C1_W1W3` | `1` | C1 small-M MoE W1/W3 specialization (`M <= 8`). Set `0` to disable. |
+| `DS41_C1_W2` | `1` | C1 small-M MoE W2 specialization (`M <= 8`). Set `0` to disable. |
+| `DS41_C1_GPU_PIPELINE` | `1` | C1 GPU-resident draft/verify pipeline. Set `0` for host-orchestrated path. |
+| `DS41_ROUTER_SHARED_LDG256` | `1` | Fused router + shared expert LDG.256 kernel (`M <= 8`). Set `0` to disable. |
+| `DS41_LONGCTX_CERT_PRUNE` | `1` | Certified `0-ULP` long-context CSA2 candidate pruning. Set `0` to disable. |
+| `DS41_ENGRAM_PRIO_L1` | `2` | L1→L14 Engram NVMe pipeline serialization (`0` = parallel, `1` = submit-pipelined, `2` = strict serialize). |
+| `DS41_ENGRAM_DRAFT_PREFETCH_FORKS` | `1` | Prefetch Engram L1 rows for chosen fork branches during draft rollout. Set `0` to disable. |
+| `DS41_C1_P43D` | `1` | Queued C1 L1 Engram publication path. Set `0` to disable. |
+
+### Speculative Tree, Verification & Multi-User Budgeting Defaults
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_SPEC_VERIFY_MODE` | `gumbel` | Verification policy: `gumbel` (Shared-Gumbel, default), `token`, `block`, or `c1_block`. |
+| `DS41_PB_CERT_BV` | `0` | Progressive-bitplane certified BlockVerify LM head (default OFF; Shared-Gumbel uses `gsample_top8` + `bayes_top16`). |
+| `DS41_GSAMPLE_TOP8` | `1` | Shared-Gumbel Top-16+LSE candidate path. Set `0` to disable. |
+| `DS41_BAYES_TOP16` | `1` | `< 4 KB` Bayes-optimal Exact-Gumbel Top-16 scorer. Set `0` for analytical fallback. |
+| `DS41_HYBRID_TOPRACE` | `0` | Hybrid TopClean∪TopRace wire candidates (opt-in `1`). |
+| `DS41_C1_ROUTING_TREE` | `1` | Expert-routing-aware C1 tree planner. Set `0` to disable. |
+| `DS41_C1_TREE_MAX_FORKS` | `4` | Max simultaneous C1 dynamic renewal tree fork branches (`0..4`). |
+| `DS41_C1_ROUTING_HURDLE_TPS` | `90` | C1 routing tree throughput hurdle in tok/s (or `auto`). |
+| `DS41_YTREE_FORK_CONT` | `1` | Multi-token Y-Tree fork continuation (`L_fork = 1..3`). Set `0` for `L_fork = 1`. |
+| `DS41_DSPARK_INGRAPH_YCONT` | `1` | In-graph Markov continuation for Y-Tree branch 0. Set `0` to disable. |
+| `DS41_C64_K0_MIN_SLOTS` | `48` | High-concurrency slot threshold where drafting switches to `K=0` (`0` disables crossover). |
+| `DS41_B18_BUDGET_C4` | `20` | PB-B18 verify row budget anchor at concurrency 4. |
+| `DS41_B18_BUDGET_C8` | `24` | PB-B18 verify row budget anchor at concurrency 8. |
+| `DS41_B18_CUTOFF_C4` | `0.55` | MoE-TETRIS survival cutoff anchor at concurrency 4. |
+| `DS41_B18_CUTOFF_C8` | `0.60` | MoE-TETRIS survival cutoff anchor at concurrency 8. |
+| `DS41_B18_CUTOFF_C16` | `0.62` | MoE-TETRIS survival cutoff anchor at concurrency 16. |
+| `DS41_MOE_TETRIS_BASE_MS` | `13.5` | MoE-TETRIS fixed step latency floor in milliseconds. |
+
+### Prefill & CED Defaults
+
+| Variable | Built-in Default | Override / Notes |
+| :--- | :--- | :--- |
+| `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` if `MemAvailable` is tight). |
+| `DS41_PREFILL_HYBRID_16K_W1W3` | `1` | Mode-4 hybrid unified-W1W3 + split-W2 prefill schedule for `M >= 8193`. Set `0` to disable. |
+| `DS41_CED_P42D_FUSE_SHARED` | `1` | Fused shared-expert reduction in tiled Direct-MR CED W2. Set `0` to disable. |
+| `DS41_CED_W2_P24B_MIN_M` | `320` | Minimum CED token count for Direct-MR tiled W2 (`320..INT_MAX`). |
+| `DS41_PP_M1_P24B` | `1` | Direct-MR tiled W2 on Mode-1 ping-pong prefill (`M <= 4608`). Set `0` to disable. |
+| `DS41_PP_W1W3_P43A` | `1` | Persistent M-tiled W1/W3 prefill schedule (`M in {4096, 8192, 16384}`). Set `0` to disable. |
+| `DS41_PP_FUSE_P43B` | `1` | Fused ping-pong prefill epilogue path. Set `0` to disable. |
+| `DS41_W2_P24A_WEIGHT_REUSE` | `1` | Sibling L2 weight reuse in prefill W2. Set `0` to disable. |
+
+---
+
+## 3. Profiling & Experimental Knobs (Default OFF)
+
+Keep these unset (`0`) in production; enable selectively during profiling or research runs:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `DS41_PROFILE_STEP` | `0` | Per-step latency breakdown logging (allocates GPU timestamp buffers when `1`). |
+| `DS41_PROFILE_OPS` | `0` | Detailed per-operator timing telemetry. |
+| `DS41_PROFILE_SKEW` | `0` | Per-hop RoCE rank-skew sampling. |
+| `DS41_DSPARK_GUMBEL_1AG` | `0` | Experimental single-AllGather C1 Shared-Gumbel rollout (set identically on all 4 ranks). |
+| `DS41_GATE_SEP` | `0` | Separate router gate stream (empirically slower on GB10; kept for A/B only). |
+| `DS41_CERT_HI4_LOW_M` | `0` | Decoupled low-M 4-bit certified head plane (empirically slower than INT8 at `M >= 4`). |
+| `DS41_CED_P42D_PERSIST_M32` | `0` | Persistent M32 CED W2 mode (empirically slower on GB10 cold prefill). |
+| `DS41_ENGRAM_DRAFT_PREFETCH_L14` | unset (auto) | Auto enables L14 draft prefetch for `C1` and disables for `C > 1`; leave unset unless testing. |

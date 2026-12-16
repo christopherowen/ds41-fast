@@ -10,7 +10,7 @@ using ds41::sharded::dense_vector_col;
 
 void test_dispatch() {
     constexpr auto base = DenseLoad::P12, wide = DenseLoad::Wide, async = DenseLoad::Async;
-    static_assert(parse_dense_load(nullptr) == base && parse_dense_load("") == base);
+    static_assert(parse_dense_load(nullptr) == wide && parse_dense_load("") == wide);
     static_assert(parse_dense_load("0") == base && parse_dense_load("1") == async);
     static_assert(parse_dense_load("2") == wide && parse_dense_load("21") == base);
     static_assert(parse_dense_load("-1") == base && parse_dense_load("3") == base);

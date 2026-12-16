@@ -15,7 +15,7 @@ namespace ds41::p37d {
 
 inline bool env_dspark_head_packed5() noexcept {
     const char* v = std::getenv("DS41_DSPARK_HEAD_PACKED5");
-    return v && v[0] == '1' && v[1] == '\0';
+    return !v || !*v || (v[0] == '1' && v[1] == '\0');
 }
 
 inline bool env_dspark_head_packed7() noexcept {

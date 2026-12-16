@@ -30,12 +30,14 @@ void test_routing_settings() {
     unsetenv(key);
     unsetenv("DS41_C1_TREE_GLOBAL_TPS");
     unsetenv("DS41_C1_TREE_MAX_FORKS");
-    CHECK(env_hurdle({}).emit_q24 == Rate::from(120.f, 1000000).emit_q24);
+    CHECK(env_hurdle({}).emit_q24 == Rate::from(90.f, 1000000).emit_q24);
     CHECK(env_hurdle(global).emit_q24 == global.emit_q24);
-    CHECK(gumbel_top8::env_c1_tree_max_forks() == 2);
+    CHECK(gumbel_top8::env_c1_tree_max_forks() == 4);
     Planner t;
     double p[]{.7}, q[]{.115};
     t.prepare(1, p, q, nullptr, {});
+    CHECK(t.plan().F == 1);
+    t.hurdle = Rate::from(120.f, 1000000);
     CHECK(t.plan().F == 0);
     setenv(key, "100.5", 1);
     t.hurdle = env_hurdle(global);
@@ -46,7 +48,7 @@ void test_routing_settings() {
     }
     for (const char* value : {"", "nan", "90oops"}) {
         setenv(key, value, 1);
-        CHECK(env_hurdle({}).emit_q24 == Rate::from(120.f, 1000000).emit_q24);
+        CHECK(env_hurdle({}).emit_q24 == Rate::from(90.f, 1000000).emit_q24);
     }
     unsetenv(key);
 

@@ -15,10 +15,13 @@ void policy() {
     for (const char* name : {"DS41_CED_P42D", "DS41_CED_P42D_FUSE_SHARED",
                              "DS41_CED_P42D_PERSIST_M32", "DS41_CED_W2_P24B_MIN_M",
                              "DS41_CED_W2_P24B_MAX_M"}) unsetenv(name);
-    assert(!env_p42d_fuse_shared() && !env_p42d_persist_m32());
-    assert(env_ced_w2_p24b_min_m() == 577 && env_ced_w2_p24b_max_m() == 2560);
+    assert(env_p42d_fuse_shared() && !env_p42d_persist_m32());
+    assert(env_ced_w2_p24b_min_m() == 320 && env_ced_w2_p24b_max_m() == 2560);
+    setenv("DS41_CED_P42D_FUSE_SHARED", "0", 1);
+    assert(!env_p42d_fuse_shared());
+    unsetenv("DS41_CED_P42D_FUSE_SHARED");
     setenv("DS41_CED_P42D", "1", 1);
-    assert(!env_p42d_fuse_shared() && env_p42d_persist_m32() && env_ced_w2_p24b_min_m() == 320);
+    assert(env_p42d_fuse_shared() && env_p42d_persist_m32() && env_ced_w2_p24b_min_m() == 320);
     setenv("DS41_CED_P42D_PERSIST_M32", "0", 1);
     setenv("DS41_CED_P42D_FUSE_SHARED", "1", 1);
     assert(!env_p42d_persist_m32() && env_p42d_fuse_shared());
@@ -65,6 +68,8 @@ void policy() {
 
 void mode1() {
     unsetenv("DS41_PP_M1_P24B");
+    assert(env_m1_p24b());
+    setenv("DS41_PP_M1_P24B", "0", 1);
     assert(!env_m1_p24b());
     setenv("DS41_PP_M1_P24B", "1", 1);
     assert(env_m1_p24b());

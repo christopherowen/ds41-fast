@@ -76,7 +76,7 @@ static_assert(sizeof(P24dWorkItem) == 8, "P24dWorkItem must remain 8 bytes to re
 inline bool env_w1w3_p43a() noexcept {
     static const bool on = [] {
         const char* v = std::getenv("DS41_PP_W1W3_P43A");
-        return v && std::strcmp(v, "1") == 0;
+        return !v || !*v || std::atoi(v) != 0;
     }();
     return on;
 }
