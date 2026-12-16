@@ -106,13 +106,16 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     __nv_bfloat16* d_h4_q    = d_h4 + static_cast<size_t>(delta_q) * kHcMult * H;
     float*         d_pm_q    = d_pre_mix + static_cast<size_t>(delta_q) * kHcMult;
 
-    // 0a. Opt-in Weightless GLP v3 (`hc_fold_pre_engram`, pre-Engram 4-stream mean-broadcast fold site)
-    if (glp_hc_fold_layer_active(layer_id) && !glp_pre_applied) {
+    // 0a. Opt-in Weightless GLP v3 (`hc_fold_pre_engram`, pre-Engram 4-stream mean-broadcast fold site).
+    // Per GLP spec v3, `direction[N]` steers the fold consuming layer N's FFN write.
+    // On entry to `layer_id`, `d_h4` holds the folded post-FFN state of `prev_layer = layer_id - 1`.
+    const int glp_prev_layer = layer_id - 1;
+    if (glp_prev_layer >= 0 && glp_hc_fold_layer_active(glp_prev_layer) && !glp_pre_applied) {
         attn_carry.reset();
         if (M_mhc > 0) {
             if (!check_cuda(
                     ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
-                        h4_a_sp, glp_layer_dir(layer_id), M_mhc, H, glp_alpha_, stream_),
+                        h4_a_sp, glp_layer_dir(glp_prev_layer), M_mhc, H, glp_alpha_, stream_),
                     "glp_hc_fold_pre_engram", err_out)) {
                 return false;
             }

@@ -89,7 +89,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         }
         const bool glp_breaks_fusion =
             glp_post_layer_active(L) ||
-            (L + 1 < seg_end && glp_hc_fold_layer_active(L + 1));
+            (L + 1 < seg_end && glp_hc_fold_layer_active(L));
         const LayerWeights* next_lw =
             (!glp_breaks_fusion && L + 1 < seg_end && weights_->has_layer(L + 1) && !is_engram_layer(L + 1))
                 ? &weights_->layer(L + 1)
@@ -1369,7 +1369,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 pp_layers_ok = false;
             }
         }
-        if (ced_active && pp_end_layer == 20 && glp_hc_fold_layer_active(20)) {
+        if (ced_active && pp_end_layer == 20 && glp_hc_fold_layer_active(19)) {
             pp_layers_ok = false;
         }
         if (pp_layers_ok) {
@@ -2312,7 +2312,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             const int cur_M = M - ced_view.cur_off;
             const int32_t* cur_slots = slot_ids + ced_view.cur_off;
             const int32_t* cur_pos   = positions + ced_view.cur_off;
-            if (glp_hc_fold_layer_active(20)) {
+            if (glp_hc_fold_layer_active(19)) {
                 attn_carry.reset();
                 if (sp_active) {
                     const int m_sp_stride = (cur_M + 3) / 4;
@@ -2321,7 +2321,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     if (m_sp_valid > 0) {
                         if (!check_cuda(
                                 ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
-                                    d_h4_a_ + ro * kHcMult * kHiddenSize, glp_layer_dir(20),
+                                    d_h4_a_ + ro * kHcMult * kHiddenSize, glp_layer_dir(19),
                                     m_sp_valid, kHiddenSize, glp_alpha_, stream_),
                                 "glp_hc_fold_l20_kv_sp", err_out)) {
                             return false;
@@ -2330,7 +2330,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                 } else if (cur_M > 0) {
                     if (!check_cuda(
                             ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16(
-                                d_h4_a_, glp_layer_dir(20), cur_M, kHiddenSize, glp_alpha_, stream_),
+                                d_h4_a_, glp_layer_dir(19), cur_M, kHiddenSize, glp_alpha_, stream_),
                             "glp_hc_fold_l20_kv", err_out)) {
                         return false;
                     }
@@ -2565,7 +2565,7 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         bool suppress_next_fusion =
             glp_post_layer_active(L) ||
-            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L + 1));
+            (L + 1 < cfg_.end_layer && glp_hc_fold_layer_active(L));
         if (ced_active && ced_exact_trim) {
             if (cur_M_q == 0) {
                 suppress_next_fusion = true;
