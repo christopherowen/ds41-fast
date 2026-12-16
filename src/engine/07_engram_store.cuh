@@ -508,6 +508,8 @@ public:
         h = fnv1a_update(h, &fuse_elig, sizeof(fuse_elig));
         h = fnv1a_update(h, &sparse_a2a, sizeof(sparse_a2a));
         h = fnv1a_update(h, &async_roce, sizeof(async_roce));
+        const uint8_t async_prefill = sparse_a2a && async_roce_prefill_enabled_;
+        h = fnv1a_update(h, &async_prefill, sizeof(async_prefill));
         h = fnv1a_update(h, &dec_compact, sizeof(dec_compact));
         h = fnv1a_update(h, &compact_max_m, sizeof(compact_max_m));
         if (c1_p43d_) {
@@ -533,7 +535,8 @@ public:
     // Same geometry as the runtime's Mode 4 candidate. The runtime checks
     // resident scratch and agrees across ranks before it starts Engram RoCE.
     static int prefetch_split(int tokens, bool block_pp = false) {
-        if (block_pp) return 0;
+        const char* a2a = std::getenv("DS41_SP_WO_A2A");
+        if (block_pp || tokens < parse_sp_min_m() || (a2a && *a2a && std::atoi(a2a) == 0)) return 0;
         auto cfg = ds41::pingpong::PingPongConfig::from_env();
         cfg.total_tokens = tokens;
         const auto plan = ds41::pingpong::select_pingpong_mode(cfg);
@@ -768,9 +771,10 @@ public:
     // `step_pf_cache_` & `step_pf_cache_l14_` hot for the immediately following `start_prefetch_for_batch()`!
     void finish_draft_prefetch() noexcept {
         if (!pf_thread_started_) return;
-        draft_pf_stop_.store(true, std::memory_order_release);
-        std::unique_lock<std::mutex> lk(pf_mu_);
-        pf_cv_.wait(lk, [&]() { return !pf_layer_active_[0] && !pf_layer_active_[1]; });
+        // A lookahead batch can occupy the same workers. If its layout
+        // changes before RoCE is armed, disarm it before waiting for idle.
+        signal_stop_draft_prefetch();
+        wait_prefetch_idle();
     }
 
     struct DraftPrefetchScopeGuard {
@@ -843,9 +847,7 @@ public:
             }
         }
         if (!zero_wait_draft_handoff) {
-            // Stop any active incremental draft-prefetch polling while preserving `step_pf_cache_`!
             finish_draft_prefetch();
-            wait_prefetch_idle();
         }
 
         batch_slots_.assign(slot_ids, slot_ids + M);
