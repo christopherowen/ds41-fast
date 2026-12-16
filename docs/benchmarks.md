@@ -60,7 +60,7 @@ shares packed pages across matching physical page IDs. Set it to `0` for a
 one-query baseline. Earlier same-slot launches already shared reads. The
 incremental opportunity is in forks with a common physical prefix.
 
-`DS41_LONGCTX_CERT_PRUNE=1` (default `0`) seeds each row with 2,048 exact
+`DS41_LONGCTX_CERT_PRUNE=1` (default `1`) seeds each row with 2,048 exact
 scores per rank. Each remaining full page costs 256 scale bytes to screen.
 Skipping the 4,096 value bytes requires a strict certificate for every row
 using that page. Partial pages and nonpositive thresholds fall back to scoring.

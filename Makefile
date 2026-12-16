@@ -428,7 +428,9 @@ $(BUILD)/test_p42b_f4_ytree_host: tests/test_p42b_f4_ytree_host.cpp $(P41C_HEADE
 $(BUILD)/test_v07_vision_host: tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_vision_inject.hpp include/ds41_vmm_loader.hpp include/ds41_pack.h include/ds41_engram_prewarm.hpp include/ds41_engram_dedup.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_v07_vision_host.cpp vision/ds41_vision_loader.cpp src/pack_vmm_loader.cpp -lpthread -o $@
 
-$(BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_moe_tetris.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp | $(BUILD)
+PARITY_HEADERS := include/ds41_block_verify.hpp include/ds41_c1_decode.hpp include/ds41_c1_gpu_pipeline.cuh include/ds41_c1_routing_tree.hpp include/ds41_ced_w2_tiled.cuh include/ds41_decode_fused.cuh include/ds41_decode_moe_lpt.cuh include/ds41_dspark_packed_head.hpp include/ds41_engram_draft_prefetch.hpp include/ds41_engram_hot_cache.hpp include/ds41_gumbel_top8_switch.hpp include/ds41_kv_layout.hpp include/ds41_moe_tetris.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_w2_cdfp16_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_router_l2_prefetch.hpp include/ds41_spec.hpp include/ds41_ytree_cont.hpp
+
+$(BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp $(PARITY_HEADERS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 test-host: $(BUILD)/test_default_flags_parity_host
@@ -587,7 +589,7 @@ test-front: $(BUILD)/libds41_mock.$(SHLIB_EXT)
 test-all: test-host test-pack test-sim test-front
 
 ASAN_BUILD := $(BUILD)/asan
-ASAN_FLAGS := -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude
+ASAN_FLAGS := -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude
 
 $(ASAN_BUILD):
 	mkdir -p $(ASAN_BUILD)
@@ -613,7 +615,7 @@ $(ASAN_BUILD)/test_spec_fork_exact: tests/test_spec_fork_exact.cpp include/ds41_
 $(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include/ds41_startup_agree.hpp include/ds41_ced_w2_tiled.cuh | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_startup_agree_host.cpp -o $@
 
-$(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h $(PARITY_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_default_flags_parity_host.cpp -o $@
 
 $(ASAN_BUILD)/test_core: tests/test_core.cpp src/cpu_ref_layer.cpp include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(ASAN_BUILD)
@@ -639,10 +641,10 @@ test-asan: $(ASAN_BINS)
 NVCC ?= /usr/local/cuda/bin/nvcc
 NVCC_FLAGS := -std=c++17 -O3 -gencode arch=compute_121a,code=sm_121a -I. -Iinclude
 
-$(BUILD)/test_p33b_b2_adapter_gpu: tests/test_p33b_b2_adapter_gpu.cu include/ds41_dspark_b2_adapter.hpp include/ds41_dspark_fast_body.cuh | $(BUILD)
+$(BUILD)/test_p33b_b2_adapter_gpu: tests/test_p33b_b2_adapter_gpu.cu include/ds41_dspark_b2_adapter.hpp include/ds41_dspark_fast_body.cuh include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
-$(BUILD)/test_p37b_prefill_17k_gpu: tests/test_p37b_prefill_17k_gpu.cu tests/prefill_gpu_fixture.cuh tests/w2_gpu_fixture.cuh $(P37B_HEADERS) include/ds41_prefill_w2_direct_mr.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_cdfp16_cuda.cuh | $(BUILD)
+$(BUILD)/test_p37b_prefill_17k_gpu: tests/test_p37b_prefill_17k_gpu.cu tests/prefill_gpu_fixture.cuh tests/w2_gpu_fixture.cuh $(P37B_HEADERS) include/ds41_prefill_w2_direct_mr.cuh include/ds41_prefill_w2_l2reuse.cuh include/ds41_prefill_w2_cdfp16_cuda.cuh include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -lcuda -o $@
 
 .PHONY: test-p37b-gpu
@@ -718,7 +720,7 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: test-p33d-gpu
-$(BUILD)/test_p33d_longctx_gpu: tests/test_p33d_longctx_gpu.cu include/ds41_csa2_longctx.cuh include/ds41_longctx_decode.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_p33d_longctx_gpu: tests/test_p33d_longctx_gpu.cu include/ds41_csa2_longctx.cuh include/ds41_longctx_decode.hpp include/ds41_cuda_primitives.cuh include/ds41_config.h | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $< -o $@
 
 test-p33d-gpu: $(BUILD)/test_p33d_longctx_gpu
@@ -767,7 +769,7 @@ test-p41e-gpu: $(BUILD)/test_p41e_dspark_lmhead_gpu
 	./$(BUILD)/test_p41e_dspark_lmhead_gpu
 
 .PHONY: test-p37d-gpu
-$(BUILD)/test_p37d_dense_dspark_gpu: tests/test_p37d_dense_dspark_gpu.cu include/ds41_dspark_packed_head.hpp include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8_cuda.cuh include/ds41_z2b_mxfp8.hpp include/ds41_dspark_int8_head.cuh include/ds41_dspark_fast_body.cuh include/ds41_decode_fused.cuh | $(BUILD)
+$(BUILD)/test_p37d_dense_dspark_gpu: tests/test_p37d_dense_dspark_gpu.cu include/ds41_dspark_packed_head.hpp include/ds41_z2b_mxfp8.cuh include/ds41_z2b_mxfp8_cuda.cuh include/ds41_z2b_mxfp8.hpp include/ds41_dspark_int8_head.cuh include/ds41_dspark_fast_body.cuh include/ds41_decode_fused.cuh include/ds41_cuda_primitives.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xcompiler=-pthread $< -o $@
 
 test-p37d-gpu: $(BUILD)/test_p37d_dense_dspark_gpu

@@ -1964,8 +1964,8 @@ inline bool engram_direct_dst_enabled_from_env() noexcept {
 
 // Pass 18B: L1 -> L14 NVMe pipeline release mode (`DS41_ENGRAM_PRIO_L1`):
 //   0 = immediate parallel (L1 and L14 race from t=0)
-//   1 = submit-pipelined (default: L1 submits its NVMe SQEs first, then L14 immediately overlaps!)
-//   2 = strict serialize (legacy: L14 waits until L1 finishes NVMe + scatter + pack + dequant)
+//   1 = submit-pipelined (L1 submits its NVMe SQEs first, then L14 immediately overlaps)
+//   2 = strict serialize (default: L14 waits until L1 finishes NVMe + scatter + pack + dequant)
 inline int engram_prio_l1_mode_from_env() noexcept {
     const char* env = std::getenv("DS41_ENGRAM_PRIO_L1");
     if (!env || env[0] == '\0') return 2;

@@ -1,6 +1,10 @@
-// Verifies exact effective-flag parity between the built-in C++ production
-// defaults (when DS41_* env vars are unset) and the legacy 48-flag
-// scripts/cluster.conf.example release recipe, plus overrideability.
+// Verifies exact effective-flag parity between the header-exposed C++
+// production defaults (when DS41_* env vars are unset) and the legacy 48-flag
+// scripts/cluster.conf.example release recipe, plus strict override handling.
+// (Runtime-TU-only flags such as DS41_BATCH_INVARIANT_EXACT, DS41_CDFP16_RS,
+// DS41_PP_FUSE_P43B, DS41_LONGCTX_CERT_PRUNE, DS41_PB_CERT_BV,
+// DS41_PREFILL_CHUNK, and DS41_PROFILE_* are compiled in src/runtime/ and
+// src/engine/.)
 
 #include "ds41_block_verify.hpp"
 #include "ds41_c1_decode.hpp"
@@ -144,7 +148,15 @@ int main() {
     assert(ds41::pingpong::PingPongConfig::from_env().hybrid_16k_w1w3 == false);
     assert(ds41::c1::default_on("0") == false);
     assert(ds41::engram_dpf::draft_forks_enabled("0") == false);
+    // Strict boolean parsing for DS41_PP_W1W3_P43A: unset/empty/"1" -> true, malformed -> false.
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a(nullptr) == true);
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("") == true);
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1") == true);
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("0") == false);
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("2") == false);
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("-1") == false);
+    assert(ds41::prefill_w1w3_p24d::parse_w1w3_p43a("1junk") == false);
 
-    std::printf("PASS: test_default_flags_parity_host (built-in defaults == legacy 48-flag cluster.conf.example + overrides verified)\n");
+    std::printf("PASS: test_default_flags_parity_host (header-exposed built-in defaults == legacy release profile + overrides verified)\n");
     return 0;
 }

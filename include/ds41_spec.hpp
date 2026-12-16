@@ -3788,7 +3788,7 @@ struct GlobalScoredPrefixBudget {
         const int b8  = parse_env_budget_override("DS41_B18_BUDGET_C8",  24, 8);
         const int b16 = parse_env_budget_override("DS41_B18_BUDGET_C16", 64, 16);
         if (active_slots < 16) {
-            return std::max(active_slots, b8 + ((active_slots - 8) * (b16 - b8) + 4) / 8); // C=9..15 -> 36..60
+            return std::max(active_slots, b8 + ((active_slots - 8) * (b16 - b8) + 4) / 8); // C=9..15 -> 29..59
         }
         const int tail_slope = std::max(1, (b16 - b8 + 4) / 8);
         return std::min(kVerifyRows, std::max(active_slots, b16 + tail_slope * (active_slots - 16)));

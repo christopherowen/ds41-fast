@@ -70,10 +70,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Clang
+      - name: Install Clang and sanitizer runtimes
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang
+          CLANG_MAJ="$(clang++ -dumpversion | cut -d. -f1)"
+          sudo apt-get install -y --no-install-recommends "libclang-rt-${CLANG_MAJ}-dev"
 
       - name: Run ASan+UBSan on key C++ host suites
         env:
