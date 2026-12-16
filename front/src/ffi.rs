@@ -15,6 +15,7 @@ pub const DS41_GLP_HOOK_HC_FOLD_PRE_ENGRAM: u8 = 2;
 pub const DS41_OK: i32 = 0;
 pub const DS41_ERR_INVALID_ARG: i32 = -1;
 pub const DS41_ERR_ADMISSION: i32 = -3;
+pub const DS41_ERR_NOT_FOUND: i32 = -4;
 pub const DS41_ERR_OOM_FLOOR: i32 = -5;
 pub const DS41_ERR_INTERNAL: i32 = -6;
 

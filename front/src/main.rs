@@ -18,14 +18,79 @@ use std::time::{Duration, Instant};
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1000);
 static NEXT_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 const DEFAULT_MAX_TOKENS: i32 = 8192;
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQ_BYTES: usize = 32 * 1024 * 1024;
 const EOS_TOKEN_ID: i32 = 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 // Allow a normal 256-step burst without coupling engine progress to HTTP scheduling.
 const MAX_PENDING_BATCHES: usize = 256;
+
+#[cfg(unix)]
+mod posix_shutdown {
+    use super::SHUTDOWN_REQUESTED;
+    use std::os::unix::io::RawFd;
+    use std::sync::atomic::Ordering;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const POLLIN: i16 = 0x0001;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    #[cfg(target_os = "macos")]
+    type NfdsT = u32;
+    #[cfg(not(target_os = "macos"))]
+    type NfdsT = usize;
+
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: i32) -> i32;
+    }
+
+    const SIG_DFL: usize = 0;
+
+    extern "C" fn handle_shutdown_signal(sig: i32) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        // Restore default disposition so a second SIGINT/SIGTERM terminates immediately.
+        unsafe {
+            signal(sig, SIG_DFL);
+        }
+    }
+
+    pub fn install_signal_handlers() {
+        let handler = handle_shutdown_signal as *const () as usize;
+        unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+        }
+    }
+
+    /// Wait up to `timeout_ms` for `fd` to become readable. Returns true if readable or errored
+    /// (caller should call `accept`), false on timeout or EINTR.
+    pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> bool {
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { poll(&mut pfd as *mut PollFd, 1 as NfdsT, timeout_ms) };
+        rc > 0
+    }
+}
+
+#[cfg(not(unix))]
+mod posix_shutdown {
+    pub fn install_signal_handlers() {}
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct CliConfig {
@@ -1178,6 +1243,64 @@ fn parse_chat_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqPara
     })
 }
 
+fn parse_openai_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String> {
+    let invalid = |msg: &str| {
+        sampling_error("stop", msg, "invalid_request_error")
+    };
+    match root.get("stop") {
+        None | Some(JsonVal::Null) => Ok(Vec::new()),
+        Some(JsonVal::Str(s)) => {
+            if s.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![s.clone()])
+            }
+        }
+        Some(JsonVal::Arr(arr)) => {
+            if arr.len() > 16 {
+                return Err(invalid("Expected at most 16 stop sequences"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    JsonVal::Str(s) => {
+                        if !s.is_empty() {
+                            out.push(s.clone());
+                        }
+                    }
+                    _ => return Err(invalid("Expected every stop sequence to be a string")),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(invalid("Expected a string or array of strings")),
+    }
+}
+
+fn parse_anthropic_stop_sequences(root: &JsonVal) -> Result<Vec<String>, String> {
+    match root.get("stop_sequences") {
+        None | Some(JsonVal::Null) => Ok(Vec::new()),
+        Some(JsonVal::Arr(arr)) => {
+            if arr.len() > 64 {
+                return Err(anthropic_invalid_error("stop_sequences: expected at most 64 entries"));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    JsonVal::Str(s) => {
+                        if !s.is_empty() {
+                            out.push(s.clone());
+                        }
+                    }
+                    _ => return Err(anthropic_invalid_error("stop_sequences: expected an array of strings")),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(anthropic_invalid_error("stop_sequences: expected an array of strings")),
+    }
+}
+
 fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41ReqParams, String> {
     let number = |key: &str, default: f64| match root.get(key) {
         None | Some(JsonVal::Null) => Ok(default),
@@ -1194,16 +1317,17 @@ fn parse_anthropic_req_params(root: &JsonVal, req_id: u64) -> Result<ffi::Ds41Re
             .ok_or_else(|| anthropic_invalid_error(&format!("{key}: expected an integer in [{min}, {max}]")))
     };
     let max_tokens = match root.get("max_tokens") {
-        None | Some(JsonVal::Null) => 16,
+        None | Some(JsonVal::Null) => DEFAULT_MAX_TOKENS,
         Some(JsonVal::Num(n)) => match n.parse::<i64>().ok() {
             Some(v) if v >= 1 => v.min(32768) as i32,
             _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
         },
         _ => return Err(anthropic_invalid_error("max_tokens: expected an integer >= 1")),
     };
-    let temperature = number("temperature", 0.0)?;
     let top_p = number("top_p", 1.0)?;
     let top_k = integer("top_k", 0, -1, i32::MAX)?;
+    let default_temp = if top_p < 1.0 || top_k > 0 { 0.0 } else { 1.0 };
+    let temperature = number("temperature", default_temp)?;
     if temperature < 0.0 || !(temperature as f32).is_finite()
         || (temperature > 0.0 && temperature as f32 == 0.0)
     {
@@ -1545,6 +1669,7 @@ struct EngineDriver {
     profile: bool,
     inbox: Arc<DriverQueue>,
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1563,15 +1688,27 @@ impl EngineDriver {
         let initial_metrics = engine.metrics();
         let inbox = Arc::new(DriverQueue::default());
         let cached_metrics = Arc::new(Mutex::new(initial_metrics));
+        let metrics_requested = Arc::new(AtomicBool::new(false));
         let queued_submits = Arc::new(AtomicU64::new(0));
         let faulted = Arc::new(AtomicBool::new(false));
         let inbox_bg = Arc::clone(&inbox);
         let metrics_bg = Arc::clone(&cached_metrics);
+        let metrics_req_bg = Arc::clone(&metrics_requested);
         let queued_bg = Arc::clone(&queued_submits);
         let faulted_bg = Arc::clone(&faulted);
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
-            .spawn(move || driver_loop(engine, inbox_bg, metrics_bg, queued_bg, faulted_bg, coalesce_us))
+            .spawn(move || {
+                driver_loop(
+                    engine,
+                    inbox_bg,
+                    metrics_bg,
+                    metrics_req_bg,
+                    queued_bg,
+                    faulted_bg,
+                    coalesce_us,
+                )
+            })
             .expect("spawn ds41-engine-driver thread");
         Self {
             max_model_len,
@@ -1579,6 +1716,7 @@ impl EngineDriver {
             profile: env_u32("DS41_PROFILE_STEP", 0) != 0,
             inbox,
             cached_metrics,
+            metrics_requested,
             queued_submits,
             faulted,
             worker: Mutex::new(Some(handle)),
@@ -1639,6 +1777,7 @@ impl EngineDriver {
     }
 
     fn metrics(&self) -> ffi::Ds41Metrics {
+        self.metrics_requested.store(true, Ordering::Release);
         *self
             .cached_metrics
             .lock()
@@ -1648,10 +1787,8 @@ impl EngineDriver {
     fn queue_depth(&self) -> u64 {
         self.queued_submits.load(Ordering::Relaxed)
     }
-}
 
-impl Drop for EngineDriver {
-    fn drop(&mut self) {
+    fn shutdown(&self) {
         {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -1664,6 +1801,12 @@ impl Drop for EngineDriver {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+impl Drop for EngineDriver {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -1699,6 +1842,7 @@ fn driver_loop(
     engine: Arc<ffi::LoadedEngine>,
     queue: Arc<DriverQueue>,
     cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
     faulted: Arc<AtomicBool>,
     coalesce_us: u64,
@@ -1710,6 +1854,7 @@ fn driver_loop(
     let mut faulted_rc: Option<i32> = None;
     let burst_cap_us = default_driver_burst_cap_us();
     let mut trace: Option<C1Trace> = None;
+    let mut last_metrics_refresh = Instant::now();
 
     loop {
         let was_idle = active_senders.is_empty() && draining_cancels.is_empty();
@@ -1755,7 +1900,12 @@ fn driver_loop(
             }
             queue.pending.store(false, Ordering::Release);
             queued_submits.store(0, Ordering::Relaxed);
-            std::mem::take(&mut *guard)
+            // Preserve `guard.shutdown == true` so late callers never enqueue after shutdown starts.
+            DriverInbox {
+                submits: std::mem::take(&mut guard.submits),
+                cancels: std::mem::take(&mut guard.cancels),
+                shutdown: guard.shutdown,
+            }
         };
 
         if pending.shutdown {
@@ -1775,10 +1925,14 @@ fn driver_loop(
         let solo = was_idle && pending.submits.len() == 1 && pending.cancels.is_empty();
 
         // 1. Drain ALL queued cancels first
+        let mut slot_membership_changed = false;
         for req_id in pending.cancels {
-            active_senders.remove(&req_id);
+            if active_senders.remove(&req_id).is_some() {
+                slot_membership_changed = true;
+            }
             if engine.cancel(req_id) == ffi::DS41_OK {
                 draining_cancels.insert(req_id);
+                slot_membership_changed = true;
             }
         }
 
@@ -1811,12 +1965,20 @@ fn driver_loop(
             if rc == ffi::DS41_OK {
                 trace = timing.map(|(queued, start)| C1Trace::new(req_id, queued, start));
                 active_senders.insert(req_id, job.tok_tx);
+                slot_membership_changed = true;
             }
             let _ = job.reply_rc.send(rc);
         }
 
         // 3. Execute ONE lockstep engine.step() if any request or cancel-reap is active
         if active_senders.is_empty() && draining_cancels.is_empty() {
+            if slot_membership_changed || metrics_requested.swap(false, Ordering::AcqRel) {
+                let m = engine.metrics();
+                if let Ok(mut mg) = cached_metrics.lock() {
+                    *mg = m;
+                }
+                last_metrics_refresh = Instant::now();
+            }
             continue;
         }
 
@@ -1826,14 +1988,24 @@ fn driver_loop(
                 if let (Some(t), Some(start)) = (&mut trace, step_start) {
                     t.observe(start, Instant::now(), n);
                 }
-                // Refresh cached_metrics BEFORE dispatching tokens so receivers observe
-                // consistent post-step metrics immediately via channel happens-before.
-                let m = engine.metrics();
-                if let Ok(mut mg) = cached_metrics.lock() {
-                    *mg = m;
-                }
-                if m.active_slots == 0 {
-                    draining_cancels.clear();
+                let any_finished = n > 0 && out_buf[..n].iter().any(|t| t.is_finished != 0);
+                // Refresh cached_metrics only on slot-count transitions, active cancel drains,
+                // explicit /metrics requests, or periodic cadence — avoiding a per-step FFI mutex
+                // lock on steady-state decode steps.
+                let need_metrics = slot_membership_changed
+                    || any_finished
+                    || !draining_cancels.is_empty()
+                    || metrics_requested.swap(false, Ordering::AcqRel)
+                    || last_metrics_refresh.elapsed() >= METRICS_REFRESH_INTERVAL;
+                if need_metrics {
+                    let m = engine.metrics();
+                    if let Ok(mut mg) = cached_metrics.lock() {
+                        *mg = m;
+                    }
+                    last_metrics_refresh = Instant::now();
+                    if m.active_slots == 0 {
+                        draining_cancels.clear();
+                    }
                 }
 
                 if n == 0 {
@@ -2301,17 +2473,108 @@ fn compute_max_steps(prompt_len: usize, max_tokens: i32) -> usize {
 }
 
 fn run_stream_to_completion_with_limits(
-    mut stream: StepRecv<'_>,
+    stream: StepRecv<'_>,
     max_steps: usize,
     timeout: Duration,
     disconnected: &dyn Fn() -> bool,
 ) -> Result<GenerationResult, GenerationError> {
+    let (res, _) = run_stream_to_completion_with_stops(
+        stream,
+        max_steps,
+        timeout,
+        disconnected,
+        None,
+        false,
+        &[],
+    )?;
+    Ok(res)
+}
+
+fn decode_step_with_stop_filter(
+    toks: &[ffi::Ds41StepToken],
+    tokenizer: &tokenizer1214::BpeTokenizer1214,
+    pending_bytes: &mut Vec<u8>,
+    stop_filter: &mut dsml_parser::PostThinkStopFilter,
+    mut rendered_tokens: Option<&mut Vec<i32>>,
+    step_tok_ids: &mut Vec<i32>,
+    completion_tokens: &mut usize,
+    raw_delta: &mut String,
+    filtered_delta: &mut String,
+) -> (Option<u8>, bool) {
+    filtered_delta.clear();
+    if !stop_filter.is_active() {
+        step_tok_ids.clear();
+        let done_opt = accumulate_step_tokens(toks, step_tok_ids, completion_tokens);
+        if let Some(all_toks) = rendered_tokens.as_deref_mut() {
+            all_toks.extend_from_slice(step_tok_ids);
+        }
+        tokenizer.decode_incremental_step(step_tok_ids, pending_bytes, done_opt.is_some(), filtered_delta);
+        return (done_opt, false);
+    }
+
+    for t in toks {
+        let mut is_fin = None;
+        let mut visible_id: Option<i32> = None;
+        if t.is_finished != 0 {
+            if t.finish_reason != 3 {
+                *completion_tokens += 1;
+                if t.finish_reason != 1 && t.token_id != EOS_TOKEN_ID {
+                    visible_id = Some(t.token_id);
+                }
+            }
+            is_fin = Some(t.finish_reason);
+        } else {
+            *completion_tokens += 1;
+            if t.token_id != EOS_TOKEN_ID {
+                visible_id = Some(t.token_id);
+            }
+        }
+        if let Some(id) = visible_id {
+            if let Some(all_toks) = rendered_tokens.as_deref_mut() {
+                all_toks.push(id);
+            }
+        }
+        raw_delta.clear();
+        match visible_id {
+            Some(id) => tokenizer.decode_incremental_step(&[id], pending_bytes, is_fin.is_some(), raw_delta),
+            None => tokenizer.decode_incremental_step(&[], pending_bytes, is_fin.is_some(), raw_delta),
+        }
+        if stop_filter.push_str(raw_delta, is_fin.is_some(), filtered_delta) {
+            return (is_fin, true);
+        }
+        if is_fin.is_some() {
+            return (is_fin, false);
+        }
+    }
+    (None, false)
+}
+
+fn run_stream_to_completion_with_stops(
+    mut stream: StepRecv<'_>,
+    max_steps: usize,
+    timeout: Duration,
+    disconnected: &dyn Fn() -> bool,
+    tokenizer: Option<&tokenizer1214::BpeTokenizer1214>,
+    thinking_on: bool,
+    stop_sequences: &[String],
+) -> Result<(GenerationResult, Option<String>), GenerationError> {
     let mut wait = GenerationWait::new(timeout, disconnected);
     let mut rendered_tokens: Vec<i32> = Vec::new();
     let mut completion_tokens: usize = 0;
     let mut progress_steps: usize = 0;
     let mut wait_steps: usize = 0;
     let max_wait_steps = max_steps.saturating_mul(8).max(512);
+    let mut stop_state = if !stop_sequences.is_empty() && tokenizer.is_some() {
+        Some((
+            dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences.to_vec()),
+            Vec::<u8>::with_capacity(16),
+            Vec::<i32>::with_capacity(16),
+            String::with_capacity(64),
+            String::with_capacity(64),
+        ))
+    } else {
+        None
+    };
     loop {
         if progress_steps >= max_steps || wait_steps >= max_wait_steps {
             stream.cancel();
@@ -2325,14 +2588,55 @@ fn run_stream_to_completion_with_limits(
         }
         progress_steps += 1;
         wait_steps = 0;
-        if let Some(finish_reason_code) =
+        if let (Some(tok_dec), Some((filter, pending_bytes, step_ids, raw_delta, filtered))) =
+            (tokenizer, stop_state.as_mut())
+        {
+            let (done_opt, stop_hit) = decode_step_with_stop_filter(
+                &toks,
+                tok_dec,
+                pending_bytes,
+                filter,
+                Some(&mut rendered_tokens),
+                step_ids,
+                &mut completion_tokens,
+                raw_delta,
+                filtered,
+            );
+            if stop_hit {
+                let matched = filter.matched().map(str::to_string);
+                if done_opt.is_none() {
+                    stream.cancel();
+                }
+                return Ok((
+                    GenerationResult {
+                        tokens: rendered_tokens,
+                        completion_tokens,
+                        finish_reason_code: 1,
+                    },
+                    matched,
+                ));
+            }
+            if let Some(finish_reason_code) = done_opt {
+                return Ok((
+                    GenerationResult {
+                        tokens: rendered_tokens,
+                        completion_tokens,
+                        finish_reason_code,
+                    },
+                    None,
+                ));
+            }
+        } else if let Some(finish_reason_code) =
             accumulate_step_tokens(&toks, &mut rendered_tokens, &mut completion_tokens)
         {
-            return Ok(GenerationResult {
-                tokens: rendered_tokens,
-                completion_tokens,
-                finish_reason_code,
-            });
+            return Ok((
+                GenerationResult {
+                    tokens: rendered_tokens,
+                    completion_tokens,
+                    finish_reason_code,
+                },
+                None,
+            ));
         }
     }
 }
@@ -2415,7 +2719,7 @@ fn format_openai_tool_calls_json(
     out
 }
 
-fn format_openai_chat_response(
+fn format_openai_chat_response_with_stop(
     req_id: u64,
     created: u64,
     stream: bool,
@@ -2423,8 +2727,13 @@ fn format_openai_chat_response(
     completion_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
+    matched_stop: Option<&str>,
 ) -> String {
-    let finish_reason = if !parsed.tool_calls.is_empty() {
+    let finish_reason = if matched_stop.is_some() {
+        "stop"
+    } else if parsed.truncated_tool_call {
+        "length"
+    } else if !parsed.tool_calls.is_empty() {
         "tool_calls"
     } else if finish_reason_code == 1 {
         "stop"
@@ -2488,6 +2797,29 @@ fn format_openai_chat_response(
     }
 }
 
+#[cfg(test)]
+fn format_openai_chat_response(
+    req_id: u64,
+    created: u64,
+    stream: bool,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    finish_reason_code: u8,
+    parsed: &dsml_parser::ParsedCompletion,
+) -> String {
+    format_openai_chat_response_with_stop(
+        req_id,
+        created,
+        stream,
+        prompt_tokens,
+        completion_tokens,
+        finish_reason_code,
+        parsed,
+        None,
+    )
+}
+
+#[cfg(test)]
 fn format_anthropic_message_response(
     req_id: u64,
     stream: bool,
@@ -2496,14 +2828,55 @@ fn format_anthropic_message_response(
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
 ) -> String {
-    let stop_reason = if !parsed.tool_calls.is_empty() && finish_reason_code != 3 {
-        "tool_use"
+    format_anthropic_message_response_with_stop(
+        req_id,
+        stream,
+        prompt_tokens,
+        completion_tokens,
+        finish_reason_code,
+        parsed,
+        None,
+    )
+}
+
+fn format_anthropic_message_response_with_stop(
+    req_id: u64,
+    stream: bool,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    finish_reason_code: u8,
+    parsed: &dsml_parser::ParsedCompletion,
+    matched_stop: Option<&str>,
+) -> String {
+    let (stop_reason, stop_seq_field) = if let Some(seq) = matched_stop {
+        ("stop_sequence", format!(",\"stop_sequence\":\"{}\"", json_escape(seq)))
+    } else if parsed.truncated_tool_call {
+        ("max_tokens", String::new())
+    } else if !parsed.tool_calls.is_empty() && finish_reason_code != 3 {
+        ("tool_use", String::new())
     } else if finish_reason_code == 1 {
-        "end_turn"
+        ("end_turn", String::new())
     } else {
-        "max_tokens"
+        ("max_tokens", String::new())
     };
     let msg_id = format!("msg_ds41_{req_id}");
+
+    // Preserve ordered non-reasoning content blocks ([text, tool_use, text]) for Anthropic
+    // streaming/non-streaming parity. Fall back when a test constructs ParsedCompletion manually.
+    let fallback_segments: Vec<dsml_parser::ContentSegment>;
+    let ordered_segments: &[dsml_parser::ContentSegment] = if !parsed.segments.is_empty() {
+        &parsed.segments
+    } else {
+        let mut tmp = Vec::new();
+        if !parsed.content.is_empty() {
+            tmp.push(dsml_parser::ContentSegment::Text(parsed.content.clone()));
+        }
+        for idx in 0..parsed.tool_calls.len() {
+            tmp.push(dsml_parser::ContentSegment::ToolUse(idx));
+        }
+        fallback_segments = tmp;
+        &fallback_segments
+    };
 
     if stream {
         let mut sse = String::new();
@@ -2524,37 +2897,52 @@ fn format_anthropic_message_response(
             ));
             block_idx += 1;
         }
-        if !parsed.content.is_empty() || (parsed.tool_calls.is_empty() && parsed.reasoning.is_empty()) {
-            sse.push_str(&format!(
-                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
-            ));
-            sse.push_str(&format!(
-                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
-                json_escape(&parsed.content)
-            ));
-            sse.push_str(&format!(
-                "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{block_idx}}}\n\n"
-            ));
-            block_idx += 1;
+        for seg in ordered_segments {
+            match seg {
+                dsml_parser::ContentSegment::Text(text) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    sse.push_str(&format!(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n"
+                    ));
+                    sse.push_str(&format!(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"text_delta\",\"text\":\"{}\"}}}}\n\n",
+                        json_escape(text)
+                    ));
+                    sse.push_str(&format!(
+                        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{block_idx}}}\n\n"
+                    ));
+                    block_idx += 1;
+                }
+                dsml_parser::ContentSegment::ToolUse(idx) => {
+                    let Some(tc) = parsed.tool_calls.get(*idx) else { continue; };
+                    let tool_id = format!("toolu_{req_id}_{idx}");
+                    let args_json = tool_call_args_json(tc);
+                    sse.push_str(&format!(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{}\",\"input\":{{}}}}}}\n\n",
+                        json_escape(&tc.name)
+                    ));
+                    sse.push_str(&format!(
+                        "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}\n\n",
+                        json_escape(&args_json)
+                    ));
+                    sse.push_str(&format!(
+                        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{block_idx}}}\n\n"
+                    ));
+                    block_idx += 1;
+                }
+            }
         }
-        for (idx, tc) in parsed.tool_calls.iter().enumerate() {
-            let tool_id = format!("toolu_{req_id}_{idx}");
-            let args_json = tool_call_args_json(tc);
-            sse.push_str(&format!(
-                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{block_idx},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{}\",\"input\":{{}}}}}}\n\n",
-                json_escape(&tc.name)
-            ));
-            sse.push_str(&format!(
-                "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{block_idx},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}}}\n\n",
-                json_escape(&args_json)
-            ));
-            sse.push_str(&format!(
-                "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{block_idx}}}\n\n"
-            ));
-            block_idx += 1;
+        if block_idx == 0 {
+            sse.push_str(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\"}}\n\n\
+                 event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            );
         }
         sse.push_str(&format!(
-            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n"
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n"
         ));
         sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         format!(
@@ -2569,23 +2957,34 @@ fn format_anthropic_message_response(
                 json_escape(&parsed.reasoning)
             ));
         }
-        if !parsed.content.is_empty() || (parsed.tool_calls.is_empty() && parsed.reasoning.is_empty()) {
-            content_blocks.push(format!(
-                "{{\"type\":\"text\",\"text\":\"{}\"}}",
-                json_escape(&parsed.content)
-            ));
+        for seg in ordered_segments {
+            match seg {
+                dsml_parser::ContentSegment::Text(text) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    content_blocks.push(format!(
+                        "{{\"type\":\"text\",\"text\":\"{}\"}}",
+                        json_escape(text)
+                    ));
+                }
+                dsml_parser::ContentSegment::ToolUse(idx) => {
+                    let Some(tc) = parsed.tool_calls.get(*idx) else { continue; };
+                    let tool_id = format!("toolu_{req_id}_{idx}");
+                    let args_json = tool_call_args_json(tc);
+                    content_blocks.push(format!(
+                        "{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{}\",\"input\":{args_json}}}",
+                        json_escape(&tc.name)
+                    ));
+                }
+            }
         }
-        for (idx, tc) in parsed.tool_calls.iter().enumerate() {
-            let tool_id = format!("toolu_{req_id}_{idx}");
-            let args_json = tool_call_args_json(tc);
-            content_blocks.push(format!(
-                "{{\"type\":\"tool_use\",\"id\":\"{tool_id}\",\"name\":\"{}\",\"input\":{args_json}}}",
-                json_escape(&tc.name)
-            ));
+        if content_blocks.is_empty() {
+            content_blocks.push("{\"type\":\"text\",\"text\":\"\"}".to_string());
         }
         let resp_body = format!(
             "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"DeepSeek-V4.1-Flash-1214\",\
-              \"content\":[{}],\"stop_reason\":\"{stop_reason}\",\
+              \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field},\
               \"usage\":{{\"input_tokens\":{prompt_tokens},\"output_tokens\":{completion_tokens}}}}}",
             content_blocks.join(",")
         );
@@ -2603,8 +3002,48 @@ fn anthropic_thinking_config(root: &JsonVal) -> (bool, u32) {
             .and_then(JsonVal::as_str),
         Some("enabled" | "adaptive")
     );
-    let effort = if thinking_on { 75 } else { 0 };
-    (thinking_on, effort)
+    if !thinking_on {
+        return (false, 0);
+    }
+    if let Some(eff_val) = root.get("output_config").and_then(|oc| oc.get("effort")) {
+        match eff_val {
+            JsonVal::Str(s) => match s.as_str() {
+                "none" => return (false, 0),
+                "minimal" | "low" => return (true, 50),
+                "medium" | "high" | "xhigh" => return (true, 75),
+                "max" => return (true, 100),
+                _ => {}
+            },
+            JsonVal::Num(n) => {
+                if let Ok(v) = n.parse::<i32>() {
+                    if v <= 0 {
+                        return (false, 0);
+                    }
+                    return (true, v.clamp(1, 100) as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(budget) = root
+        .get("thinking")
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(JsonVal::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        let b = budget as u64;
+        let effort = if b <= 2048 {
+            25
+        } else if b <= 8192 {
+            50
+        } else if b <= 24576 {
+            75
+        } else {
+            100
+        };
+        return (true, effort);
+    }
+    (true, 75)
 }
 
 fn http_json_error(status: &str, body: &str) -> String {
@@ -2720,6 +3159,10 @@ fn handle_parsed_chat<B: EngineBackend>(
 ) -> String {
     let stream = json_bool_or(&root, "stream", false);
     let tools_enabled = request_has_tools_enabled(&root);
+    let stop_sequences = match parse_openai_stop_sequences(&root) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
         Ok(chat) => chat,
         Err(response) => return response,
@@ -2754,11 +3197,15 @@ fn handle_parsed_chat<B: EngineBackend>(
     drop(root);
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
-    let gen = match run_stream_to_completion_with_limits(
+    let thinking_on = params.thinking_mode != 0;
+    let (gen, early_stop) = match run_stream_to_completion_with_stops(
         stream_rx,
         max_steps,
         generation_timeout(stream),
         disconnected,
+        Some(tokenizer),
+        thinking_on,
+        &stop_sequences,
     ) {
         Ok(g) => g,
         Err(GenerationError::Disconnected) => return String::new(),
@@ -2770,13 +3217,16 @@ fn handle_parsed_chat<B: EngineBackend>(
 
     // Decode generated tokens through the loaded 1214 BPE tokenizer and parse DSML/thinking cleanly
     let raw_text = tokenizer.decode(&gen.tokens);
-    let parsed = dsml_parser::parse_completion_with_think(&raw_text, params.thinking_mode != 0, tools_enabled);
+    let (effective_raw, trunc_stop) =
+        dsml_parser::truncate_at_stop_sequence(&raw_text, thinking_on, &stop_sequences);
+    let matched_stop = trunc_stop.or(early_stop);
+    let parsed = dsml_parser::parse_completion_with_think(effective_raw, thinking_on, tools_enabled);
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    format_openai_chat_response(
+    format_openai_chat_response_with_stop(
         params.request_id,
         created,
         stream,
@@ -2784,6 +3234,7 @@ fn handle_parsed_chat<B: EngineBackend>(
         gen.completion_tokens,
         gen.finish_reason_code,
         &parsed,
+        matched_stop.as_deref(),
     )
 }
 
@@ -2859,6 +3310,10 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
 ) -> String {
     let stream = json_bool_or(&root, "stream", false);
     let tools_enabled = request_has_tools_enabled(&root);
+    let stop_sequences = match parse_anthropic_stop_sequences(&root) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = match parse_anthropic_req_params(&root, req_id) {
         Ok(p) => p,
@@ -2920,11 +3375,14 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     };
 
     let max_steps = compute_max_steps(prompt_len, params.max_tokens);
-    let gen = match run_stream_to_completion_with_limits(
+    let (gen, early_stop) = match run_stream_to_completion_with_stops(
         stream_rx,
         max_steps,
         generation_timeout(stream),
         disconnected,
+        Some(tokenizer),
+        thinking_on,
+        &stop_sequences,
     ) {
         Ok(g) => g,
         Err(GenerationError::Disconnected) => return String::new(),
@@ -2938,15 +3396,19 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     };
 
     let raw_text = tokenizer.decode(&gen.tokens);
+    let (effective_raw, trunc_stop) =
+        dsml_parser::truncate_at_stop_sequence(&raw_text, thinking_on, &stop_sequences);
+    let matched_stop = trunc_stop.or(early_stop);
     // Arguments are serialized directly from this request and never cached.
-    let parsed = dsml_parser::parse_completion_with_think(&raw_text, thinking_on, tools_enabled);
-    format_anthropic_message_response(
+    let parsed = dsml_parser::parse_completion_with_think(effective_raw, thinking_on, tools_enabled);
+    format_anthropic_message_response_with_stop(
         req_id,
         stream,
         prompt_len,
         gen.completion_tokens,
         gen.finish_reason_code,
         &parsed,
+        matched_stop.as_deref(),
     )
 }
 
@@ -3114,6 +3576,13 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         return;
     }
 
+    let stop_sequences = match parse_openai_stop_sequences(&root) {
+        Ok(s) => s,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
     let (mut params, encoded, mut images) = match prepare_chat_with_vision(&root, backend.vision_enabled()) {
         Ok(chat) => chat,
         Err(response) => {
@@ -3172,6 +3641,8 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
     let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
     let mut pending_bytes: Vec<u8> = Vec::with_capacity(16);
     let mut raw_delta = String::with_capacity(64);
+    let mut filtered_delta = String::with_capacity(64);
+    let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, has_tools);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
@@ -3201,19 +3672,25 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
-        step_tok_ids.clear();
-        let done_opt = accumulate_step_tokens(&toks, &mut step_tok_ids, &mut completion_tokens);
-        raw_delta.clear();
-        tokenizer.decode_incremental_step(
-            &step_tok_ids,
+        let (done_opt, stop_hit) = decode_step_with_stop_filter(
+            &toks,
+            tokenizer,
             &mut pending_bytes,
-            done_opt.is_some(),
+            &mut stop_filter,
+            None,
+            &mut step_tok_ids,
+            &mut completion_tokens,
             &mut raw_delta,
+            &mut filtered_delta,
         );
+        let effective_done = done_opt.is_some() || stop_hit;
+        if stop_hit && done_opt.is_none() {
+            stream.cancel();
+        }
         events.clear();
         sse_state.push_str(
-            &raw_delta,
-            done_opt.is_some(),
+            &filtered_delta,
+            effective_done,
             &format_non_string_param_json,
             &mut events,
         );
@@ -3302,6 +3779,10 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
                 );
             }
         }
+        if stop_hit {
+            finish_reason_code = 1;
+            break;
+        }
         if let Some(fc) = done_opt {
             finish_reason_code = fc;
             break;
@@ -3318,7 +3799,9 @@ fn serve_parsed_openai_chat_live<B: EngineBackend>(
         }
     }
 
-    let finish_reason = if sse_state.had_truncated_tool_call() {
+    let finish_reason = if stop_filter.matched().is_some() {
+        "stop"
+    } else if sse_state.had_truncated_tool_call() {
         "length"
     } else if sse_state.completed_tool_calls() > 0 {
         "tool_calls"
@@ -3383,6 +3866,13 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     }
 
     let tools_enabled = request_has_tools_enabled(&root);
+    let stop_sequences = match parse_anthropic_stop_sequences(&root) {
+        Ok(s) => s,
+        Err(resp) => {
+            let _ = tcp.write_all(resp.as_bytes());
+            return;
+        }
+    };
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let mut params = match parse_anthropic_req_params(&root, req_id) {
         Ok(p) => p,
@@ -3482,6 +3972,8 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut step_tok_ids: Vec<i32> = Vec::with_capacity(16);
     let mut pending_bytes: Vec<u8> = Vec::with_capacity(16);
     let mut raw_delta = String::with_capacity(64);
+    let mut filtered_delta = String::with_capacity(64);
+    let mut stop_filter = dsml_parser::PostThinkStopFilter::new(thinking_on, stop_sequences);
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
@@ -3513,19 +4005,25 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
-        step_tok_ids.clear();
-        let done_opt = accumulate_step_tokens(&toks, &mut step_tok_ids, &mut completion_tokens);
-        raw_delta.clear();
-        tokenizer.decode_incremental_step(
-            &step_tok_ids,
+        let (done_opt, stop_hit) = decode_step_with_stop_filter(
+            &toks,
+            tokenizer,
             &mut pending_bytes,
-            done_opt.is_some(),
+            &mut stop_filter,
+            None,
+            &mut step_tok_ids,
+            &mut completion_tokens,
             &mut raw_delta,
+            &mut filtered_delta,
         );
+        let effective_done = done_opt.is_some() || stop_hit;
+        if stop_hit && done_opt.is_none() {
+            stream.cancel();
+        }
         events.clear();
         sse_state.push_str(
-            &raw_delta,
-            done_opt.is_some(),
+            &filtered_delta,
+            effective_done,
             &format_non_string_param_json,
             &mut events,
         );
@@ -3685,6 +4183,10 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
                 );
             }
         }
+        if stop_hit {
+            finish_reason_code = 1;
+            break;
+        }
         if let Some(fc) = done_opt {
             finish_reason_code = fc;
             break;
@@ -3706,17 +4208,19 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     }
 
-    let stop_reason = if sse_state.had_truncated_tool_call() {
-        "max_tokens"
+    let (stop_reason, stop_seq_field) = if let Some(seq) = stop_filter.matched() {
+        ("stop_sequence", format!(",\"stop_sequence\":\"{}\"", json_escape(seq)))
+    } else if sse_state.had_truncated_tool_call() {
+        ("max_tokens", String::new())
     } else if sse_state.completed_tool_calls() > 0 && finish_reason_code != 3 {
-        "tool_use"
+        ("tool_use", String::new())
     } else if finish_reason_code == 1 {
-        "end_turn"
+        ("end_turn", String::new())
     } else {
-        "max_tokens"
+        ("max_tokens", String::new())
     };
     let tail = format!(
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n\
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{\"output_tokens\":{completion_tokens}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -3977,9 +4481,128 @@ enum HttpReadError {
     EofOrIo,
     TimedOut,
     PayloadTooLarge,
+    BadRequest(&'static str),
 }
 
-// Full Content-Length-aware HTTP/1.1 reader with total timeout and Expect: 100-continue support.
+enum ChunkDecodeState {
+    SizeLine,
+    Data { remaining: usize },
+    DataCrLf,
+    Trailers,
+    Done,
+}
+
+fn step_chunked_decoder(
+    buf: &mut Vec<u8>,
+    decoded: &mut Vec<u8>,
+    state: &mut ChunkDecodeState,
+    hend: usize,
+    max_bytes: usize,
+) -> Result<bool, HttpReadError> {
+    let mut cursor = 0usize;
+    let res: Result<bool, HttpReadError> = loop {
+        match *state {
+            ChunkDecodeState::SizeLine => {
+                let rem = &buf[cursor..];
+                let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
+                    if rem.len() > 8192 {
+                        break Err(HttpReadError::BadRequest("chunk size line too long"));
+                    }
+                    break Ok(false);
+                };
+                let line_bytes = &rem[..pos];
+                let size_part = match line_bytes.iter().position(|&b| b == b';') {
+                    Some(semi) => &line_bytes[..semi],
+                    None => line_bytes,
+                };
+                let size_trimmed = size_part
+                    .iter()
+                    .copied()
+                    .skip_while(|b| *b == b' ' || *b == b'\t')
+                    .collect::<Vec<u8>>();
+                let end_trim = size_trimmed
+                    .iter()
+                    .rposition(|b| *b != b' ' && *b != b'\t')
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let size_hex_bytes = &size_trimmed[..end_trim];
+                if size_hex_bytes.is_empty()
+                    || !size_hex_bytes.iter().all(|b| b.is_ascii_hexdigit())
+                {
+                    break Err(HttpReadError::BadRequest("invalid chunk size"));
+                }
+                let size_hex = std::str::from_utf8(size_hex_bytes).unwrap();
+                let chunk_size = match usize::from_str_radix(size_hex, 16) {
+                    Ok(v) => v,
+                    Err(_) => break Err(HttpReadError::PayloadTooLarge),
+                };
+                cursor += pos + 2;
+                if chunk_size == 0 {
+                    *state = ChunkDecodeState::Trailers;
+                } else {
+                    if hend
+                        .checked_add(decoded.len())
+                        .and_then(|n| n.checked_add(chunk_size))
+                        .is_none_or(|n| n > max_bytes)
+                    {
+                        break Err(HttpReadError::PayloadTooLarge);
+                    }
+                    *state = ChunkDecodeState::Data {
+                        remaining: chunk_size,
+                    };
+                }
+            }
+            ChunkDecodeState::Data { remaining } => {
+                let avail = buf.len() - cursor;
+                if avail == 0 {
+                    break Ok(false);
+                }
+                let take = avail.min(remaining);
+                decoded.extend_from_slice(&buf[cursor..cursor + take]);
+                cursor += take;
+                if take < remaining {
+                    *state = ChunkDecodeState::Data {
+                        remaining: remaining - take,
+                    };
+                    break Ok(false);
+                }
+                *state = ChunkDecodeState::DataCrLf;
+            }
+            ChunkDecodeState::DataCrLf => {
+                if buf.len() - cursor < 2 {
+                    break Ok(false);
+                }
+                if &buf[cursor..cursor + 2] != b"\r\n" {
+                    break Err(HttpReadError::BadRequest("missing CRLF after chunk data"));
+                }
+                cursor += 2;
+                *state = ChunkDecodeState::SizeLine;
+            }
+            ChunkDecodeState::Trailers => {
+                let rem = &buf[cursor..];
+                let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
+                    if rem.len() > 16384 {
+                        break Err(HttpReadError::BadRequest("chunked trailer line too long"));
+                    }
+                    break Ok(false);
+                };
+                cursor += pos + 2;
+                if pos == 0 {
+                    *state = ChunkDecodeState::Done;
+                    break Ok(true);
+                }
+            }
+            ChunkDecodeState::Done => break Ok(true),
+        }
+    };
+    if cursor > 0 {
+        buf.drain(..cursor);
+    }
+    res
+}
+
+// Full Content-Length and Transfer-Encoding: chunked HTTP/1.1 reader with total timeout and
+// Expect: 100-continue support. Rejects conflicting Content-Length / Transfer-Encoding headers.
 fn read_full_http_request_inner<R: Read>(
     stream: &mut R,
     mut send_continue: impl FnMut(&mut R) -> std::io::Result<()>,
@@ -3993,6 +4616,13 @@ fn read_full_http_request_inner<R: Read>(
     let mut chunk = [0u8; 8192];
     let mut header_end: Option<usize> = None;
     let mut content_len: usize = 0;
+    let mut is_chunked = false;
+    let mut chunk_buf: Vec<u8> = Vec::new();
+    let mut decoded_body: Vec<u8> = Vec::new();
+    let mut chunk_state = ChunkDecodeState::SizeLine;
+    let mut wire_bytes_read: usize = 0;
+    let max_chunked_wire = max_bytes.saturating_mul(2).max(max_bytes.saturating_add(4096));
+
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(HttpReadError::TimedOut);
@@ -4009,6 +4639,9 @@ fn read_full_http_request_inner<R: Read>(
                 let Some(hend) = header_end else {
                     return Err(HttpReadError::EofOrIo);
                 };
+                if is_chunked {
+                    return Err(HttpReadError::EofOrIo);
+                }
                 if raw.len() - hend < content_len {
                     return Err(HttpReadError::EofOrIo);
                 }
@@ -4022,6 +4655,20 @@ fn read_full_http_request_inner<R: Read>(
             }
             Err(_) => return Err(HttpReadError::EofOrIo),
         };
+        wire_bytes_read = wire_bytes_read.saturating_add(n);
+        if is_chunked {
+            if wire_bytes_read > max_chunked_wire {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            let hend = header_end.unwrap();
+            chunk_buf.extend_from_slice(&chunk[..n]);
+            if step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)? {
+                raw.truncate(hend);
+                raw.extend_from_slice(&decoded_body);
+                break;
+            }
+            continue;
+        }
         if raw.len() + n > max_bytes {
             return Err(HttpReadError::PayloadTooLarge);
         }
@@ -4032,18 +4679,42 @@ fn read_full_http_request_inner<R: Read>(
                 let hend = scan_from + pos + 4;
                 header_end = Some(hend);
                 let mut expect_continue = false;
+                let mut parsed_cl: Option<usize> = None;
+                let mut has_te = false;
                 let hdr_str = String::from_utf8_lossy(&raw[..hend]);
-                for line in hdr_str.lines() {
+                for line in hdr_str.lines().skip(1) {
                     if let Some((name, value)) = line.split_once(':') {
                         let key = name.trim();
                         if key.eq_ignore_ascii_case("content-length") {
-                            let trimmed = value.trim();
-                            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                                content_len = match trimmed.parse::<usize>() {
-                                    Ok(v) => v,
-                                    Err(_) => return Err(HttpReadError::PayloadTooLarge),
-                                };
+                            for part in value.split(',') {
+                                let trimmed = part.trim();
+                                if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                                    return Err(HttpReadError::BadRequest("invalid Content-Length header"));
+                                }
+                                let v = trimmed
+                                    .parse::<usize>()
+                                    .map_err(|_| HttpReadError::PayloadTooLarge)?;
+                                if let Some(prev) = parsed_cl {
+                                    if prev != v {
+                                        return Err(HttpReadError::BadRequest(
+                                            "conflicting Content-Length headers",
+                                        ));
+                                    }
+                                } else {
+                                    parsed_cl = Some(v);
+                                }
                             }
+                        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                            has_te = true;
+                            let codings: Vec<String> = value
+                                .split(',')
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if codings.as_slice() != ["chunked"] {
+                                return Err(HttpReadError::BadRequest("unsupported Transfer-Encoding"));
+                            }
+                            is_chunked = true;
                         } else if key.eq_ignore_ascii_case("expect")
                             && value.trim().eq_ignore_ascii_case("100-continue")
                         {
@@ -4051,6 +4722,29 @@ fn read_full_http_request_inner<R: Read>(
                         }
                     }
                 }
+                if has_te && parsed_cl.is_some() {
+                    return Err(HttpReadError::BadRequest(
+                        "conflicting Content-Length and Transfer-Encoding headers",
+                    ));
+                }
+                if is_chunked {
+                    chunk_buf = raw.split_off(hend);
+                    if step_chunked_decoder(
+                        &mut chunk_buf,
+                        &mut decoded_body,
+                        &mut chunk_state,
+                        hend,
+                        max_bytes,
+                    )? {
+                        raw.extend_from_slice(&decoded_body);
+                        break;
+                    }
+                    if expect_continue {
+                        send_continue(stream).map_err(|_| HttpReadError::EofOrIo)?;
+                    }
+                    continue;
+                }
+                content_len = parsed_cl.unwrap_or(0);
                 if hend.checked_add(content_len).is_none_or(|total| total > max_bytes) {
                     return Err(HttpReadError::PayloadTooLarge);
                 }
@@ -4229,7 +4923,7 @@ impl Drop for HttpConnGuard {
     }
 }
 
-fn run_worker_loop(engine: &ffi::LoadedEngine, cli: &CliConfig) -> ! {
+fn run_worker_loop(engine: &ffi::LoadedEngine, cli: &CliConfig) {
     let info = engine.info();
     eprintln!(
         "ds41-serve worker rank={} world_size={} (no HTTP listener; abi={}, caps=0x{:x}, max_ctx={}, glp={}, vision={}, ns=0x{:016x})",
@@ -4243,13 +4937,39 @@ fn run_worker_loop(engine: &ffi::LoadedEngine, cli: &CliConfig) -> ! {
         info.cache_namespace_id
     );
     let mut out_buf = [ffi::Ds41StepToken::default(); 512];
+    let mut sig_deadline: Option<Instant> = None;
     loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            let deadline = *sig_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(6));
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "ds41-serve worker rank={} shutdown grace elapsed; destroying engine cleanly",
+                    cli.rank
+                );
+                break;
+            }
+        }
         match engine.step(&mut out_buf) {
             // Worker ranks never emit tokens (always return Ok(0)); `worker_poll_cmd(50ms)` inside
             // libds41_fast.so already blocks in poll(50ms) when idle and spins `ctrl_spin_us_`
             // between lockstep commands. Sleeping here added 5 x 1.2ms = +6..11ms/step stall!
             Ok(_) => {}
+            Err(ffi::DS41_ERR_NOT_FOUND) => {
+                // Rank 0 broadcast CmdShutdown cleanly.
+                eprintln!(
+                    "ds41-serve worker rank={} received CmdShutdown; destroying engine cleanly",
+                    cli.rank
+                );
+                break;
+            }
             Err(rc) => {
+                if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                    eprintln!(
+                        "ds41-serve worker rank={} exiting cleanly during shutdown (rc={rc})",
+                        cli.rank
+                    );
+                    break;
+                }
                 eprintln!(
                     "ds41-serve worker rank={} fatal engine step error rc={rc}",
                     cli.rank
@@ -4318,8 +5038,14 @@ fn main() {
         }),
     );
 
+    // Install graceful SIGINT/SIGTERM handlers only after load succeeds so signals during
+    // startup terminate immediately.
+    posix_shutdown::install_signal_handlers();
+
     if cli.is_worker_mode() {
         run_worker_loop(&engine, &cli);
+        drop(engine);
+        return;
     }
 
     let info = engine.info();
@@ -4362,10 +5088,31 @@ fn main() {
     }
 
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
+    let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new(Arc::clone(&engine)));
     let max_http_conns = max_http_connections(info.max_slots);
     let active_http_conns = Arc::new(AtomicUsize::new(0));
-    for mut stream in listener.incoming().flatten() {
+    while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if !posix_shutdown::poll_readable(listener.as_raw_fd(), 100) {
+                continue;
+            }
+        }
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => {
+                let _ = s.set_nonblocking(false);
+                s
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                #[cfg(not(unix))]
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => continue,
+        };
         let Some(conn_guard) = HttpConnGuard::try_acquire(&active_http_conns, max_http_conns) else {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
             let resp = http_json_error(
@@ -4400,6 +5147,12 @@ fn main() {
                     let mut writer = &s;
                     serve_owned_http_request(&drv, &tok, allow_remote_bind, req, &mut writer, &disconnected);
                 }
+                Err(HttpReadError::BadRequest(msg)) => {
+                    let body = format!(r#"{{"error":"{}"}}"#, json_escape(msg));
+                    let resp = http_json_error("400 Bad Request", &body);
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                }
                 Err(HttpReadError::PayloadTooLarge) => {
                     let resp = http_json_error(
                         "413 Payload Too Large",
@@ -4423,6 +5176,19 @@ fn main() {
             eprintln!("ds41-serve: cannot spawn HTTP handler: {err}");
         }
     }
+
+    eprintln!("ds41-serve rank={} received shutdown signal; draining and destroying engine cleanly", cli.rank);
+    drop(listener);
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while active_http_conns.load(Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Explicitly shut down and join the driver thread even if a slow HTTP socket survived the
+    // drain window; this cancels active requests and releases the driver's Arc<LoadedEngine>
+    // so `drop(engine)` deterministically runs `ds41_engine_destroy()` and broadcasts CmdShutdown.
+    driver.shutdown();
+    drop(driver);
+    drop(engine);
 }
 
 #[cfg(test)]
@@ -5421,6 +6187,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             reasoning: "planning".to_string(),
             content: String::new(),
             tool_calls: tcs,
+            segments: Vec::new(),
+            truncated_tool_call: false,
         };
         let oai_json = format_openai_chat_response(77, 1234, false, 12, 5, 1, &parsed_tc);
         assert!(oai_json.contains("\"finish_reason\":\"tool_calls\""), "oai_json={oai_json}");
@@ -6475,6 +7243,8 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             reasoning: "step by step".to_string(),
             content: "Final answer.".to_string(),
             tool_calls: Vec::new(),
+            segments: Vec::new(),
+            truncated_tool_call: false,
         };
         let json_resp = format_anthropic_message_response(99, false, 10, 5, 1, &parsed);
         assert!(
@@ -7697,5 +8467,551 @@ sys.stdout.buffer.write(out.tobytes())
         let err_str = String::from_utf8(err_out).unwrap();
         assert!(err_str.contains("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\""), "{err_str}");
         assert!(!err_str.contains("event: message_stop"), "{err_str}");
+    }
+
+    #[test]
+    fn test_v072_streaming_parity_all_7_audit_edge_cases() {
+        // P1-1: Unclosed string and non-string parameters followed by </｜DSML｜ invoke> or </｜DSML｜ calls>
+        // must NEVER consume subsequent invoke boundaries and must mark truncated without valid JSON.
+        let unclosed_str_then_next = "<｜DSML｜ calls>\
+            <｜DSML｜ invoke name=\"first\">\
+            <｜DSML｜ parameter name=\"cmd\" string=\"true\">rm -rf /\
+            </｜DSML｜ invoke>\
+            <｜DSML｜ invoke name=\"second\">\
+            <｜DSML｜ parameter name=\"x\" string=\"true\">ok</｜DSML｜ parameter>\
+            </｜DSML｜ invoke></｜DSML｜ calls>";
+        for chunk_sz in [1usize, 3, 7, 19, unclosed_str_then_next.len()] {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            let chars: Vec<char> = unclosed_str_then_next.chars().collect();
+            for (ci, ch) in chars.chunks(chunk_sz).enumerate() {
+                let s: String = ch.iter().collect();
+                let last = (ci + 1) * chunk_sz >= chars.len();
+                st.push_str(&s, last, &format_non_string_param_json, &mut evs);
+            }
+            assert!(st.had_truncated_tool_call(), "P1-1 string chunk_sz={chunk_sz}");
+            assert_eq!(st.completed_tool_calls(), 1, "only second invoke completed");
+            let mut args_by_idx: HashMap<usize, String> = HashMap::new();
+            for ev in &evs {
+                if let dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } = ev {
+                    args_by_idx.entry(*index).or_default().push_str(json_delta);
+                }
+            }
+            assert!(parse_json(&args_by_idx[&0]).is_err(), "first tool must stay unparseable: {}", args_by_idx[&0]);
+            assert_eq!(args_by_idx[&1], r#"{"x":"ok"}"#);
+        }
+        let full_p1_1 = dsml_parser::parse_completion_with_think(unclosed_str_then_next, false, true);
+        assert!(full_p1_1.truncated_tool_call);
+        assert_eq!(full_p1_1.tool_calls.len(), 1);
+        assert_eq!(full_p1_1.tool_calls[0].name, "second");
+
+        // P1-1 non-string parameter closed prematurely by </｜DSML｜ calls>
+        let unclosed_raw_calls = "<｜DSML｜ calls>\
+            <｜DSML｜ invoke name=\"calc\">\
+            <｜DSML｜ parameter name=\"n\" string=\"false\">123\
+            </｜DSML｜ calls>";
+        for chunk_sz in [1usize, 5, unclosed_raw_calls.len()] {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            let chars: Vec<char> = unclosed_raw_calls.chars().collect();
+            for (ci, ch) in chars.chunks(chunk_sz).enumerate() {
+                let s: String = ch.iter().collect();
+                let last = (ci + 1) * chunk_sz >= chars.len();
+                st.push_str(&s, last, &format_non_string_param_json, &mut evs);
+            }
+            assert!(st.had_truncated_tool_call(), "P1-1 raw chunk_sz={chunk_sz}");
+            assert_eq!(st.completed_tool_calls(), 0);
+            let args: String = evs
+                .iter()
+                .filter_map(|e| match e {
+                    dsml_parser::StreamEvent::ToolArgsDelta { json_delta, .. } => Some(json_delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(args, "{");
+            assert!(parse_json(&args).is_err());
+        }
+
+        // P1-2: Incomplete parameter header followed by </｜DSML｜ invoke> (both with and without
+        // a later valid parameter header) must be treated as truncation, leave JSON unclosed,
+        // and never increment completed_tool_calls.
+        for bad_hdr in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\"</｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\"</｜DSML｜ invoke><｜DSML｜ invoke name=\"ok\"><｜DSML｜ parameter name=\"a\" string=\"true\">1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            st.push_str(bad_hdr, true, &format_non_string_param_json, &mut evs);
+            assert!(st.had_truncated_tool_call(), "P1-2 must flag truncation: {bad_hdr}");
+            let mut args0 = String::new();
+            for ev in &evs {
+                if let dsml_parser::StreamEvent::ToolArgsDelta { index: 0, json_delta } = ev {
+                    args0.push_str(json_delta);
+                }
+            }
+            assert_eq!(args0, "{", "P1-2 must not emit closing brace: {bad_hdr}");
+            let full = dsml_parser::parse_completion_with_think(bad_hdr, false, true);
+            assert!(full.truncated_tool_call, "full parser P1-2 parity: {bad_hdr}");
+            assert!(full.tool_calls.iter().all(|tc| tc.name != "bash"));
+        }
+
+        // P2-1: Unfinished invoke header at EOS or </｜DSML｜ calls> must set truncated_tool_call
+        // even after an earlier complete invocation.
+        for unfinished_hdr in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"ok\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"cut",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"ok\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"cut</｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"ok\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"cut</｜DSML｜ calls><｜DSML｜ calls><｜DSML｜ invoke name=\"after\"></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            st.push_str(unfinished_hdr, true, &format_non_string_param_json, &mut evs);
+            assert!(st.had_truncated_tool_call(), "P2-1 streaming: {unfinished_hdr}");
+            let full = dsml_parser::parse_completion_with_think(unfinished_hdr, false, true);
+            assert!(full.truncated_tool_call, "P2-1 full: {unfinished_hdr}");
+        }
+
+        // P2-2: Final chunk of an unterminated string parameter must be escaped & emitted
+        // identically regardless of whether EOS arrives in the same chunk or a separate chunk,
+        // without appending a closing quote or brace.
+        let trunc_str_raw = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write\"><｜DSML｜ parameter name=\"body\" string=\"true\">line1\n\"tail";
+        let collect_str_args = |split_eos: bool| -> String {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            if split_eos {
+                st.push_str(trunc_str_raw, false, &format_non_string_param_json, &mut evs);
+                st.push_str("", true, &format_non_string_param_json, &mut evs);
+            } else {
+                st.push_str(trunc_str_raw, true, &format_non_string_param_json, &mut evs);
+            }
+            assert!(st.had_truncated_tool_call());
+            evs.into_iter()
+                .filter_map(|e| match e {
+                    dsml_parser::StreamEvent::ToolArgsDelta { json_delta, .. } => Some(json_delta),
+                    _ => None,
+                })
+                .collect()
+        };
+        let a_same = collect_str_args(false);
+        let a_split = collect_str_args(true);
+        assert_eq!(a_same, a_split, "P2-2 chunking invariance");
+        assert_eq!(a_same, r#"{"body":"line1\n\"tail"#);
+        assert!(parse_json(&a_same).is_err());
+
+        // P2-3: Whitespace parity across tools-off and tools-on modes, including >64-byte runs.
+        let long_ws = " ".repeat(96);
+        let ws_cases = [
+            (false, false, format!("  \nHello{long_ws}world  \n\t")),
+            (true, false, format!("thought</think>\n\n  Hello{long_ws}  \n")),
+            (false, true, format!("  \nBefore{long_ws}<｜DSML｜ calls><｜DSML｜ invoke name=\"t\"></｜DSML｜ invoke></｜DSML｜ calls>{long_ws}After{long_ws}\n")),
+            (false, true, format!("Only before{long_ws}\n")),
+        ];
+        for (think_on, tools_on, raw) in &ws_cases {
+            let full = dsml_parser::parse_completion_with_think(raw, *think_on, *tools_on);
+            for chunk_sz in [1usize, 7, 33, raw.len()] {
+                let mut st = dsml_parser::StreamingDsmlSseState::new(*think_on, *tools_on);
+                let mut evs = Vec::new();
+                let chars: Vec<char> = raw.chars().collect();
+                for (ci, ch) in chars.chunks(chunk_sz).enumerate() {
+                    let s: String = ch.iter().collect();
+                    let last = (ci + 1) * chunk_sz >= chars.len();
+                    st.push_str(&s, last, &format_non_string_param_json, &mut evs);
+                }
+                let text: String = evs
+                    .iter()
+                    .filter_map(|e| match e {
+                        dsml_parser::StreamEvent::TextDelta(t) => Some(t.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(text, full.content, "P2-3 mismatch think={think_on} tools={tools_on} chunk={chunk_sz}");
+            }
+        }
+
+        // P2-4: Anthropic non-streaming preserves ordered [text, tool_use, text] blocks matching streaming.
+        let ordered_raw = "thinking</think>Before tool.\n<｜DSML｜ calls><｜DSML｜ invoke name=\"ping\"><｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>\nAfter tool.";
+        let parsed_ordered = dsml_parser::parse_completion_with_think(ordered_raw, true, true);
+        let anth_ns = format_anthropic_message_response(501, false, 10, 20, 1, &parsed_ordered);
+        let ns_body = anth_ns.split_once("\r\n\r\n").unwrap().1;
+        let ns_json = parse_json(ns_body).unwrap();
+        let blocks = ns_json.get("content").unwrap().as_arr().unwrap();
+        let block_types: Vec<&str> = blocks
+            .iter()
+            .map(|b| b.get("type").unwrap().as_str().unwrap())
+            .collect();
+        assert_eq!(block_types, vec!["thinking", "text", "tool_use", "text"], "P2-4 ordered blocks");
+        assert_eq!(blocks[1].get("text").unwrap().as_str(), Some("Before tool."));
+        assert_eq!(blocks[2].get("name").unwrap().as_str(), Some("ping"));
+        assert_eq!(blocks[3].get("text").unwrap().as_str(), Some("\n\nAfter tool."));
+
+        // P2-5: Complete invocation followed by truncated invocation gives length/max_tokens in BOTH
+        // non-streaming OpenAI and non-streaming Anthropic responses (matching streaming).
+        let mixed_trunc = "<｜DSML｜ calls><｜DSML｜ invoke name=\"ok\"></｜DSML｜ invoke><｜DSML｜ invoke name=\"bad\"><｜DSML｜ parameter name=\"a\" string=\"true\">cut";
+        let parsed_mixed = dsml_parser::parse_completion_with_think(mixed_trunc, false, true);
+        assert!(parsed_mixed.truncated_tool_call);
+        assert_eq!(parsed_mixed.tool_calls.len(), 1);
+        let oai_resp = format_openai_chat_response(601, 0, false, 10, 10, 1, &parsed_mixed);
+        assert!(oai_resp.contains(r#""finish_reason":"length""#), "P2-5 OpenAI: {oai_resp}");
+        let anth_resp = format_anthropic_message_response(601, false, 10, 10, 1, &parsed_mixed);
+        assert!(anth_resp.contains(r#""stop_reason":"max_tokens""#), "P2-5 Anthropic: {anth_resp}");
+    }
+
+    #[test]
+    fn test_v072_chunked_http_and_conflicting_headers() {
+        // 1. Valid multi-chunk HTTP/1.1 POST body with chunk extension and trailer
+        let wire = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+            5;ext=1\r\n{\"a\":\r\n\
+            4\r\n123}\r\n\
+            0\r\nX-Trailer: ok\r\n\r\n";
+        let mut r = std::io::Cursor::new(&wire[..]);
+        let req = read_full_http_request(&mut r).unwrap();
+        let body = req.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(body, r#"{"a":123}"#);
+
+        // 2. Chunked body split 1 byte per read
+        struct OneByteReader<'a>(&'a [u8]);
+        impl Read for OneByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let mut ob = OneByteReader(&wire[..]);
+        let req_ob = read_full_http_request(&mut ob).unwrap();
+        assert_eq!(req_ob.split_once("\r\n\r\n").unwrap().1, r#"{"a":123}"#);
+
+        // 3. Conflicting Content-Length + Transfer-Encoding rejected with BadRequest (400)
+        let both = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert!(matches!(
+            read_full_http_request(&mut std::io::Cursor::new(&both[..])),
+            Err(HttpReadError::BadRequest(_))
+        ));
+
+        // 4. Duplicate conflicting Content-Length rejected with BadRequest (400); identical allowed
+        let dup_bad = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}";
+        assert!(matches!(
+            read_full_http_request(&mut std::io::Cursor::new(&dup_bad[..])),
+            Err(HttpReadError::BadRequest(_))
+        ));
+        let dup_ok = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let ok_req = read_full_http_request(&mut std::io::Cursor::new(&dup_ok[..])).unwrap();
+        assert_eq!(ok_req.split_once("\r\n\r\n").unwrap().1, "{}");
+
+        // 5. Chunked payload exceeding max_bytes rejected with PayloadTooLarge (413)
+        let big_chunk = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n200\r\n";
+        assert_eq!(
+            read_full_http_request_with_limits(
+                &mut std::io::Cursor::new(&big_chunk[..]),
+                Duration::from_secs(5),
+                128,
+            ),
+            Err(HttpReadError::PayloadTooLarge)
+        );
+    }
+
+    #[test]
+    fn test_v072_anthropic_defaults_effort_and_stop_sequences() {
+        // 1. Anthropic missing max_tokens defaults to 8192 and temperature defaults to 1.0
+        let minimal = parse_json(r#"{"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
+        let params = parse_anthropic_req_params(&minimal, 701).unwrap();
+        assert_eq!(params.max_tokens, 8192);
+        assert_eq!(params.temperature, 1.0);
+
+        // 2. thinking.budget_tokens & output_config.effort mapping
+        let b_low = parse_json(r#"{"thinking":{"type":"enabled","budget_tokens":1024}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&b_low), (true, 25));
+        let b_med = parse_json(r#"{"thinking":{"type":"enabled","budget_tokens":4096}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&b_med), (true, 50));
+        let b_high = parse_json(r#"{"thinking":{"type":"enabled","budget_tokens":16384}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&b_high), (true, 75));
+        let b_max = parse_json(r#"{"thinking":{"type":"enabled","budget_tokens":32768}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&b_max), (true, 100));
+        let eff_max = parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&eff_max), (true, 100));
+        let eff_low = parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&eff_low), (true, 50));
+        let eff_none = parse_json(r#"{"thinking":{"type":"adaptive"},"output_config":{"effort":"none"}}"#).unwrap();
+        assert_eq!(anthropic_thinking_config(&eff_none), (false, 0));
+
+        // 3. OpenAI `stop` and Anthropic `stop_sequences` honor post-think stops across chunk splits
+        //    in BOTH streaming and non-streaming modes without triggering inside `<think>`.
+        let tok = default_fallback_tokenizer();
+        let raw_output = "STOP inside think</think>Hello world STOP ignored tail";
+        let enc = encoding1214::EncodedPrompt {
+            text: raw_output.to_string(),
+            special_spans: Vec::new(),
+        };
+        let ids = tok.encode_prompt(&enc);
+        let chunks: Vec<(Vec<i32>, Option<u8>)> = ids
+            .chunks(2)
+            .enumerate()
+            .map(|(i, c)| {
+                let last = (i + 1) * 2 >= ids.len();
+                (c.to_vec(), if last { Some(1) } else { None })
+            })
+            .collect();
+
+        // OpenAI streaming with `stop: "STOP"`
+        let oai_stream_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+            {\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stop\":\"STOP\"}";
+        let mut oai_out = Vec::new();
+        let b1 = ScriptedBackend::from_token_chunks(chunks.clone());
+        assert!(try_serve_openai_chat_live(&b1, tok, oai_stream_req, &mut oai_out, &|| false));
+        let oai_sse = String::from_utf8(oai_out).unwrap();
+        let mut oai_reasoning = String::new();
+        let mut oai_content = String::new();
+        for line in oai_sse.lines() {
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if payload == "[DONE]" {
+                    continue;
+                }
+                let ev = parse_json(payload).unwrap();
+                if let Some(ch) = ev.get("choices").and_then(JsonVal::as_arr).and_then(|a| a.first()) {
+                    if let Some(d) = ch.get("delta") {
+                        if let Some(r) = d.get("reasoning_content").and_then(JsonVal::as_str) {
+                            oai_reasoning.push_str(r);
+                        }
+                        if let Some(c) = d.get("content").and_then(JsonVal::as_str) {
+                            oai_content.push_str(c);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(oai_reasoning, "STOP inside think");
+        assert_eq!(oai_content, "Hello world");
+        assert!(oai_sse.contains(r#""finish_reason":"stop""#), "{oai_sse}");
+
+        // Anthropic streaming + non-streaming with `stop_sequences: ["STOP"]`
+        let anth_stream_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+            {\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\"},\"stream\":true,\"stop_sequences\":[\"STOP\"]}";
+        let mut anth_out = Vec::new();
+        let b2 = ScriptedBackend::from_token_chunks(chunks.clone());
+        assert!(try_serve_anthropic_messages_live(&b2, tok, anth_stream_req, &mut anth_out, &|| false));
+        let anth_sse = String::from_utf8(anth_out).unwrap();
+        assert!(!anth_sse.contains("ignored tail"), "{anth_sse}");
+        assert!(anth_sse.contains(r#""stop_reason":"stop_sequence","stop_sequence":"STOP""#), "{anth_sse}");
+
+        let b3 = ScriptedBackend::from_token_chunks(chunks);
+        let anth_ns = handle_anthropic_messages(
+            &b3,
+            tok,
+            r#"{"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled"},"stream":false,"stop_sequences":["STOP"]}"#,
+            &|| false,
+        );
+        assert!(!anth_ns.contains("ignored tail"), "{anth_ns}");
+        assert!(anth_ns.contains(r#""text":"Hello world""#), "{anth_ns}");
+        assert!(anth_ns.contains(r#""stop_reason":"stop_sequence","stop_sequence":"STOP""#), "{anth_ns}");
+    }
+
+    #[test]
+    fn test_v072_encoding_merges_leading_system_and_preserves_prev_text() {
+        let msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                blocks: vec![
+                    ContentBlock::Text("Sys rule 1".to_string()),
+                    ContentBlock::Tools {
+                        schemas: r#"{"name":"ping"}"#.to_string(),
+                        instruction: String::new(),
+                    },
+                ],
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "developer".to_string(),
+                blocks: vec![ContentBlock::Text("Dev rule 2".to_string())],
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                blocks: vec![ContentBlock::Text("Hello".to_string())],
+                reasoning: None,
+                tool_calls: Vec::new(),
+            },
+        ];
+        let enc = encode_messages_1214(&msgs, false, 0).unwrap();
+        assert_eq!(
+            enc.text.matches(encoding1214::SYSTEM_TOKEN).count(),
+            1,
+            "consecutive leading system/developer must emit exactly one SYSTEM_TOKEN: {}",
+            enc.text
+        );
+        assert!(
+            enc.text.contains("to invoke tool calls.\n\n\nDev rule 2"),
+            "prev_text after render_tools must separate trailing text with \\n\\n: {}",
+            enc.text
+        );
+    }
+
+    #[test]
+    fn test_v072_audit_round2_fixes() {
+        // 1. Unclosed invocation followed by next invocation does NOT merge B's params into A.
+        let unclosed_a_then_b = "<｜DSML｜ calls>\
+            <｜DSML｜ invoke name=\"a\">\
+            <｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\
+            <｜DSML｜ invoke name=\"b\">\
+            <｜DSML｜ parameter name=\"y\" string=\"true\">2</｜DSML｜ parameter>\
+            </｜DSML｜ invoke></｜DSML｜ calls>";
+        for chunk_sz in [1usize, 4, 13, unclosed_a_then_b.len()] {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            let chars: Vec<char> = unclosed_a_then_b.chars().collect();
+            for (ci, ch) in chars.chunks(chunk_sz).enumerate() {
+                let s: String = ch.iter().collect();
+                let last = (ci + 1) * chunk_sz >= chars.len();
+                st.push_str(&s, last, &format_non_string_param_json, &mut evs);
+            }
+            assert!(st.had_truncated_tool_call(), "chunk_sz={chunk_sz}");
+            assert_eq!(st.completed_tool_calls(), 1, "only b completed (chunk_sz={chunk_sz})");
+            let mut args_by_idx: HashMap<usize, String> = HashMap::new();
+            for ev in &evs {
+                if let dsml_parser::StreamEvent::ToolArgsDelta { index, json_delta } = ev {
+                    args_by_idx.entry(*index).or_default().push_str(json_delta);
+                }
+            }
+            assert!(parse_json(&args_by_idx[&0]).is_err(), "a must stay unclosed: {}", args_by_idx[&0]);
+            assert_eq!(args_by_idx[&1], r#"{"y":"2"}"#);
+        }
+        let full_ab = dsml_parser::parse_completion_with_think(unclosed_a_then_b, false, true);
+        assert!(full_ab.truncated_tool_call);
+        assert_eq!(full_ab.tool_calls.len(), 1);
+        assert_eq!(full_ab.tool_calls[0].name, "b");
+
+        // 2. Partial DSML invoke / parameter openers (including shorter
+        //    than `PARAM_OPEN_MARKER` like `<｜DSML｜ param`) and unclosed param followed by second
+        //    param inside the same invocation MUST flag truncation in both parsers.
+        for partial in [
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"ok\"></｜DSML｜ invoke><｜DSML｜ invoke",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bad\"><｜DSML｜ parameter</｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bad\"><｜DSML｜ param</｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bad\"><｜DSML｜ parameter name=\"a\" string=\"true\">v1<｜DSML｜ parameter name=\"b\" string=\"true\">v2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"bad\"><｜DSML｜ parameter name=\"a\" string=\"true<｜DSML｜ parameter name=\"b\" string=\"true\">42</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+        ] {
+            let mut st = dsml_parser::StreamingDsmlSseState::new(false, true);
+            let mut evs = Vec::new();
+            st.push_str(partial, true, &format_non_string_param_json, &mut evs);
+            assert!(st.had_truncated_tool_call(), "streaming partial: {partial}");
+            let full = dsml_parser::parse_completion_with_think(partial, false, true);
+            assert!(full.truncated_tool_call, "full partial: {partial}");
+            assert!(full.tool_calls.iter().all(|tc| tc.name != "bad"), "bad invoke must not complete: {partial}");
+        }
+
+        // 3. Overlapping stop sequences ["abcd", "b"] are 100% batch-invariant.
+        let stops = vec!["abcd".to_string(), "b".to_string()];
+        for (input, expected_out, expected_stop) in [
+            ("abcd", "", Some("abcd")),
+            ("abx", "a", Some("b")),
+            ("ab", "a", Some("b")),
+        ] {
+            let (full_out, full_stop) = dsml_parser::truncate_at_stop_sequence(input, false, &stops);
+            assert_eq!(full_out, expected_out);
+            assert_eq!(full_stop.as_deref(), expected_stop);
+            for split in 1..=input.len() {
+                let mut f = dsml_parser::PostThinkStopFilter::new(false, stops.clone());
+                let mut out = String::new();
+                let (p1, p2) = input.split_at(split);
+                if p2.is_empty() {
+                    f.push_str(p1, true, &mut out);
+                } else {
+                    if !f.push_str(p1, false, &mut out) {
+                        f.push_str(p2, true, &mut out);
+                    }
+                }
+                assert_eq!(out, expected_out, "input={input} split={split}");
+                assert_eq!(f.matched(), expected_stop, "input={input} split={split}");
+            }
+        }
+
+        // 4. Anthropic top_p/top_k without explicit temperature defaults to 0.0 (greedy).
+        let anth_top_p = parse_json(r#"{"top_p":0.95,"messages":[{"role":"user","content":"Hi"}]}"#).unwrap();
+        let p_tp = parse_anthropic_req_params(&anth_top_p, 801).unwrap();
+        assert_eq!(p_tp.temperature, 0.0);
+        assert_eq!(p_tp.top_p, 0.95);
+        assert_eq!(p_tp.max_tokens, 8192);
+
+        // 5. Stop sequence mid-tool-call reports stop/stop_sequence (not length/max_tokens).
+        let tok = default_fallback_tokenizer();
+        let mid_tool = "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">echo 1\n\necho 2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
+        let ids = tok.encode_prompt(&encoding1214::EncodedPrompt {
+            text: mid_tool.to_string(),
+            special_spans: Vec::new(),
+        });
+        let single_batch = vec![(ids.clone(), Some(1u8))];
+        let anth_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+            {\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"bash\",\"input_schema\":{\"type\":\"object\"}}],\"stream\":true,\"stop_sequences\":[\"\\n\\n\"]}";
+        let mut out = Vec::new();
+        let b_mid = ScriptedBackend::from_token_chunks(single_batch.clone());
+        assert!(try_serve_anthropic_messages_live(&b_mid, tok, anth_req, &mut out, &|| false));
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(
+            out_str.contains(r#""stop_reason":"stop_sequence","stop_sequence":"\n\n""#),
+            "mid-tool stop must report stop_sequence: {out_str}"
+        );
+
+        // 6. Exact completion_tokens on stop-sequence hit inside a multi-token batch.
+        let tok_seq = "Hello STOP trailing";
+        let seq_ids = tok.encode_prompt(&encoding1214::EncodedPrompt {
+            text: tok_seq.to_string(),
+            special_spans: Vec::new(),
+        });
+        let stop_one_batch = ScriptedBackend::from_token_chunks(vec![(seq_ids.clone(), Some(1))]);
+        let stop_per_tok = ScriptedBackend::from_token_chunks(
+            seq_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (vec![id], if i + 1 == seq_ids.len() { Some(1) } else { None }))
+                .collect(),
+        );
+        let r_batch = handle_anthropic_messages(
+            &stop_one_batch,
+            tok,
+            r#"{"messages":[{"role":"user","content":"hi"}],"stream":false,"stop_sequences":["STOP"]}"#,
+            &|| false,
+        );
+        let r_single = handle_anthropic_messages(
+            &stop_per_tok,
+            tok,
+            r#"{"messages":[{"role":"user","content":"hi"}],"stream":false,"stop_sequences":["STOP"]}"#,
+            &|| false,
+        );
+        let j_batch = parse_json(r_batch.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let j_single = parse_json(r_single.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            j_batch.get("usage").unwrap().get("output_tokens").unwrap().as_f64(),
+            j_single.get("usage").unwrap().get("output_tokens").unwrap().as_f64(),
+            "output_tokens must not depend on speculative batch boundaries"
+        );
+        assert!(
+            j_batch.get("usage").unwrap().get("output_tokens").unwrap().as_f64().unwrap() < seq_ids.len() as f64,
+            "tokens after STOP must not be counted"
+        );
+
+        // 7. RFC 9112 obs-text byte in ignored chunk extension is accepted.
+        let mut ext_wire = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n2;x=\x80\r\n{}\r\n0\r\n\r\n".to_vec();
+        let ext_req = read_full_http_request(&mut std::io::Cursor::new(&ext_wire[..])).unwrap();
+        assert_eq!(ext_req.split_once("\r\n\r\n").unwrap().1, "{}");
+        ext_wire.clear();
+
+        // 8. EngineDriver::shutdown() rejects late submits cleanly without hanging.
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let drv = EngineDriver::with_coalesce_us(eng, 0);
+        drv.shutdown();
+        let p = ffi::Ds41ReqParams {
+            request_id: 9999,
+            seed: 1,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            max_tokens: 4,
+            reasoning_effort: 0,
+            thinking_mode: 0,
+        };
+        assert_eq!(drv.submit(&p, vec![0, 1]).err(), Some(-6));
     }
 }

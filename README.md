@@ -4,14 +4,15 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.1** (2026-12-16) ·
+**Current version · v0.7.2** (2026-12-16) ·
 [Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
 
-- **92.0 tok/s** median single-stream decode across `speedbench` (**116.6 ms** TTFT; **113.5 tok/s** agentic, **103.9 tok/s** structured, **100.3 tok/s** code, **100.1 tok/s** @ 64K long context), with thinking on
+- **92.2 tok/s** geomean single-stream decode across `speedbench` (**116.9 ms** median TTFT; **113.9 tok/s** agentic, **104.2 tok/s** structured, **100.1 tok/s** code, **100.1 tok/s** @ 64K long context), with thinking on
 - **344.2 tok/s** total with 16 concurrent streams (**286 ms** TTFT), scaling to **547.1 tok/s** with 64 concurrent streams (**989 ms** TTFT)
 - **15,713 tok/s** cold prompt processing at 64K (**15,690 tok/s** at 128K, **15,277 tok/s** at 256K, **14,814 tok/s** at 16K, **13,547 tok/s** at 8K)
+- **Opt-in multi-turn prefix caching** (`DS41_PREFIX_PARK=1`) — a 64K prompt with 301 new tokens drops from **4,344 ms** to **270 ms**, bit-exact against a cold run. [Turn it on](docs/running.md#multi-turn-prefix-caching) for coding agents
 - **100% lossless** original `DeepSeek-V4.1-Flash-1214` weights — lossless speculative decoding (`BINV=1`), byte-identical determinism under load, **1,533.2 (Grade A · 98.4%)** `RealMark` quick, **71/75** `qeval`
 - **1M tokens** of context per request, backed by a **20,971,520-token** shared lossless KV pool, **64** concurrent slots, and **8 GiB/rank** Engram cache (4.68–5.25 GiB free RAM per node post-peak)
 - **OpenAI & Anthropic APIs** (`/v1/chat/completions` and `/v1/messages`, including Claude Code `/v1/messages?beta=true`) with live incremental SSE streaming for thinking, prose, and tool-call arguments, thinking control, and tool calling
@@ -19,7 +20,7 @@ There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`),
 
 ## 📊 Performance
 
-Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and profiling off. Unless marked v0.7.0, figures come from the v0.6.0 release run.
+Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example configuration](scripts/cluster.conf.example) and profiling off. The `speedbench` quick table and prefix caching results are from v0.7.2, and the live checks table is from v0.7.0. All other figures are from the v0.6.0 release run.
 
 ### speedbench
 
@@ -27,17 +28,30 @@ Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example c
 
 | Category | Prompts | Geomean | tok/step |
 | :--- | ---: | ---: | ---: |
-| **ALL**<sup>1</sup> | **28** | **90.8&nbsp;tok/s** | **2.91** |
-| Agentic<sup>1</sup> | 2 | 113.5&nbsp;tok/s | 3.90 |
-| Structured | 4 | 103.9&nbsp;tok/s | 3.51 |
-| Code | 6 | 100.3&nbsp;tok/s | 3.34 |
-| Long context | 4 | 91.3&nbsp;tok/s | 3.02 |
-| Multilingual | 4 | 79.5&nbsp;tok/s | 2.33 |
-| Prose | 8 | 79.3&nbsp;tok/s | 2.42 |
+| **ALL** | **30** | **92.2&nbsp;tok/s** | **2.95** |
+| Agentic | 4 | 113.9&nbsp;tok/s | 3.88 |
+| Structured | 4 | 104.2&nbsp;tok/s | 3.54 |
+| Code | 6 | 100.1&nbsp;tok/s | 3.35 |
+| Long context | 4 | 90.3&nbsp;tok/s | 2.95 |
+| Multilingual | 4 | 79.8&nbsp;tok/s | 2.31 |
+| Prose | 8 | 79.6&nbsp;tok/s | 2.36 |
 
-<sup>1</sup> All 90 requests completed (`0` failed); across all 87 valid decode requests, median is **92.0&nbsp;tok/s** (**91.4&nbsp;tok/s** aggregate, **116.6&nbsp;ms** median TTFT, **3.00** tok/step). Two agentic tool-call prompts buffer their structured tool call into a single SSE event and are excluded from the per-category geomean.
+All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is **91.4&nbsp;tok/s**, aggregate **90.2&nbsp;tok/s** and median TTFT **116.9&nbsp;ms**. Both sentinels were byte-identical, with 0.334% drift. Tool calls now stream live: `agentic-01` runs at 135–190&nbsp;tok/s with about 500&nbsp;ms TTFT.
 
 **`speedbench longctx` (cold):** **99.0 tok/s** at 16K (`18,572` tok, `1.53 s` TTFT) and **100.1 tok/s** at 64K (`73,936` tok, `5.27 s` TTFT).
+
+### Multi-turn prefix caching
+
+`DS41_PREFIX_PARK=1` with `BINV=1`, compared with cold runs at `DS41_PREFIX_PARK=0`
+
+| Prompt | Cold TTFT | Cached TTFT | Speedup |
+| :--- | ---: | ---: | ---: |
+| 18K | 1,592&nbsp;ms | **82.8&nbsp;ms** | **19.2×** |
+| 57.5K | 3,939&nbsp;ms | **92.5&nbsp;ms** | **42.6×** |
+| 20K + 301 new tokens | 1,628&nbsp;ms | **257&nbsp;ms** | **6.3×** |
+| 64K + 301 new tokens | 4,344&nbsp;ms | **270&nbsp;ms** | **16.1×** |
+
+Output is `0-ULP` bit-exact against the cold runs. The example configuration leaves caching off so cold-prefill benchmarks stay uncached. [Enable it](docs/running.md#multi-turn-prefix-caching) for interactive multi-turn sessions.
 
 ### Quality & Qualification (RealMark, qeval, qualify)
 
@@ -75,7 +89,7 @@ Vision adds 0.00&nbsp;MiB of weight RAM and a 211.30&nbsp;MiB workspace.
 
 | Concurrency | Aggregate | Per stream | TTFT |
 | :--- | ---: | ---: | ---: |
-| ×1<sup>2</sup> | **88.6&nbsp;tok/s** | 88.6&nbsp;tok/s | 128&nbsp;ms |
+| ×1<sup>1</sup> | **88.6&nbsp;tok/s** | 88.6&nbsp;tok/s | 128&nbsp;ms |
 | ×2 | **125.5&nbsp;tok/s** | 63.1&nbsp;tok/s | 172&nbsp;ms |
 | ×4 | **175.4&nbsp;tok/s** | 44.0&nbsp;tok/s | 224&nbsp;ms |
 | ×8 | **248.9&nbsp;tok/s** | 31.2&nbsp;tok/s | 331&nbsp;ms |
@@ -83,7 +97,7 @@ Vision adds 0.00&nbsp;MiB of weight RAM and a 211.30&nbsp;MiB workspace.
 | ×32 | **386.2&nbsp;tok/s** | 12.1&nbsp;tok/s | 548&nbsp;ms |
 | ×64 | **547.1&nbsp;tok/s** | 8.6&nbsp;tok/s | 989&nbsp;ms |
 
-<sup>2</sup> 10-run `×1` stability check (`T=1.0`, thinking on): **88.4&nbsp;tok/s** median (**87.3&nbsp;tok/s** mean, range `76.7–97.2`), **126&nbsp;ms** median TTFT.
+<sup>1</sup> 10-run `×1` stability check (`T=1.0`, thinking on): **88.4&nbsp;tok/s** median (**87.3&nbsp;tok/s** mean, range `76.7–97.2`), **126&nbsp;ms** median TTFT.
 
 **Prefill:** cold, unique prompts (official `sparkDash` 16-token overhead calibration, `98.6 ms`)
 
@@ -115,7 +129,7 @@ See [quality checks](docs/quality.md) for the method and [historical benchmarks]
 
 Run every block in order, in one Bash session, at the repository root on **rank 0**.
 
-**Upgrading from v0.6.0?** Keep your packs. [Rebuild and deploy the binary and library](docs/running.md#upgrading-from-v060), then relaunch.
+**Upgrading from v0.6.0, v0.7.0 or v0.7.1?** Keep your packs. [Rebuild and deploy the binary and library](docs/running.md#upgrading-from-v060-or-v07x) together on all four nodes, then relaunch.
 
 **Before you start:**
 

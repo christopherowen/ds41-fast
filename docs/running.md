@@ -3,7 +3,8 @@
 This guide builds the CUDA library and Rust frontend once, packs the model, and runs a single TP4 server. Only rank 0 listens for HTTP on `127.0.0.1:8199`. Ranks 1–3 run in worker mode.
 
 - **New install:** follow [From Hugging Face to the first request](#from-hugging-face-to-the-first-request).
-- **Already on v0.6.0:** follow [Upgrading from v0.6.0](#upgrading-from-v060).
+- **Already on v0.6.0, v0.7.0 or v0.7.1:** follow [Upgrading from v0.6.0 or v0.7.x](#upgrading-from-v060-or-v07x).
+- **Multi-turn coding agents:** turn on [prefix caching](#multi-turn-prefix-caching).
 - **Vision or steering:** see [Opt-in features](#opt-in-features).
 
 ## Verified NVIDIA DGX Spark stack
@@ -20,12 +21,12 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 The v0.7 transport requires a **200G RoCE switch** for the full mesh of six rank pairs. A switchless four-Spark ring is still planned. The [porting guide](switchless-ring.md) is open to community contributors.
 
-## Upgrading from v0.6.0
+## Upgrading from v0.6.0 or v0.7.x
 
-**No repacking is needed.** Keep your v0.6.0 packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
+**No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.0 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out v0.7.2 and run the [build step](#1-build-on-gb10) on rank 0.
 3. Copy both files to the workers and relaunch:
 
 ```bash
@@ -156,6 +157,33 @@ scripts/cluster_4x_start.sh --config cluster.conf --glp /path/to/vector.gguf --g
 - Without `--vision`, image requests get HTTP `400`.
 - To change either feature, stop the cluster and launch again.
 
+## Multi-turn prefix caching
+
+With `DS41_PREFIX_PARK=1`, a follow-up turn reuses the KV state of the conversation so far instead of prefilling it again. Turn it on for coding agents and other interactive multi-turn sessions. Keep `DS41_BATCH_INVARIANT_EXACT=1`, the setting it was verified with.
+
+The template ships with `DS41_PREFIX_PARK=0` so cold-prefill benchmarks stay uncached. The setting is inside the `DS41_ENV` array. Change it in your `cluster.conf`, not in the template, and relaunch:
+
+```bash
+scripts/cluster_4x_stop.sh --config cluster.conf
+sed -i 's/DS41_PREFIX_PARK=0/DS41_PREFIX_PARK=1/' cluster.conf
+grep -o 'DS41_PREFIX_PARK=[01]' cluster.conf
+scripts/cluster_4x_start.sh --config cluster.conf
+```
+
+Set it back to `0` and relaunch before measuring cold prefill.
+
+Verified on four Sparks with `DS41_PREFIX_PARK=1` and `BINV=1`:
+
+| Check | Result |
+| :--- | :--- |
+| Exactness | `0-ULP` bit-exact against `DS41_PREFIX_PARK=0` cold runs |
+| Speedup | 19.2× at 18K and 42.6× at 57.5K. With 301 new tokens, 6.3× at 20K and 16.1× at 64K ([timings](../README.md#multi-turn-prefix-caching)) |
+| `qualify` | PASS: 8/8 at T=0, 8/8 and solo=C8 at T=1.0 |
+| Needle retrieval | PASS at 118K and 460K |
+| C64 isolation | 64/64, 0 cross-leaks |
+| Free RAM per node | 5.05–6.17&nbsp;GiB |
+| RDMA counters | `packet_seq_err` `delta=0` on 16/16 |
+
 ## What to check before measuring
 
 The launcher compares SHA-256 digests of the executable, library, pack manifest and tokenizer across all four ranks. Each rank must have a readable, nonempty `engram_hash_meta_1214.bin` and both L1 and L14 tables. The per-rank checksums above verify the actual contents of the rank-specific files. Keep those checksum lists and the revision files with the run.
@@ -169,7 +197,7 @@ done
 ```
 
 - Require both `attached Engram L1 ` and `attached Engram L14 ` on **each** rank. A single active table can produce a positive Engram summary. Stop on any missing attachment.
-- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The v0.7.0 engine still logs this v0.6 name, so it does not mean an old build is running.
+- Check for `READY engine='ds41-fast-sm121a-v0.6-tp4'`. The v0.7.2 engine still logs this v0.6 name, so it does not mean an old build is running.
 - Check for `kv_tokens=20971520`, `slots=64`, `kv_packed_only=1`, `cert_int8=0ulp-on` and the intended speculative depth. Compare all four startup agreement values. The agreement record covers a subset of runtime settings.
 - Check the effective cache size and prefill chunk. Memory pressure can reduce the requested 8192 MiB cache or 16384-token prefill chunk. Record the effective settings and investigate discrepancies before using the results.
 - If startup fails, inspect the rank logs under `~/.cache/ds41-fast-cluster/` and check `MemAvailable`, pack paths, device names, GIDs and peer reachability. The launcher attempts to roll back the failed generation. Use the same config to stop any remaining ranks.
@@ -189,6 +217,7 @@ Use [the example config](../scripts/cluster.conf.example) for the v0.7 release. 
 | `DS41_ENGRAM_CACHE_MIB` | 8192 | Requested cache per node, subject to the memory floor |
 | `DS41_ENGRAM_SAFETY_FLOOR_MIB` | 4096 | Reserve after runtime allocation that allows the full 8 GiB cache with the release KV pool |
 | `DS41_SPEC_MEM` | 0 | Disable persistent learned continuations |
+| `DS41_PREFIX_PARK` | 0 | [Multi-turn prefix caching](#multi-turn-prefix-caching). Set to 1 for interactive sessions and keep 0 for cold-prefill benchmarks |
 | `DS41_SPEC_K`, `DS41_SPEC_VERIFY_MODE` | 5, gumbel | DSpark qualification settings in the template |
 | `DS41_DSPARK_GUMBEL_1AG` | 0 | Experimental C1 Shared-Gumbel rollout. Set to 1 on all four ranks to gather 64 base logits and Markov rows per rank per depth in one collective. Active history biases, dense draft output, refiners and hybrid races use the existing path. Proposal coverage and acceptance can change. |
 | `DS41_PREFILL_CHUNK`, `DS41_PREFILL_HYBRID_16K_W1W3` | 16384, 1 | Enable the large-prompt hybrid prefill path |

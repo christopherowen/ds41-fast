@@ -563,9 +563,13 @@ impl BpeTokenizer1214 {
                     let abs_s = cur + obj_s;
                     let Some(obj_e) = raw[abs_s..].find('}') else { break; };
                     let obj = &raw[abs_s..abs_s + obj_e + 1];
-                    if let (Some(id), Some(content)) = (parse_json_i32(obj, "id"), parse_json_str(obj, "content")) {
-                        special.insert(content, id);
-                    }
+                    let id = parse_json_i32(obj, "id").ok_or_else(|| {
+                        format!("tokenizer.json invalid added_tokens id at byte {abs_s}")
+                    })?;
+                    let content = parse_json_str(obj, "content").ok_or_else(|| {
+                        format!("tokenizer.json invalid added_tokens content at byte {abs_s}")
+                    })?;
+                    special.insert(content, id);
                     cur = abs_s + obj_e + 1;
                 }
             }
@@ -579,11 +583,17 @@ impl BpeTokenizer1214 {
                     skip_ws(&raw, &mut cur);
                     if cur >= raw.len() || raw.as_bytes()[cur] == b'}' { break; }
                     if raw.as_bytes()[cur] == b',' { cur += 1; continue; }
-                    let Some(key) = read_quoted_str(&raw, &mut cur) else { break; };
+                    let key_off = cur;
+                    let key = read_quoted_str(&raw, &mut cur).ok_or_else(|| {
+                        format!("tokenizer.json invalid vocab key string at byte {key_off}")
+                    })?;
                     skip_ws(&raw, &mut cur);
                     if cur < raw.len() && raw.as_bytes()[cur] == b':' { cur += 1; }
                     skip_ws(&raw, &mut cur);
-                    let Some(id) = read_int(&raw, &mut cur) else { break; };
+                    let id_off = cur;
+                    let id = read_int(&raw, &mut cur).ok_or_else(|| {
+                        format!("tokenizer.json invalid vocab id at byte {id_off}")
+                    })?;
                     vocab.insert(key, id);
                 }
             }
@@ -598,23 +608,32 @@ impl BpeTokenizer1214 {
                     if cur >= raw.len() || raw.as_bytes()[cur] == b']' { break; }
                     if raw.as_bytes()[cur] == b',' { cur += 1; continue; }
                     if raw.as_bytes()[cur] == b'"' {
-                        if let Some(pair) = read_quoted_str(&raw, &mut cur) {
-                            if let Some((a, b)) = pair.split_once(' ') {
-                                merges.push((a.to_string(), b.to_string()));
-                            }
-                        }
+                        let pair_off = cur;
+                        let pair = read_quoted_str(&raw, &mut cur).ok_or_else(|| {
+                            format!("tokenizer.json invalid merge string at byte {pair_off}")
+                        })?;
+                        let Some((a, b)) = pair.split_once(' ') else {
+                            return Err(format!("tokenizer.json malformed merge pair at byte {pair_off}"));
+                        };
+                        merges.push((a.to_string(), b.to_string()));
                     } else if raw.as_bytes()[cur] == b'[' {
                         cur += 1;
                         skip_ws(&raw, &mut cur);
-                        let a = read_quoted_str(&raw, &mut cur);
+                        let a_off = cur;
+                        let a = read_quoted_str(&raw, &mut cur).ok_or_else(|| {
+                            format!("tokenizer.json invalid merge[0] string at byte {a_off}")
+                        })?;
                         skip_ws(&raw, &mut cur);
                         if cur < raw.len() && raw.as_bytes()[cur] == b',' { cur += 1; }
                         skip_ws(&raw, &mut cur);
-                        let b = read_quoted_str(&raw, &mut cur);
+                        let b_off = cur;
+                        let b = read_quoted_str(&raw, &mut cur).ok_or_else(|| {
+                            format!("tokenizer.json invalid merge[1] string at byte {b_off}")
+                        })?;
                         if let Some(cl) = raw[cur..].find(']') { cur += cl + 1; }
-                        if let (Some(a), Some(b)) = (a, b) { merges.push((a, b)); }
+                        merges.push((a, b));
                     } else {
-                        break;
+                        return Err(format!("tokenizer.json unexpected merge entry at byte {cur}"));
                     }
                 }
             }
@@ -1215,6 +1234,16 @@ fn skip_ws(s: &str, cur: &mut usize) {
     }
 }
 
+fn read_hex_quad(s: &str, cur: &mut usize) -> Option<u16> {
+    let b = s.as_bytes();
+    if *cur + 4 > b.len() || !b[*cur..*cur + 4].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let val = u16::from_str_radix(&s[*cur..*cur + 4], 16).ok()?;
+    *cur += 4;
+    Some(val)
+}
+
 fn read_quoted_str(s: &str, cur: &mut usize) -> Option<String> {
     let b = s.as_bytes();
     if *cur >= b.len() || b[*cur] != b'"' { return None; }
@@ -1230,16 +1259,30 @@ fn read_quoted_str(s: &str, cur: &mut usize) -> Option<String> {
             match esc {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
-                    if *cur + 4 <= b.len() {
-                        if let Ok(cp) = u32::from_str_radix(&s[*cur..*cur + 4], 16) {
-                            if let Some(uc) = char::from_u32(cp) { out.push(uc); }
+                    let hi = read_hex_quad(s, cur)?;
+                    let cp = if (0xD800..=0xDBFF).contains(&hi) {
+                        if s.get(*cur..*cur + 2) != Some("\\u") {
+                            return None;
                         }
-                        *cur += 4;
-                    }
+                        *cur += 2;
+                        let lo = read_hex_quad(s, cur)?;
+                        if !(0xDC00..=0xDFFF).contains(&lo) {
+                            return None;
+                        }
+                        0x10000 + (((hi as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00))
+                    } else if (0xDC00..=0xDFFF).contains(&hi) {
+                        return None;
+                    } else {
+                        hi as u32
+                    };
+                    out.push(char::from_u32(cp)?);
                 }
                 other => out.push(other),
             }
@@ -1755,5 +1798,24 @@ mod tests {
                 if p_med > 0 { s_med as f64 / p_med as f64 } else { 0.0 }
             );
         }
+    }
+
+    #[test]
+    fn test_v072_tokenizer_json_unicode_surrogates_and_utf8_boundaries() {
+        for bad in [
+            r#""\ud83d日""#,
+            r#""\ud83d日本""#,
+            r#""\ud83d\u12日""#,
+            r#""\u12日""#,
+            r#""\ud83d""#,
+            r#""\ude00""#,
+            r#""\ud83d\u0041""#,
+        ] {
+            let mut cur = 0;
+            assert!(read_quoted_str(bad, &mut cur).is_none(), "expected None for {bad}");
+        }
+        let valid = r#""\ud83d\ude00日\u672c\/""#;
+        let mut cur = 0;
+        assert_eq!(read_quoted_str(valid, &mut cur).as_deref(), Some("😀日本/"));
     }
 }

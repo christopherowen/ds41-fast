@@ -146,9 +146,26 @@ pub fn encode_messages_1214(
     thinking_mode: bool,
     reasoning_effort: u32,
 ) -> Result<EncodedPrompt, String> {
-    // Merge consecutive `tool` messages into a `user` message containing ToolResult blocks (1214 spec)
+    // Merge consecutive leading `system`/`developer` messages into one leading `system`
+    // message (avoiding duplicate `<｜System｜>`), and merge consecutive `tool` messages
+    // into a `user` message containing ToolResult blocks (1214 spec).
     let mut normalized: Vec<ChatMessage> = Vec::new();
+    let mut leading_system = true;
     for m in messages {
+        if leading_system && matches!(m.role.as_str(), "system" | "developer") {
+            if let Some(first) = normalized.first_mut() {
+                first.blocks.extend(m.blocks.clone());
+                continue;
+            }
+            normalized.push(ChatMessage {
+                role: "system".to_string(),
+                blocks: m.blocks.clone(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+            });
+            continue;
+        }
+        leading_system = false;
         if m.role == "tool" {
             let tb = ContentBlock::ToolResult { blocks: m.blocks.clone() };
             if let Some(last) = normalized.last_mut() {
@@ -203,7 +220,7 @@ pub fn encode_messages_1214(
                         }
                         ContentBlock::Tools { schemas, instruction } => {
                             render_tools(&mut p, schemas, instruction);
-                            prev_text = false;
+                            prev_text = true;
                         }
                         _ => {}
                     }

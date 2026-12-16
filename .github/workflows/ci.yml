@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang python3
+
+      - name: Check Rust toolchain
+        run: rustc --version && cargo --version
+
+      - name: Run C++ host tests
+        run: make -j"$(nproc)" test-host
+
+      - name: Run packer tests
+        run: make test-pack
+
+      - name: Run simulator tests
+        run: make test-sim
+
+      - name: Run Rust frontend tests (warnings denied)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: make test-front
+
+      - name: Hygiene check
+        run: |
+          if git grep -nE '10\.100\.|/Users/|/home/knapcio|Spark_0[1-6]' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: private address, local path, or host alias found in tracked files"
+            exit 1
+          fi

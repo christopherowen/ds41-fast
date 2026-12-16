@@ -10,13 +10,14 @@ Ds41KvPool::~Ds41KvPool() {
     destroy();
 }
 
-bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max_model_len) {
+bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max_model_len, cudaStream_t stream) {
     destroy();
     if (max_slots <= 0 || kv_pool_tokens <= 0 || num_layers <= 0 || max_model_len <= 0) return false;
 
     max_slots_ = max_slots;
     num_layers_ = num_layers;
     kv_pool_tokens_ = kv_pool_tokens;
+    stream_ = stream;
     const auto layout = kv_layout::kv_pool_layout(
         max_slots, kv_pool_tokens, num_layers, max_model_len, kv_layout::kv_packed_only_from_env());
     total_pages_ = layout.pages;
@@ -52,10 +53,12 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
         destroy();
         return false;
     }
-    if (cudaHostAlloc(reinterpret_cast<void**>(&h_slot_swa_src_), layout.slot_int, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(reinterpret_cast<void**>(&h_slot_swa_src_), layout.slot_int, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void**>(&h_page_tables_), layout.tables, cudaHostAllocDefault) != cudaSuccess) {
         destroy();
         return false;
     }
+    std::memset(h_page_tables_, 0xFF, layout.tables);
     ds41::p17g::init_slot_swa_src(h_slot_swa_src_, max_slots_);
     if (cudaMemcpy(d_slot_swa_src_, h_slot_swa_src_, layout.slot_int, cudaMemcpyHostToDevice) != cudaSuccess) {
         destroy();
@@ -74,6 +77,7 @@ bool Ds41KvPool::init(int max_slots, int kv_pool_tokens, int num_layers, int max
     slot_snap_valid_.assign(static_cast<size_t>(max_slots_), 0u);
     slot_snap_base_pos_.assign(static_cast<size_t>(max_slots_), -1);
     slot_snap_k_.assign(static_cast<size_t>(max_slots_), 0);
+    slot_h2d_pending_.assign(static_cast<size_t>(max_slots_), 0u);
     active_spec_snapshots_ = 0;
     host_page_tables_.resize(static_cast<size_t>(max_slots_));
     for (int s = 0; s < max_slots_; ++s) {
@@ -109,6 +113,11 @@ void Ds41KvPool::destroy() {
         cudaFreeHost(h_slot_swa_src_);
         h_slot_swa_src_ = nullptr;
     }
+    if (h_page_tables_) {
+        cudaFreeHost(h_page_tables_);
+        h_page_tables_ = nullptr;
+    }
+    stream_ = nullptr;
     freep(d_spec_even_ckv_);
     freep(d_spec_even_cscore_);
     freep(d_spec_even_pos_);
@@ -118,6 +127,7 @@ void Ds41KvPool::destroy() {
     slot_snap_valid_.clear();
     slot_snap_base_pos_.clear();
     slot_snap_k_.clear();
+    slot_h2d_pending_.clear();
     host_page_tables_.clear();
     free_pages_.clear();
     max_slots_ = num_layers_ = kv_pool_tokens_ = total_pages_ = max_pages_per_slot_ = active_spec_snapshots_ = 0;
@@ -130,40 +140,55 @@ void Ds41KvPool::destroy() {
     }
 }
 
-bool Ds41KvPool::reset_slot(int slot_id) {
+bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     if (slot_id < 0 || slot_id >= max_slots_) return false;
+    const cudaStream_t s = (stream != nullptr) ? stream : stream_;
     if (num_active_forks_ > 0 &&
         (slot_id == forks_[0].src_slot || find_fork_index_by_dst(slot_id) >= 0)) {
-        (void)finish_fork_slots(forks_[0].src_slot, -1, nullptr);
+        (void)finish_fork_slots(forks_[0].src_slot, -1, s);
     }
     slot_seq_len_[slot_id] = 0;
     slot_reset_epoch_[slot_id] += 1ULL;
+    bool ok = true;
+    const size_t row_bytes = static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t);
+    if (h_page_tables_ != nullptr && slot_h2d_pending_[slot_id]) {
+        if (cudaStreamSynchronize(s) != cudaSuccess) ok = false;
+        std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+    }
     for (int src = 0; src < kNumKvSources; ++src) {
         slot_comp_len_[slot_id][src] = 0;
         for (int32_t pg : host_page_tables_[slot_id][src]) {
             if (pg >= 0) free_pages_.push_back(pg);
         }
         host_page_tables_[slot_id][src].clear();
-        int32_t* d_row = d_page_tables_ + (slot_id * kNumKvSources + src) * max_pages_per_slot_;
-        (void)cudaMemset(d_row, 0xFF, static_cast<size_t>(max_pages_per_slot_) * sizeof(int32_t));
+        const size_t row_off = static_cast<size_t>(slot_id * kNumKvSources + src) * max_pages_per_slot_;
+        if (h_page_tables_ != nullptr) {
+            std::memset(h_page_tables_ + row_off, 0xFF, row_bytes);
+        }
+        int32_t* d_row = d_page_tables_ + row_off;
+        if (cudaMemsetAsync(d_row, 0xFF, row_bytes, s) != cudaSuccess) ok = false;
     }
-    (void)cudaMemset(d_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t));
-    (void)cudaMemset(d_snap_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t));
-    (void)cudaMemset(d_slot_snap_base_ + slot_id, 0xFF, sizeof(int32_t));
+    if (cudaMemsetAsync(d_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t), s) != cudaSuccess) ok = false;
+    if (cudaMemsetAsync(d_snap_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t), s) != cudaSuccess) ok = false;
+    if (cudaMemsetAsync(d_slot_snap_base_ + slot_id, 0xFF, sizeof(int32_t), s) != cudaSuccess) ok = false;
     if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
         h_slot_swa_src_[slot_id] = static_cast<int32_t>(slot_id);
-        (void)cudaMemcpy(d_slot_swa_src_ + slot_id, h_slot_swa_src_ + slot_id,
-                         sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (cudaMemcpyAsync(d_slot_swa_src_ + slot_id, h_slot_swa_src_ + slot_id,
+                            sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            ok = false;
+        }
     }
-    (void)cudaMemset(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
-                     0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t));
+    if (cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
+                        0xFF, 3 * kMaxSpecEvenSlots * sizeof(int32_t), s) != cudaSuccess) {
+        ok = false;
+    }
     if (slot_snap_valid_[slot_id]) {
         slot_snap_valid_[slot_id] = 0u;
         if (active_spec_snapshots_ > 0) --active_spec_snapshots_;
     }
     slot_snap_base_pos_[slot_id] = -1;
     slot_snap_k_[slot_id] = 0;
-    return true;
+    return ok;
 }
 
 bool Ds41KvPool::snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream) {
@@ -257,6 +282,7 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
             slot_id, new_len);
 
         // 3. Truncate compressed KV lengths and return freed trailing pages to `free_pages_`
+        bool any_page_shrunk = false;
         for (int src = 0; src < kNumKvSources; ++src) {
             const int ratio = kKvCompressRatios[src];
             const int new_comp = new_len / ratio;
@@ -265,11 +291,16 @@ bool Ds41KvPool::truncate_slot(int slot_id, int new_len, cudaStream_t stream, bo
             auto& tbl = host_page_tables_[slot_id][src];
             const int old_pages = static_cast<int>(tbl.size());
             if (old_pages > need_pages) {
+                any_page_shrunk = true;
                 kv_layout::kv_release_tail(tbl, free_pages_, need_pages);
                 int32_t* d_freed = d_page_tables_ + (slot_id * kNumKvSources + src) * max_pages_per_slot_ + need_pages;
                 (void)cudaMemsetAsync(d_freed, 0xFF,
                                       static_cast<size_t>(old_pages - need_pages) * sizeof(int32_t), stream);
             }
+        }
+        if (any_page_shrunk && h_page_tables_ != nullptr && slot_h2d_pending_[slot_id]) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
         }
 
         slot_seq_len_[slot_id] = new_len;
@@ -300,14 +331,35 @@ bool Ds41KvPool::ensure_compressed_capacity(int slot_id, int src_idx, int min_co
     const int add = need_pages - old_pages;
     if (static_cast<int>(free_pages_.size()) < add) return false;
 
+    const size_t entry_off = static_cast<size_t>(slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
+    int32_t* h_dst = (h_page_tables_ != nullptr) ? (h_page_tables_ + entry_off) : nullptr;
     for (int i = 0; i < add; ++i) {
-        tbl.push_back(free_pages_.back());
+        const int32_t pg = free_pages_.back();
         free_pages_.pop_back();
+        tbl.push_back(pg);
+        if (h_dst != nullptr) h_dst[i] = pg;
     }
-    int32_t* d_dst = d_page_tables_ + (slot_id * kNumKvSources + src_idx) * max_pages_per_slot_ + old_pages;
-    return cudaMemcpyAsync(d_dst, tbl.data() + old_pages,
-                           static_cast<size_t>(add) * sizeof(int32_t),
-                           cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    int32_t* d_dst = d_page_tables_ + entry_off;
+    const size_t bytes = static_cast<size_t>(add) * sizeof(int32_t);
+    cudaError_t err = cudaSuccess;
+    if (h_dst != nullptr) {
+        err = cudaMemcpyAsync(d_dst, h_dst, bytes, cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess) {
+            slot_h2d_pending_[slot_id] = 1u;
+        }
+    } else {
+        err = cudaMemcpyAsync(d_dst, tbl.data() + old_pages, bytes, cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(stream);
+    }
+    if (err != cudaSuccess) {
+        for (int i = add - 1; i >= 0; --i) {
+            free_pages_.push_back(tbl.back());
+            tbl.pop_back();
+            if (h_dst != nullptr) h_dst[i] = -1;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool Ds41KvPool::prepare_fork_slots(
@@ -342,7 +394,7 @@ bool Ds41KvPool::prepare_fork_slots(
     }
     for (int f = 0; f < num_forks; ++f) {
         if (slot_seq_len_[fork_slots[f]] > 0) {
-            if (!reset_slot(fork_slots[f])) return false;
+            if (!reset_slot(fork_slots[f], stream)) return false;
         }
     }
 
@@ -362,6 +414,20 @@ bool Ds41KvPool::prepare_fork_slots(
     }
     if (static_cast<int>(free_pages_.size()) < total_new_pages) {
         return false;
+    }
+
+    if (h_page_tables_ != nullptr) {
+        bool need_sync = false;
+        for (int f = 0; f < num_forks; ++f) {
+            if (slot_h2d_pending_[fork_slots[f]]) {
+                need_sync = true;
+                break;
+            }
+        }
+        if (need_sync) {
+            if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+            std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u);
+        }
     }
 
     const size_t carry_slot_elems = 3u * kHeadDim;
@@ -454,10 +520,23 @@ bool Ds41KvPool::prepare_fork_slots(
                 }
             }
 
-            int32_t* d_row = d_page_tables_ + (fork_slot * kNumKvSources + src) * max_pages_per_slot_;
+            const size_t row_off = static_cast<size_t>(fork_slot * kNumKvSources + src) * max_pages_per_slot_;
+            int32_t* d_row = d_page_tables_ + row_off;
             if (nd > 0) {
-                if (cudaMemcpyAsync(d_row, dst_tbl.data(), static_cast<size_t>(nd) * sizeof(int32_t),
-                                    cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+                const size_t bytes = static_cast<size_t>(nd) * sizeof(int32_t);
+                cudaError_t cpy_err = cudaSuccess;
+                if (h_page_tables_ != nullptr) {
+                    int32_t* h_row = h_page_tables_ + row_off;
+                    std::memcpy(h_row, dst_tbl.data(), bytes);
+                    cpy_err = cudaMemcpyAsync(d_row, h_row, bytes, cudaMemcpyHostToDevice, stream);
+                    if (cpy_err == cudaSuccess) {
+                        slot_h2d_pending_[fork_slot] = 1u;
+                    }
+                } else {
+                    cpy_err = cudaMemcpyAsync(d_row, dst_tbl.data(), bytes, cudaMemcpyHostToDevice, stream);
+                    if (cpy_err == cudaSuccess) cpy_err = cudaStreamSynchronize(stream);
+                }
+                if (cpy_err != cudaSuccess) {
                     (void)finish_fork_slots(src_slot, -1, stream);
                     return false;
                 }

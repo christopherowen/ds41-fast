@@ -598,12 +598,13 @@ public:
         int max_slots,
         int kv_pool_tokens,
         int num_layers = kNumLayers,
-        int max_model_len = kMaxCtx
+        int max_model_len = kMaxCtx,
+        cudaStream_t stream = nullptr
     );
     void destroy();
 
     // Slot lifecycle (0 <= slot_id < max_slots)
-    bool reset_slot(int slot_id);
+    bool reset_slot(int slot_id, cudaStream_t stream = nullptr);
     bool snapshot_slot_for_spec(int slot_id, int max_draft_k, cudaStream_t stream);
     bool truncate_slot(int slot_id, int new_len, cudaStream_t stream = nullptr, bool device_committed = false);
     bool queue_c1_rollback(const c1_pipe::Plan& plan, c1_pipe::Device* dev, cudaStream_t stream);
@@ -685,6 +686,8 @@ private:
     __nv_bfloat16* d_idx_k_pool_   = nullptr;
     ds41::longctx::PackedIndexPage* d_idx_k_packed_pool_ = nullptr;
     int32_t*       d_page_tables_  = nullptr;
+    int32_t*       h_page_tables_  = nullptr; // Pinned host mirror [max_slots, 4, max_pages_per_slot] for safe async H2D
+    cudaStream_t   stream_         = nullptr;
     float*         d_carry_ckv_    = nullptr;
     float*         d_carry_cscore_ = nullptr;
     int32_t*       d_carry_pos_    = nullptr;
@@ -709,6 +712,7 @@ private:
     std::vector<uint8_t> slot_snap_valid_;
     std::vector<int> slot_snap_base_pos_;
     std::vector<int> slot_snap_k_;
+    std::vector<uint8_t> slot_h2d_pending_;
 
     // Pass 15G / Pass 16N: Active F <= 4 fork COW state (strictly released by finish_fork_slots / reset_slot / destroy)
     struct ForkSlotEntry {

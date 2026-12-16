@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.7.2 — 2026-12-16
+
+Hardens tool-call streaming, HTTP handling and shutdown, adds stop sequences, and qualifies opt-in multi-turn prefix caching.
+
+**Upgrading from v0.6.0 / v0.7.0 / v0.7.1:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Streaming DSML Parser & SSE Parity
+
+Fixes all 7 findings from the v0.7.1 audit, plus a second hardening round.
+
+- The parser stops at the earliest matching boundary across parameter, invoke, calls and nested-opener tags.
+- Malformed and partial headers are handled as truncation. The parser never synthesizes valid JSON from them.
+- Unterminated string parameters flush deterministically.
+- Leading and trailing whitespace is handled the same with tools on or off, without the 64-byte cap.
+- Non-streaming Anthropic responses keep content blocks in order, including `[text, tool_use, text]`.
+- `truncated_tool_call` takes precedence when choosing the finish reason.
+
+### HTTP/1.1 & API
+
+- **Chunked requests:** `Transfer-Encoding: chunked` bodies are decoded with size limits. Conflicting headers get HTTP `400`, per RFC 9112.
+- **Stop sequences:** OpenAI `stop` and Anthropic `stop_sequences`, with batch-invariant matching of overlapping stops, early slot cancellation and exact `completion_tokens` usage.
+- **Anthropic defaults:** `max_tokens=8192` and `temperature=1.0`. If a request omits `temperature` and sets `top_p<1` or `top_k>0`, decoding falls back to greedy.
+- **Anthropic thinking controls:** `thinking.budget_tokens` and `output_config.effort`.
+
+### Operations & Runtime
+
+- `SIGINT` and `SIGTERM` now shut down gracefully, coordinating the rank-0 drain, `EngineDriver::shutdown()`, `ds41_engine_destroy()` and worker `CmdShutdown` cleanup.
+- Removed the per-step `engine.metrics()` FFI mutex lock from `driver_loop`.
+- Prompt encoding merges consecutive leading `system` and `developer` messages and preserves `prev_text` after `render_tools`.
+- The `tokenizer.json` loader strictly validates UTF-16 surrogates and UTF-8 boundaries, and propagates errors.
+- `Ds41KvPool` stages page-table H2D copies in pinned memory, rolls back on CUDA errors and runs `reset_slot` asynchronously in stream order.
+- Added an offline GitHub Actions workflow (`.github/workflows/ci.yml`).
+
+### Verified live on four Sparks
+
+**`speedbench` quick:** 30 prompts × 3 seeds, `T=1.0`, `top_p=1.0`, thinking on. 90/90 valid decodes, `0` failed, `0` buffered tool-call spikes, 2/2 sentinels byte-identical with 0.334% drift.
+
+- ALL: **92.2 tok/s** geomean, `91.4` median, `90.2` aggregate, `116.9 ms` median TTFT, `2.95` tok/step.
+- Geomean by category: agentic `113.9`, structured `104.2`, code `100.1`, long context `90.3`, multilingual `79.8`, prose `79.6`.
+- `agentic-01` now streams live at 135–190 tok/s with about 500 ms TTFT instead of buffering.
+
+**Multi-turn prefix caching:** `DS41_PREFIX_PARK=1` with `BINV=1`, `0-ULP` bit-exact against `DS41_PREFIX_PARK=0` cold runs. It stays off in the example config. See [how to enable it](docs/running.md#multi-turn-prefix-caching).
+
+| Prompt | Cold TTFT | Cached TTFT | Speedup |
+| :--- | ---: | ---: | ---: |
+| 18K | 1,592&nbsp;ms | 82.8&nbsp;ms | 19.2× |
+| 57.5K | 3,939&nbsp;ms | 92.5&nbsp;ms | 42.6× |
+| 20K + 301 new tokens | 1,628&nbsp;ms | 257&nbsp;ms | 6.3× |
+| 64K + 301 new tokens | 4,344&nbsp;ms | 270&nbsp;ms | 16.1× |
+
+With caching on, `qualify` passed (8/8 at T=0, 8/8 and solo=C8 at T=1.0), Needle passed at 118K and 460K, and C64 isolation held at 64/64 with 0 cross-leaks. Free RAM was 5.05–6.17&nbsp;GiB per node, and RDMA `packet_seq_err` stayed at `delta=0` on 16/16 counters.
+
 ## v0.7.1 — 2026-12-16
 
 Adds live incremental SSE streaming for OpenAI tool calls and Anthropic `/v1/messages`, and modularizes the CUDA runtime and engine sources into thematic fragments.
@@ -21,7 +73,7 @@ Adds live incremental SSE streaming for OpenAI tool calls and Anthropic `/v1/mes
 
 Adds two opt-in features: native Vision and Weightless GLP steering. Both are off by default, and stock text serving is unchanged.
 
-**Upgrading from v0.6.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060).
+**Upgrading from v0.6.0:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
 
 ### Native Vision (`--vision`)
 

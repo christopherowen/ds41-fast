@@ -112,7 +112,7 @@ bool Ds41Tp4Runtime::init(
     }
 
     const int n_layers_kv = std::max(1, std::min(kNumLayers, cfg_.end_layer));
-    if (!kv_pool_.init(cfg_.max_slots, cfg_.kv_pool_tokens, n_layers_kv, cfg_.max_model_len)) {
+    if (!kv_pool_.init(cfg_.max_slots, cfg_.kv_pool_tokens, n_layers_kv, cfg_.max_model_len, stream_)) {
         if (err_out) *err_out = "Failed to initialize Ds41KvPool";
         destroy();
         return false;
