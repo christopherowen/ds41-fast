@@ -561,7 +561,7 @@ inline int sys_io_uring_enter_timeout(int fd,
     struct io_uring_getevents_arg arg{};
     arg.sigmask    = 0u;
     arg.sigmask_sz = _NSIG / 8;
-    arg.pad        = 0u;
+    // arg{} zero-initializes the third field (pad on Linux <=6.10, min_wait_usec on 6.11+).
     arg.ts         = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ts));
     return static_cast<int>(::syscall(
         __NR_io_uring_enter, fd, to_submit, min_complete,
