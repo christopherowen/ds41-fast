@@ -4,8 +4,8 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.2** (2026-12-16) ·
-[Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
+**Current version · v0.7.3** (2026-12-16) ·
+[Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Tuning](docs/tuning.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
 
@@ -129,7 +129,7 @@ See [quality checks](docs/quality.md) for the method and [historical benchmarks]
 
 Run every block in order, in one Bash session, at the repository root on **rank 0**.
 
-**Upgrading from v0.6.0, v0.7.0 or v0.7.1?** Keep your packs. [Rebuild and deploy the binary and library](docs/running.md#upgrading-from-v060-or-v07x) together on all four nodes, then relaunch.
+**Upgrading from v0.6.0 or v0.7.x?** Keep your packs. [Rebuild and deploy the binary and library](docs/running.md#upgrading-from-v060-or-v07x) together on all four nodes, then relaunch.
 
 **Before you start:**
 
@@ -277,6 +277,7 @@ scripts/cluster_4x_stop.sh --config cluster.conf
 | Topic | Document |
 | :--- | :--- |
 | Operations | [docs/running.md](docs/running.md) |
+| Configuration and tuning | [docs/tuning.md](docs/tuning.md) |
 | Architecture | [docs/architecture.md](docs/architecture.md) |
 | Quality and verification | [docs/quality.md](docs/quality.md) |
 | Native Vision | [docs/vision.md](docs/vision.md) |

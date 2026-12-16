@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.7.3 — 2026-12-16
+
+Aligns the Weightless GLP `hc_fold_pre_engram` fold site, consolidates shared CUDA primitives with 0-byte SASS diff on GB10, renames internal pass-numbered headers, promotes the verified TP4 tuning flags to built-in defaults, and expands CI with ASan/UBSan and Clippy.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Weightless GLP
+
+- Aligned the `hc_fold_pre_engram` pre-Engram fold site in `src/runtime/27_layer_forward.cuh` and `src/runtime/29_decode_forward.cuh` to the previous layer's FFN write (`layer_id - 1`) so pre-Engram steering vectors match the intended layer index across prefill, eager decode, and CUDA Graphs.
+
+### Codebase Maintainability & Defaults
+
+- **Shared CUDA primitives (`include/ds41_cuda_primitives.cuh`):** consolidated 21 shared UE8M0, FP8, and L2 cache-policy helpers into `namespace ds41::prim`, removing 135 duplicate definitions across 25 files (`-782` net lines) with verified 0-byte normalized `cuobjdump -sass` diff on GB10 (`sm_121a`).
+- **Semantic header & fixture names:** renamed 40 pass-numbered headers in `include/` (leaving 0 pass-numbered headers in `include/`) and 3 test fixtures in `tests/` to descriptive names across 147 referencing files.
+- **Built-in TP4 defaults & tuning reference:** promoted the 31 verified TP4 lossless `DS41_*` flags to C++/CUDA defaults (all remain overridable by env var), shrinking `DS41_ENV` in `scripts/cluster.conf.example` from 48 entries to 3 operational overrides (`DS41_SPEC_K`, `DS41_ENGRAM_CACHE_MIB`, `DS41_DRIVER_BURST_CAP_US`). Added [docs/tuning.md](docs/tuning.md) and `tests/test_default_flags_parity_host.cpp`.
+
+### CI & Build Hardening
+
+- Added a parallel `sanitizers` GitHub Actions job running 9 host suites under ASan+LSan+UBSan (`make test-asan`, `-fno-sanitize-recover=all`), plus a Rust `cargo clippy --locked` gate, `bash -n scripts/*.sh`, and a tracked-file hygiene check.
+- Added explicit `libclang-rt` runtime installation in CI, Makefile prerequisite tracking for `ds41_cuda_primitives.cuh` and default-parity headers, and strict `"1"`-only parsing for `DS41_PP_W1W3_P43A`.
+
 ## v0.7.2 — 2026-12-16
 
 Hardens tool-call streaming, HTTP handling and shutdown, adds stop sequences, and qualifies opt-in multi-turn prefix caching.
