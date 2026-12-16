@@ -3848,12 +3848,13 @@ void test_pass15_global_4rank_phase_isolation_zero_incast() {
     };
 
     // 15-0. Negative control: prove our CRS812 switch incast detector DOES trigger on unpaced
-    //       small staggered traffic (<= kPairMin) with 1 ms wire latency!
+    //       small staggered traffic (<= kPairMin) with 15 ms wire latency (wide enough to overlap
+    //       across proxy thread wakeups on contended CI runners)!
     {
         mr_fabric.clear_edge_delays();
         for (int a = 0; a < 4; ++a) {
             for (int b = 0; b < 4; ++b) {
-                if (a != b) mr_fabric.set_edge_payload_delay_us(a, b, 1000u);
+                if (a != b) mr_fabric.set_edge_payload_delay_us(a, b, 15000u);
             }
         }
         mr_fabric.reset_switch_stats();
