@@ -423,7 +423,7 @@ void test_binv1_and_tvd0_exactness() {
             // Boost a subset of trials so all 7 tokens actually get accepted (exercises tail depths 5, 6 & bonus 7!)
             if (trial < 12) {
                 for (int j = 0; j < 7; ++j) {
-                    tgt_logits[static_cast<size_t>(j * V + drafts7[j])] += 14.0f;
+                    tgt_logits[static_cast<size_t>(j * V + drafts7[j])] += 20.0f;
                 }
             }
 
