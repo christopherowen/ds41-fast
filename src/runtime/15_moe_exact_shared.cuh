@@ -683,10 +683,12 @@ __global__ __launch_bounds__(256, 2) void rt_shared_w1w3_swiglu_quant_kernel(
     }
 
     auto swiglu_bf16 = [](float ga, float ua) -> float {
-        float g_c = fminf(ga, kSwiGluLimit);
-        float u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
+        float g_bf = __bfloat162float(__float2bfloat16_rn(ga));
+        float u_bf = __bfloat162float(__float2bfloat16_rn(ua));
+        float g_c = fminf(g_bf, kSwiGluLimit);
+        float u_c = fmaxf(-kSwiGluLimit, fminf(u_bf, kSwiGluLimit));
         float silu_g = g_c / (1.0f + expf(-g_c));
-        return __bfloat162float(__float2bfloat16(__fmul_rn(silu_g, u_c)));
+        return __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu_g, u_c)));
     };
 
     auto emit_row = [&](int lr, int mi, bool hi) {
@@ -937,10 +939,12 @@ __global__ __launch_bounds__(128, (M_SUB <= 2 ? 3 : 1)) void rt_shared_w1w3_swig
     }
 
     auto swiglu_bf16 = [](float ga, float ua) -> float {
-        float g_c = fminf(ga, kSwiGluLimit);
-        float u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
+        float g_bf = __bfloat162float(__float2bfloat16_rn(ga));
+        float u_bf = __bfloat162float(__float2bfloat16_rn(ua));
+        float g_c = fminf(g_bf, kSwiGluLimit);
+        float u_c = fmaxf(-kSwiGluLimit, fminf(u_bf, kSwiGluLimit));
         float silu_g = g_c / (1.0f + expf(-g_c));
-        return __bfloat162float(__float2bfloat16(__fmul_rn(silu_g, u_c)));
+        return __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu_g, u_c)));
     };
 
     const int local_c0 = warp_id * 8 + t * 2;
@@ -982,10 +986,12 @@ __global__ void rt_shared_swiglu_clamp_bf16_kernel(
 ) {
     const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (idx >= total_elems) return;
-    float g = fminf(gate[idx], kSwiGluLimit);
-    float u = fmaxf(-kSwiGluLimit, fminf(up[idx], kSwiGluLimit));
+    const float g_bf = __bfloat162float(__float2bfloat16_rn(gate[idx]));
+    const float u_bf = __bfloat162float(__float2bfloat16_rn(up[idx]));
+    float g = fminf(g_bf, kSwiGluLimit);
+    float u = fmaxf(-kSwiGluLimit, fminf(u_bf, kSwiGluLimit));
     float silu_g = g / (1.0f + expf(-g));
-    act_bf16[idx] = __float2bfloat16(__fmul_rn(silu_g, u));
+    act_bf16[idx] = __float2bfloat16_rn(__fmul_rn(silu_g, u));
 }
 
 // Canonical ascending-expert-ID gather-reduce + shared expert add (vectorized float4, ZERO atomics!)

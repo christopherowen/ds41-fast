@@ -2347,9 +2347,11 @@ void router_shared_ldg256(const uint8_t* a, const uint8_t* sa,
             const int lane = tid & 31;
             for (int r = tid >> 5; r < m; r += 4) {
                 const int idx = r * I + group * 32 + lane;
-                const float g = fminf(ld_cg_f32(gu + idx), kSwiGluLimit);
-                const float u = fmaxf(-kSwiGluLimit, fminf(ld_cg_f32(gu + m * I + idx), kSwiGluLimit));
-                const float y = __bfloat162float(__float2bfloat16(__fmul_rn(g / (1.f + expf(-g)), u)));
+                const float ga = __bfloat162float(__float2bfloat16_rn(ld_cg_f32(gu + idx)));
+                const float ua = __bfloat162float(__float2bfloat16_rn(ld_cg_f32(gu + m * I + idx)));
+                const float g = fminf(ga, kSwiGluLimit);
+                const float u = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
+                const float y = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u)));
                 float mx = fabsf(y);
                 #pragma unroll
                 for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));

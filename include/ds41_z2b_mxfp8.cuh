@@ -130,10 +130,11 @@ void coop8(const uint8_t* a, const uint8_t* sa, Z2bView w, const uint16_t* mid,
         if (!last || warp >= m) return;
         const unsigned idx = warp*split + nb*32 + lane;
         const float* gu = static_cast<const float*>(out);
-        const float gate = fminf(decode_fused::detail::ld_cg_f32(gu+idx),kSwiGluLimit);
-        const float up = fmaxf(-kSwiGluLimit,
-            fminf(decode_fused::detail::ld_cg_f32(gu+m*split+idx),kSwiGluLimit));
-        const float x = __bfloat162float(__float2bfloat16(__fmul_rn(gate/(1.f+expf(-gate)),up)));
+        const float ga = __bfloat162float(__float2bfloat16_rn(decode_fused::detail::ld_cg_f32(gu+idx)));
+        const float ua = __bfloat162float(__float2bfloat16_rn(decode_fused::detail::ld_cg_f32(gu+m*split+idx)));
+        const float gate = fminf(ga,kSwiGluLimit);
+        const float up = fmaxf(-kSwiGluLimit,fminf(ua,kSwiGluLimit));
+        const float x = __bfloat162float(__float2bfloat16_rn(__fmul_rn(gate/(1.f+expf(-gate)),up)));
         float peak = fabsf(x);
         #pragma unroll
         for (int off = 16; off; off >>= 1)
