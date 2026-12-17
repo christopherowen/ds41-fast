@@ -4509,7 +4509,7 @@ fn parse_completion_prompt(
         _ => return Err(sampling_error("add_special_tokens", "Expected a boolean", "invalid_parameter")),
     };
     let encode_str = |s: &str| -> (Vec<i32>, Option<String>) {
-        let add_bos = add_special_opt.unwrap_or(true);
+        let add_bos = add_special_opt.unwrap_or(false);
         let mut ids = Vec::new();
         if add_bos {
             ids.push(tokenizer.bos_token_id());
@@ -9787,7 +9787,7 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(resp_nll.starts_with("HTTP/1.1 200 OK"), "{resp_nll}");
         let j_nll = parse_json(resp_nll.split_once("\r\n\r\n").unwrap().1).unwrap();
         let ptoks = j_nll.get("usage").unwrap().get("prompt_tokens").unwrap().as_f64().unwrap() as usize;
-        assert_eq!(ptoks, 12, "BOS + 11 bytes");
+        assert_eq!(ptoks, 11, "raw string completion defaults to add_special_tokens=false");
         let choices = match j_nll.get("choices").unwrap() {
             JsonVal::Arr(a) => a,
             _ => panic!("expected choices array"),
