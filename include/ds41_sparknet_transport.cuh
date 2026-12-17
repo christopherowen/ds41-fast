@@ -112,7 +112,7 @@ private:
 class SparknetTransport {
 public:
     static constexpr int kWorld = 4;
-    static constexpr uint64_t kDefaultHostSlotBytes = 4ull * 1024ull * 1024ull;
+    static constexpr uint64_t kDefaultHostSlotBytes = 32ull * 1024ull * 1024ull;
     static constexpr uint64_t kDefaultTimeoutUs = 10000000ull; // 10 s
 
     using AllgatherFn = std::function<bool(const void* local_in, void* out_all, size_t nbytes)>;
@@ -457,60 +457,43 @@ public:
         constexpr size_t kEntryBytes = 268u;
         std::lock_guard<std::mutex> lk(host_mu_);
 
-        uint64_t tx_counts[4] = {0, 0, 0, 0};
+        uint64_t all_tx[4][4] = {{0}};
         for (int p = 0; p < kWorld; ++p) {
             if (p == cfg_.rank) continue;
             if ((tx_by_dst[static_cast<size_t>(p)].size() % kEntryBytes) != 0u) return false;
-            tx_counts[p] = tx_by_dst[static_cast<size_t>(p)].size() / kEntryBytes;
+            all_tx[cfg_.rank][p] = tx_by_dst[static_cast<size_t>(p)].size() / kEntryBytes;
         }
-        uint64_t rx_counts[4] = {0, 0, 0, 0};
         {
             const uint32_t seq = ++host_seq_;
             const uint32_t slot = seq & 1u;
             uint8_t* send = static_cast<uint8_t*>(host_region_) + host_send_off_ +
                             static_cast<size_t>(slot) * host_slot_bytes_;
-            for (int p = 0; p < kWorld; ++p) {
-                if (p == cfg_.rank) continue;
-                uint64_t hdr[2] = {tx_counts[p], 0ull};
-                std::memcpy(send + static_cast<size_t>(p) * 16u, hdr, 16u);
-            }
-            const uint32_t raw = 16u | SPARKNET_ROCE_MODE_EXCHANGE | SPARKNET_ROCE_MODE_SINGLE_LANE;
-            if (roce_host_op(host_ctx_, seq, raw, kDefaultTimeoutUs) != 0) return false;
-            for (int p = 0; p < kWorld; ++p) {
-                if (p == cfg_.rank) continue;
-                const uint8_t* rx = static_cast<const uint8_t*>(host_region_) + host_recv_off_ +
-                    (static_cast<size_t>(p) * SPARKNET_ROCE_SLOTS + slot) * host_slot_bytes_;
-                std::memcpy(&rx_counts[p], rx, sizeof(uint64_t));
-                if (rx_counts[p] > static_cast<uint64_t>(max_rx_entries_per_peer)) return false;
-            }
-        }
-
-        uint64_t local_max = 0ull;
-        for (int p = 0; p < kWorld; ++p) {
-            if (p == cfg_.rank) continue;
-            local_max = std::max(local_max, std::max(tx_counts[p], rx_counts[p]));
-        }
-        uint64_t global_max = local_max;
-        {
-            const uint32_t seq = ++host_seq_;
-            const uint32_t slot = seq & 1u;
-            uint8_t* send = static_cast<uint8_t*>(host_region_) + host_send_off_ +
-                            static_cast<size_t>(slot) * host_slot_bytes_;
-            uint64_t hdr[2] = {local_max, 0ull};
-            std::memcpy(send, hdr, 16u);
-            if (roce_host_op(host_ctx_, seq, 16u | SPARKNET_ROCE_MODE_SINGLE_LANE, kDefaultTimeoutUs) != 0) {
+            std::memcpy(send, all_tx[cfg_.rank], sizeof(all_tx[cfg_.rank]));
+            if (roce_host_op(host_ctx_, seq, 32u | SPARKNET_ROCE_MODE_SINGLE_LANE, kDefaultTimeoutUs) != 0) {
                 return false;
             }
             for (int p = 0; p < kWorld; ++p) {
                 if (p == cfg_.rank) continue;
                 const uint8_t* rx = static_cast<const uint8_t*>(host_region_) + host_recv_off_ +
                     (static_cast<size_t>(p) * SPARKNET_ROCE_SLOTS + slot) * host_slot_bytes_;
-                uint64_t peer_max = 0ull;
-                std::memcpy(&peer_max, rx, sizeof(uint64_t));
-                global_max = std::max(global_max, peer_max);
+                std::memcpy(all_tx[p], rx, sizeof(all_tx[p]));
             }
         }
+        uint64_t rx_counts[4] = {0, 0, 0, 0};
+        uint64_t global_max = 0ull;
+        for (int r = 0; r < kWorld; ++r) {
+            for (int q = 0; q < kWorld; ++q) {
+                if (r == q) continue;
+                if (all_tx[r][q] > global_max) global_max = all_tx[r][q];
+            }
+        }
+        for (int p = 0; p < kWorld; ++p) {
+            if (p == cfg_.rank) continue;
+            rx_counts[p] = all_tx[p][cfg_.rank];
+            if (rx_counts[p] > static_cast<uint64_t>(max_rx_entries_per_peer)) return false;
+        }
         if (global_max == 0ull) return true;
+        const uint64_t (&tx_counts)[4] = all_tx[cfg_.rank];
 
         const size_t max_chunk_bytes = static_cast<size_t>(host_slot_bytes_ / 4u) & ~15ull;
         const size_t max_chunk_entries = max_chunk_bytes / kEntryBytes;
@@ -536,9 +519,6 @@ public:
                     std::memcpy(p_send,
                                 tx_by_dst[static_cast<size_t>(p)].data() + static_cast<size_t>(off_e) * kEntryBytes,
                                 valid_tx * kEntryBytes);
-                }
-                if (valid_tx * kEntryBytes < wire) {
-                    std::memset(p_send + valid_tx * kEntryBytes, 0, wire - valid_tx * kEntryBytes);
                 }
             }
             const uint32_t raw = wire | SPARKNET_ROCE_MODE_EXCHANGE |
