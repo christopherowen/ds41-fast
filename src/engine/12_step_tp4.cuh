@@ -53,7 +53,8 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
             std::vector<int32_t> toks(
                 engine->slot_history[static_cast<size_t>(slot)].begin(),
                 engine->slot_history[static_cast<size_t>(slot)].begin() + cur_seq);
-            parked_ok = engine->parked_mgr.park_slot(slot, std::move(toks), std::move(ckpts));
+            parked_ok = engine->parked_mgr.park_slot_in_namespace(
+                slot, std::move(toks), std::move(ckpts), it->second.cache_namespace_id);
         }
     }
 
@@ -207,8 +208,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         engine->metrics.emitted_tokens_total += 1;
 
-        const bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-        const uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1u : 2u) : 0u;
+        const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+        const bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+        const uint8_t reason = done ? (hit_eos ? 1u : 2u) : 0u;
         produced.push_back({id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
         if (done) {
             if (engine->end_early_enabled) {
@@ -495,8 +497,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 engine->metrics.emitted_tokens_total += 1;
 
-                const bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-                const uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1u : 2u) : 0u;
+                const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+                const bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+                const uint8_t reason = done ? (hit_eos ? 1u : 2u) : 0u;
                 produced.push_back({sl.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
                 if (done) {
                     if (engine->end_early_enabled) {
@@ -690,8 +693,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 engine->metrics.emitted_tokens_total += 1;
 
-                const bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-                const uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1u : 2u) : 0u;
+                const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+                const bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+                const uint8_t reason = done ? (hit_eos ? 1u : 2u) : 0u;
                 produced.push_back({pm.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
                 if (done) {
                     if (engine->end_early_enabled) {
@@ -839,8 +843,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 engine->metrics.emitted_tokens_total += 1;
 
-                const bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-                const uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1u : 2u) : 0u;
+                const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+                const bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+                const uint8_t reason = done ? (hit_eos ? 1u : 2u) : 0u;
                 produced.push_back({id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
                 if (done) {
                     if (engine->end_early_enabled) {
@@ -3147,7 +3152,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 dec_slots.size() == 1 && B_snap == 1 && neural_slot_ids.size() == 1 &&
                 !dec_slots[0].use_block_verify) {
                 const auto& req = engine->reqs.at(dec_slots[0].req_id);
-                pipe_cmd = ds41::c1_pipe::flags(max_k_neural, req.params.max_tokens - req.generated);
+                if (!req.ignore_eos) {
+                    pipe_cmd = ds41::c1_pipe::flags(max_k_neural, req.params.max_tokens - req.generated);
+                }
             }
             if (engine->cluster.is_active()) {
                 auto tb = dp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3547,9 +3554,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     r.sam.append_tokens(&tok, 1);
                     r.copy_drafter.add_source_tokens(&tok, 1);
 
+                    const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
                     const uint8_t reason = packet
                         ? (j + 1 == stream_count ? packet->reason : 0)
-                        : (tok == ds41::kEosTokenId ? 1 : (r.generated >= r.params.max_tokens ? 2 : 0));
+                        : (hit_eos ? 1 : (r.generated >= r.params.max_tokens ? 2 : 0));
                     const bool done = reason != 0;
                     const uint8_t from_copy =
                         (is_accepted_draft && (sds.used_copy_draft || (!took_sibling && j >= sds.k_neural))) ? 1u : 0u;

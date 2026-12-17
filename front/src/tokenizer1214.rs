@@ -1176,6 +1176,13 @@ impl BpeTokenizer1214 {
         flush_utf8_streaming(pending_bytes, is_done, out_delta);
     }
 
+    pub fn bos_token_id(&self) -> i32 {
+        self.special_vocab
+            .get(crate::encoding1214::BOS_TOKEN)
+            .copied()
+            .unwrap_or(0)
+    }
+
     #[allow(dead_code)]
     pub fn vocab_size(&self) -> usize {
         self.vocab.len() + self.special_vocab.len()

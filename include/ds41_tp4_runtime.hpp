@@ -1730,6 +1730,22 @@ public:
         std::string* err_out = nullptr
     );
 
+    // Exact distributed FP64 prompt log-probabilities over rows [0..M) of the most recent
+    // non-CED forward_tokens(..., skip_lm_head=true, prompt_total_len=0) call.
+    // For each row m in [0..M), computes log P(target_ids[m] | h_m) using chunked exact BF16 LM head
+    // and FP64 distributed log-softmax across all TP ranks (no decode hot-path overhead).
+    // When `sample_last` is true, computes greedy argmax on row M-1 into `*out_last_token_id` and
+    // sets `out_logprobs[M-1]` (and `*out_last_logprob`) to log P(last_token | h_{M-1}).
+    bool compute_chunk_prompt_logprobs(
+        const int32_t* target_ids,
+        int M,
+        float* out_logprobs,
+        bool sample_last,
+        int32_t* out_last_token_id = nullptr,
+        float* out_last_logprob = nullptr,
+        std::string* err_out = nullptr
+    );
+
     // Pass 27A: Zero-sync pinned host readout of representative MoE layer router top-6 expert IDs
     // from the most recent decode `forward_tokens` call on Rank 0 (`M <= kMaxTetrisM`, 3 KiB piggyback D2H).
     bool get_last_tetris_row_eids(

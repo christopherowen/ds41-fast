@@ -678,6 +678,21 @@ ds41_status_t step_worker_locked(ds41_engine_t* engine) {
             }
             return DS41_OK;
         }
+        case WorkerPollStatus::CmdPromptLogprobs: {
+            if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() || token_ids.empty()) {
+                return DS41_ERR_INTERNAL;
+            }
+            const int M = static_cast<int>(token_ids.size());
+            const bool sample_last = (fwd_flags & 1u) != 0u;
+            std::string lperr;
+            if (!engine->tp4_runtime.compute_chunk_prompt_logprobs(
+                    token_ids.data(), M, nullptr, sample_last, nullptr, nullptr, &lperr)) {
+                std::fprintf(stderr, "[ds41_engine] worker rank=%u compute_chunk_prompt_logprobs failed: %s\n",
+                             engine->cfg.rank, lperr.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            return DS41_OK;
+        }
         case WorkerPollStatus::CmdBlockVerify: {
             if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized() || bv_reqs.empty()) {
                 return DS41_ERR_INTERNAL;

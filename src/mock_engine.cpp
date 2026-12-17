@@ -7,9 +7,11 @@
 #include "ds41_spec.hpp"
 #include "ds41_vision_inject.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -23,8 +25,15 @@ struct MockReq {
     int32_t generated = 0;
     int32_t prefill_done = 0;
     bool cancelled = false;
+    bool ignore_eos = false;
+    uint64_t cache_namespace_id = 0ULL;
     ds41::CedKvStateMachine kv;
     ds41::SkeletonSamIndex sam;
+};
+
+struct MockParkedEntry {
+    uint64_t namespace_id = 0ULL;
+    std::vector<int32_t> prompt;
 };
 
 struct ds41_engine_t {
@@ -35,6 +44,7 @@ struct ds41_engine_t {
     uint64_t cache_namespace_id = ds41::glp::kStockCacheNamespaceId;
     std::mutex mu;
     std::unordered_map<uint64_t, MockReq> reqs;
+    std::deque<MockParkedEntry> parked;
     ds41_metrics_t metrics{};
 };
 
@@ -129,13 +139,21 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
     return DS41_OK;
 }
 
-ds41_status_t ds41_engine_submit(
+ds41_status_t ds41_engine_submit_ex(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
     const int32_t* prompt_tokens,
-    size_t prompt_len
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
 ) {
+    if (out_cached_tokens) *out_cached_tokens = 0u;
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) return DS41_ERR_INVALID_ARG;
+    if (opts) {
+        for (size_t i = 0; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
+    }
     const char* sample_err = nullptr;
     if (!ds41::validate_tp4_sampling_contract(params->temperature, params->top_p, params->top_k, &sample_err)) {
         return DS41_ERR_INVALID_ARG;
@@ -145,13 +163,62 @@ ds41_status_t ds41_engine_submit(
     if (engine->reqs.size() >= engine->cfg.max_slots) return DS41_ERR_ADMISSION;
     if (engine->reqs.count(params->request_id)) return DS41_ERR_INVALID_ARG;
 
+    const uint64_t req_ns = ds41::ParkedSlotPrefixManager::effective_namespace_id(
+        engine->cache_namespace_id, opts ? opts->cache_salt_hash : 0ULL);
+    uint32_t cached = 0u;
+    if (engine->cfg.reuse_exact && prompt_len > 0) {
+        for (const auto& pk : engine->parked) {
+            if (pk.namespace_id != req_ns) continue;
+            if (pk.prompt.size() == prompt_len &&
+                std::memcmp(pk.prompt.data(), prompt_tokens, prompt_len * sizeof(int32_t)) == 0) {
+                cached = static_cast<uint32_t>(prompt_len);
+                engine->metrics.prefix_cache_hits++;
+                break;
+            }
+        }
+    }
+    if (out_cached_tokens) *out_cached_tokens = cached;
+
     MockReq r;
     r.params = *params;
+    r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
+    r.cache_namespace_id = req_ns;
     if (r.params.top_k < 0) r.params.top_k = 0;
     r.prompt.assign(prompt_tokens, prompt_tokens + prompt_len);
     r.sam.append_tokens(prompt_tokens, prompt_len);
     engine->reqs.emplace(params->request_id, std::move(r));
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
+    return DS41_OK;
+}
+
+ds41_status_t ds41_engine_submit(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len
+) {
+    return ds41_engine_submit_ex(engine, params, prompt_tokens, prompt_len, nullptr, nullptr);
+}
+
+ds41_status_t ds41_engine_prompt_logprobs(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob
+) {
+    if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) return DS41_ERR_INVALID_ARG;
+    const uint32_t max_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;
+    if (prompt_len >= static_cast<size_t>(max_len)) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
+    for (size_t i = 1u; i < prompt_len; ++i) {
+        const float bucket = static_cast<float>((prompt_tokens[i] & 63) + 1) * 0.05f;
+        out_logprobs[i] = -0.75f - bucket;
+    }
+    if (out_next_token_id) *out_next_token_id = 32 + static_cast<int32_t>(prompt_len % 90u);
+    if (out_next_logprob) *out_next_logprob = -0.42f;
     return DS41_OK;
 }
 
@@ -282,13 +349,23 @@ ds41_status_t ds41_engine_step(
 
         engine->metrics.emitted_tokens_total += 1;
 
-        bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-        uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1 : 2) : 0;
+        const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+        bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+        uint8_t reason = done ? (hit_eos ? 1 : 2) : 0;
         out_tokens[(*out_count)++] = {al.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0};
         if (done) finished_ids.push_back(al.request_id);
     }
 
-    for (uint64_t id : finished_ids) engine->reqs.erase(id);
+    for (uint64_t id : finished_ids) {
+        auto it = engine->reqs.find(id);
+        if (it != engine->reqs.end()) {
+            if (!it->second.cancelled && engine->cfg.reuse_exact && !it->second.prompt.empty()) {
+                engine->parked.push_back({it->second.cache_namespace_id, it->second.prompt});
+                if (engine->parked.size() > 16u) engine->parked.pop_front();
+            }
+            engine->reqs.erase(it);
+        }
+    }
     engine->metrics.steps_total++;
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     uint32_t kv_sum = 0;

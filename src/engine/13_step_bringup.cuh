@@ -111,8 +111,9 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
 
         engine->metrics.emitted_tokens_total += 1;
 
-        bool done = (r.generated >= r.params.max_tokens) || (tok == ds41::kEosTokenId);
-        uint8_t reason = done ? ((tok == ds41::kEosTokenId) ? 1 : 2) : 0;
+        const bool hit_eos = !r.ignore_eos && (tok == ds41::kEosTokenId);
+        bool done = (r.generated >= r.params.max_tokens) || hit_eos;
+        uint8_t reason = done ? (hit_eos ? 1 : 2) : 0;
         produced.push_back({al.request_id, tok, static_cast<uint8_t>(done ? 1 : 0), reason, 0, 0});
         if (done) finished_ids.push_back(al.request_id);
     }

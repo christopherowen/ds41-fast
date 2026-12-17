@@ -123,6 +123,14 @@ pub struct Ds41ReqParams {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct Ds41SubmitOpts {
+    pub cache_salt_hash: u64,
+    pub ignore_eos: u8,
+    pub reserved: [u8; 7],
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Ds41ImageInput {
     pub patches_f32: *const f32,
@@ -172,6 +180,22 @@ type FnCreate = unsafe extern "C" fn(*const Ds41InitCfg, *mut *mut c_void) -> i3
 type FnDestroy = unsafe extern "C" fn(*mut c_void);
 type FnInfo = unsafe extern "C" fn(*const c_void, *mut Ds41EngineInfo) -> i32;
 type FnSubmit = unsafe extern "C" fn(*mut c_void, *const Ds41ReqParams, *const i32, usize) -> i32;
+type FnSubmitEx = unsafe extern "C" fn(
+    *mut c_void,
+    *const Ds41ReqParams,
+    *const i32,
+    usize,
+    *const Ds41SubmitOpts,
+    *mut u32,
+) -> i32;
+type FnPromptLogprobs = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    usize,
+    *mut f32,
+    *mut i32,
+    *mut f32,
+) -> i32;
 type FnSubmitVl = unsafe extern "C" fn(
     *mut c_void,
     *const Ds41ReqParams,
@@ -237,6 +261,8 @@ pub struct LoadedEngine {
     fn_destroy: FnDestroy,
     fn_info: FnInfo,
     fn_submit: FnSubmit,
+    fn_submit_ex: Option<FnSubmitEx>,
+    fn_prompt_logprobs: Option<FnPromptLogprobs>,
     fn_submit_vl: FnSubmitVl,
     fn_cancel: FnCancel,
     fn_abort_all: FnAbortAll,
@@ -331,10 +357,19 @@ impl LoadedEngine {
                     Ok(p)
                 }
             };
+            let opt_sym = |name: &str| -> Option<*mut c_void> {
+                let cn = CString::new(name).unwrap();
+                let p = dlsym(lib, cn.as_ptr());
+                if p.is_null() { None } else { Some(p) }
+            };
             let fn_create: FnCreate = std::mem::transmute(sym("ds41_engine_create")?);
             let fn_destroy: FnDestroy = std::mem::transmute(sym("ds41_engine_destroy")?);
             let fn_info: FnInfo = std::mem::transmute(sym("ds41_engine_info")?);
             let fn_submit: FnSubmit = std::mem::transmute(sym("ds41_engine_submit")?);
+            let fn_submit_ex: Option<FnSubmitEx> =
+                opt_sym("ds41_engine_submit_ex").map(|p| std::mem::transmute(p));
+            let fn_prompt_logprobs: Option<FnPromptLogprobs> =
+                opt_sym("ds41_engine_prompt_logprobs").map(|p| std::mem::transmute(p));
             let fn_submit_vl: FnSubmitVl = std::mem::transmute(sym("ds41_engine_submit_vl")?);
             let fn_cancel: FnCancel = std::mem::transmute(sym("ds41_engine_cancel")?);
             let fn_abort_all: FnAbortAll = std::mem::transmute(sym("ds41_engine_abort_all")?);
@@ -407,6 +442,8 @@ impl LoadedEngine {
                 fn_destroy,
                 fn_info,
                 fn_submit,
+                fn_submit_ex,
+                fn_prompt_logprobs,
                 fn_submit_vl,
                 fn_cancel,
                 fn_abort_all,
@@ -432,6 +469,62 @@ impl LoadedEngine {
 
     pub fn submit(&self, params: &Ds41ReqParams, prompt: &[i32]) -> i32 {
         unsafe { (self.fn_submit)(self.eng, params, prompt.as_ptr(), prompt.len()) }
+    }
+
+    pub fn submit_ex(
+        &self,
+        params: &Ds41ReqParams,
+        prompt: &[i32],
+        opts: &Ds41SubmitOpts,
+    ) -> Result<u32, i32> {
+        if let Some(f) = self.fn_submit_ex {
+            let mut cached: u32 = 0;
+            let rc = unsafe {
+                f(
+                    self.eng,
+                    params,
+                    prompt.as_ptr(),
+                    prompt.len(),
+                    opts,
+                    &mut cached,
+                )
+            };
+            if rc == DS41_OK {
+                Ok(cached)
+            } else {
+                Err(rc)
+            }
+        } else {
+            let rc = self.submit(params, prompt);
+            if rc == DS41_OK { Ok(0) } else { Err(rc) }
+        }
+    }
+
+    pub fn prompt_logprobs(&self, prompt: &[i32]) -> Result<(Vec<f32>, i32, f32), i32> {
+        let Some(f) = self.fn_prompt_logprobs else {
+            return Err(DS41_ERR_NOT_FOUND);
+        };
+        if prompt.is_empty() {
+            return Err(DS41_ERR_INVALID_ARG);
+        }
+        let mut lps = vec![f32::NAN; prompt.len()];
+        let mut next_tok: i32 = 0;
+        let mut next_lp: f32 = f32::NAN;
+        let rc = unsafe {
+            f(
+                self.eng,
+                prompt.as_ptr(),
+                prompt.len(),
+                lps.as_mut_ptr(),
+                &mut next_tok,
+                &mut next_lp,
+            )
+        };
+        if rc == DS41_OK {
+            Ok((lps, next_tok, next_lp))
+        } else {
+            Err(rc)
+        }
     }
 
     pub fn submit_vl(

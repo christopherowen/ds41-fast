@@ -30,6 +30,7 @@ enum StepCmdOp : uint32_t {
     CMD_TRACE_GATHER_TOP32 = 16, // Pass 23A: Opt-in global 4-rank Top-32 + exact LSE gather for DS41TRC2 (OFF by default)
     CMD_DSPARK_FORK_CONT   = 17, // Pass 28A: Zero-extra-layer Markov-head Y-Tree fork continuation (B == 1, L_cont in 1..2)
     CMD_VISION_CHUNK       = 18, // v0.7 Native Vision: rank-0 -> workers VL chunk BF16 embeddings over TCP ctrl
+    CMD_PROMPT_LOGPROBS    = 19, // Exact chunked distributed FP64 prompt logprobs from last forward hidden states
 };
 
 // Pass 15M: Lockstep CmdForward flag fusing snapshot_spec metadata into CmdForward
@@ -121,6 +122,7 @@ enum class WorkerPollStatus {
     CmdDsparkForkCont,
     CmdPrepareFork,
     CmdFinishFork,
+    CmdPromptLogprobs,
     CmdShutdown,
     Error,
 };

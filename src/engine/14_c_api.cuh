@@ -1103,12 +1103,20 @@ static ds41_status_t ds41_engine_submit_internal(
     const int32_t* prompt_tokens,
     size_t prompt_len,
     const ds41_image_input_t* images,
-    size_t num_images
+    size_t num_images,
+    const ds41_submit_opts_t* opts = nullptr,
+    uint32_t* out_cached_tokens = nullptr
 ) {
+    if (out_cached_tokens) *out_cached_tokens = 0u;
     const bool has_vision = (num_images > 0u);
     if (!engine || !params || (!prompt_tokens && prompt_len > 0)) {
         std::fprintf(stderr, "[ds41_engine] submit rejected: null engine/params/prompt_tokens (prompt_len=%zu)\n", prompt_len);
         return DS41_ERR_INVALID_ARG;
+    }
+    if (opts) {
+        for (size_t i = 0; i < sizeof(opts->reserved); ++i) {
+            if (opts->reserved[i] != 0u) return DS41_ERR_INVALID_ARG;
+        }
     }
     if (has_vision && (!prompt_tokens || !images || prompt_len == 0u)) {
         return DS41_ERR_INVALID_ARG;
@@ -1254,9 +1262,13 @@ static ds41_status_t ds41_engine_submit_internal(
 
         // Task D: Check for exact parked-slot prefix match BEFORE any LRU eviction!
         // Never adopt a text-only parked prefix for a VL prompt (image spans must be freshly prefilled).
+        const uint64_t req_cache_ns = ds41::ParkedSlotPrefixManager::effective_namespace_id(
+            engine->cache_namespace_id,
+            opts ? opts->cache_salt_hash : 0ULL);
         ds41::ParkedSlotPrefixManager::MatchResult park_match{};
         if (!has_vision && engine->use_tp4_runtime && engine->prefix_park_enabled && prompt_len > 0) {
-            park_match = engine->parked_mgr.find_longest_match(prompt_tokens, prompt_len);
+            park_match = engine->parked_mgr.find_longest_match_in_namespace(
+                prompt_tokens, prompt_len, req_cache_ns);
         }
 
         // Reserve the entire declared lifetime. Primary verification is bounded
@@ -1375,6 +1387,10 @@ static ds41_status_t ds41_engine_submit_internal(
 
         ActiveReq r;
         r.params = *params;
+        r.ignore_eos = (opts != nullptr && opts->ignore_eos != 0u);
+        r.cache_namespace_id = req_cache_ns;
+        r.cached_prompt_tokens = adopted_parked ? static_cast<uint32_t>(park_match.hit_len) : 0u;
+        if (out_cached_tokens) *out_cached_tokens = r.cached_prompt_tokens;
         if (engine->c1_routing_tree && engine->moe_tetris_cfg.enabled)
             r.route_history = std::make_unique<ds41::routing::History>();
         if (r.params.top_k < 0) r.params.top_k = 0;
@@ -1436,7 +1452,208 @@ ds41_status_t ds41_engine_submit(
     size_t prompt_len
 ) {
     try {
-        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u);
+        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, nullptr, nullptr);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_submit_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+) {
+    try {
+        return ds41_engine_submit_internal(engine, params, prompt_tokens, prompt_len, nullptr, 0u, opts, out_cached_tokens);
+    } catch (const std::bad_alloc&) {
+        return DS41_ERR_OOM_FLOOR;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
+ds41_status_t ds41_engine_prompt_logprobs(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob
+) {
+    if (!engine || !prompt_tokens || prompt_len == 0u || !out_logprobs) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    if (engine->cfg.rank != 0 && engine->cluster.is_active()) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    const uint64_t max_model_len = engine->cfg.max_model_len
+        ? static_cast<uint64_t>(engine->cfg.max_model_len)
+        : static_cast<uint64_t>(ds41::kMaxCtx);
+    if (prompt_len > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<uint64_t>(prompt_len) >= max_model_len) {
+        return DS41_ERR_INVALID_ARG;
+    }
+    try {
+        std::lock_guard<std::mutex> lk(engine->mu);
+        if (!engine->use_tp4_runtime || !engine->tp4_runtime.is_initialized()) {
+            out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
+            for (size_t i = 1u; i < prompt_len; ++i) {
+                out_logprobs[i] = -1.5f;
+            }
+            if (out_next_token_id) *out_next_token_id = 42;
+            if (out_next_logprob) *out_next_logprob = -0.5f;
+            return DS41_OK;
+        }
+        for (size_t i = 0u; i < prompt_len; ++i) {
+            if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ds41::kVocabSize) {
+                return DS41_ERR_INVALID_ARG;
+            }
+        }
+        if (engine->cluster.is_active() && engine->cluster.has_pending_truncate()) {
+            if (!engine->cluster.flush_pending_truncate()) return DS41_ERR_INTERNAL;
+        }
+
+        const auto* pool = &engine->tp4_runtime.kv_pool();
+        const uint64_t kv_pool_tokens = static_cast<uint64_t>(pool->kv_pool_tokens());
+        ds41::KvAdmissionBudget budget;
+        for (const auto& [_, existing] : engine->reqs) {
+            if (existing.cancelled) continue;
+            budget.reserve(pool, existing.slot_id, existing.prompt.size(), existing.params.max_tokens);
+        }
+        budget.reserve(pool, -1, static_cast<uint64_t>(prompt_len), 1ULL);
+        if (budget.tokens > kv_pool_tokens) return DS41_ERR_ADMISSION;
+
+        while (!budget.fits(pool, kv_pool_tokens, engine->parked_mgr.total_parked_kv_tokens())) {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
+            if (victim < 0) return DS41_ERR_ADMISSION;
+            if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
+        }
+
+        int32_t slot_id = alloc_slot_locked(engine);
+        if (slot_id < 0 && engine->parked_mgr.parked_count() > 0u) {
+            const int32_t victim = engine->parked_mgr.select_lru_evict_slot(-1);
+            if (victim >= 0) {
+                if (!evict_parked_slot_lockstep_locked(engine, victim)) return DS41_ERR_INTERNAL;
+                slot_id = alloc_slot_locked(engine);
+            }
+        }
+        if (slot_id < 0) return DS41_ERR_ADMISSION;
+
+        struct TempSlotGuard {
+            ds41_engine_t* eng = nullptr;
+            int32_t slot = -1;
+            ~TempSlotGuard() noexcept {
+                if (!eng || slot < 0) return;
+                try {
+                    if (!reset_slot_lockstep_locked(eng, slot) &&
+                        static_cast<size_t>(slot) < eng->slot_in_use.size()) {
+                        eng->slot_in_use[static_cast<size_t>(slot)] = 0u;
+                    }
+                } catch (...) {
+                    if (static_cast<size_t>(slot) < eng->slot_in_use.size()) {
+                        eng->slot_in_use[static_cast<size_t>(slot)] = 0u;
+                    }
+                }
+            }
+        } slot_guard{engine, slot_id};
+
+        if (!reset_slot_lockstep_locked(engine, slot_id)) {
+            return DS41_ERR_INTERNAL;
+        }
+        if (static_cast<size_t>(slot_id) < engine->slot_in_use.size()) {
+            engine->slot_in_use[static_cast<size_t>(slot_id)] = 1u;
+        }
+
+        out_logprobs[0] = std::numeric_limits<float>::quiet_NaN();
+        const int32_t max_chunk = std::max<int32_t>(1, engine->max_prefill_chunk);
+        std::vector<int32_t> slot_ids;
+        std::vector<int32_t> token_ids;
+        std::vector<int32_t> positions;
+        std::vector<ds41::SampleParams> sps;
+        std::vector<int32_t> target_ids;
+        std::vector<float> chunk_lps;
+
+        int32_t last_tok = 0;
+        float last_lp = std::numeric_limits<float>::quiet_NaN();
+
+        for (size_t pos = 0u; pos < prompt_len; ) {
+            const int chunk = static_cast<int>(std::min<size_t>(static_cast<size_t>(max_chunk), prompt_len - pos));
+            const bool is_last_chunk = (pos + static_cast<size_t>(chunk) == prompt_len);
+            slot_ids.assign(static_cast<size_t>(chunk), slot_id);
+            token_ids.assign(prompt_tokens + pos, prompt_tokens + pos + static_cast<size_t>(chunk));
+            positions.resize(static_cast<size_t>(chunk));
+            for (int i = 0; i < chunk; ++i) {
+                positions[static_cast<size_t>(i)] = static_cast<int32_t>(pos) + i;
+            }
+            sps.assign(static_cast<size_t>(chunk), ds41::SampleParams{0ULL, 0.0f, 1.0f, 0});
+
+            record_slot_history_locked(engine, slot_ids.data(), token_ids.data(), positions.data(), chunk);
+            const int pf_pp_ma = (engine->cfg.world_size == 4 && engine->cluster.is_active() &&
+                engine->cluster.sp_prefill_enabled() && chunk >= 64)
+                ? ExternalEngramStore::prefetch_split(chunk, engine->tp4_runtime.glp_blocks_pingpong()) : 0;
+            engine->engram_store.start_prefetch_for_batch(
+                slot_ids.data(), token_ids.data(), positions.data(), chunk, pf_pp_ma > 0, pf_pp_ma);
+            ExternalEngramStore::PrefetchScopeGuard pf_guard{&engine->engram_store};
+
+            // flags = 4u (skip_lm_head), prompt_total_len = 0u (disable CED so ALL chunk rows reach final layer intact!).
+            if (engine->cluster.is_active()) {
+                if (!engine->cluster.broadcast_forward(
+                        slot_ids.data(), token_ids.data(), positions.data(), sps.data(), chunk,
+                        /*flags=*/4u, /*prompt_total_len=*/0u)) {
+                    return DS41_ERR_INTERNAL;
+                }
+            }
+            ds41::runtime::ForwardOutput fout{};
+            fout.skip_lm_head = true;
+            std::string ferr;
+            if (!engine->tp4_runtime.forward_tokens(
+                    slot_ids.data(), token_ids.data(), positions.data(), chunk,
+                    sps.data(), &fout, nullptr, nullptr, &ferr, /*prompt_total_len=*/0u)) {
+                std::fprintf(stderr, "[ds41_engine] prompt_logprobs forward_tokens failed: %s\n", ferr.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            pf_guard.mark_success_preserve_lookahead();
+            engine->cluster.note_collective_sync();
+
+            target_ids.resize(static_cast<size_t>(chunk));
+            for (int i = 0; i < chunk; ++i) {
+                const size_t next_idx = pos + static_cast<size_t>(i) + 1u;
+                target_ids[static_cast<size_t>(i)] = (next_idx < prompt_len) ? prompt_tokens[next_idx] : 0;
+            }
+            if (engine->cluster.is_active()) {
+                if (!engine->cluster.broadcast_prompt_logprobs(target_ids.data(), chunk, is_last_chunk)) {
+                    return DS41_ERR_INTERNAL;
+                }
+            }
+            chunk_lps.resize(static_cast<size_t>(chunk));
+            std::string lperr;
+            if (!engine->tp4_runtime.compute_chunk_prompt_logprobs(
+                    target_ids.data(), chunk, chunk_lps.data(), is_last_chunk,
+                    is_last_chunk ? &last_tok : nullptr,
+                    is_last_chunk ? &last_lp : nullptr,
+                    &lperr)) {
+                std::fprintf(stderr, "[ds41_engine] compute_chunk_prompt_logprobs failed: %s\n", lperr.c_str());
+                return DS41_ERR_INTERNAL;
+            }
+            engine->cluster.note_collective_sync();
+
+            for (int i = 0; i < chunk; ++i) {
+                const size_t next_idx = pos + static_cast<size_t>(i) + 1u;
+                if (next_idx < prompt_len) {
+                    out_logprobs[next_idx] = chunk_lps[static_cast<size_t>(i)];
+                }
+            }
+            pos += static_cast<size_t>(chunk);
+        }
+
+        if (out_next_token_id) *out_next_token_id = last_tok;
+        if (out_next_logprob) *out_next_logprob = last_lp;
+        return DS41_OK;
     } catch (const std::bad_alloc&) {
         return DS41_ERR_OOM_FLOOR;
     } catch (...) {

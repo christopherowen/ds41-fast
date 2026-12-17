@@ -61,6 +61,9 @@ struct ActiveReq {
     int32_t prompt_ckpt_len = 0;
     bool pending_prompt_ckpt = false; // Pass 16J: Defer 45 MB prompt-end checkpoint off TTFT critical path
     bool cancelled = false;
+    bool ignore_eos = false;
+    uint64_t cache_namespace_id = 0ULL;
+    uint32_t cached_prompt_tokens = 0u;
     bool exact_prefix_hit_pending_sample = false;
     uint64_t spec_verify_step = 0; // Pass 8C: monotonic per-request counter for independent verify Philox seeds
     int32_t last_accepted_drafts = 0; // Pass 12J: strictly-causal prior-step accepted count for DS41_DRAFT_DYN

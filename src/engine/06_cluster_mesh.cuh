@@ -2366,6 +2366,28 @@ public:
         return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
     }
 
+    bool broadcast_prompt_logprobs(
+        const int32_t* target_ids,
+        int M,
+        bool sample_last
+    ) {
+        if (!is_active() || rank_ != 0) return true;
+        if (pending_trunc_.has_pending() && !flush_pending_truncate()) return false;
+        if (M <= 0 || !target_ids) return false;
+        StepCmdHeader hdr{
+            kCtrlMagic,
+            CMD_PROMPT_LOGPROBS,
+            static_cast<uint32_t>(M),
+            sample_last ? 1u : 0u,
+            0u,
+        };
+        const size_t payload_bytes = static_cast<size_t>(M) * sizeof(int32_t);
+        tx_cmd_buf_.resize(sizeof(hdr) + payload_bytes);
+        std::memcpy(tx_cmd_buf_.data(), &hdr, sizeof(hdr));
+        std::memcpy(tx_cmd_buf_.data() + sizeof(hdr), target_ids, payload_bytes);
+        return broadcast_ctrl_packet(tx_cmd_buf_.data(), tx_cmd_buf_.size());
+    }
+
     bool broadcast_block_verify(
         ds41::bverify::SpecVerifyMode mode,
         const ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq* reqs,
@@ -2829,6 +2851,20 @@ public:
                 return WorkerPollStatus::Error;
             }
             return WorkerPollStatus::CmdTraceGatherTop32;
+        }
+        if (hdr.op == CMD_PROMPT_LOGPROBS) {
+            const uint32_t M = hdr.count;
+            if (M == 0u || M > 65536u) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            out_fwd_flags = hdr.flags;
+            out_tokens.resize(M);
+            if (!reader.read_exact(out_tokens.data(), static_cast<size_t>(M) * sizeof(int32_t))) {
+                poisoned_ = true;
+                return WorkerPollStatus::Error;
+            }
+            return WorkerPollStatus::CmdPromptLogprobs;
         }
         if (hdr.op == CMD_DSPARK_FORK_CONT) {
             WireDsparkForkContCmd cmd{};

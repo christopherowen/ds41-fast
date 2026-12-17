@@ -180,12 +180,40 @@ typedef struct ds41_image_input_t {
     uint32_t     span_len;
 } ds41_image_input_t;
 
+// Optional extended submission flags for ds41_engine_submit_ex() (zero-initialized = default).
+typedef struct ds41_submit_opts_t {
+    uint64_t cache_salt_hash;     // 0 = engine default namespace; non-zero = isolated prefix-cache namespace
+    uint8_t  ignore_eos;          // 1 = do not stop on kEosTokenId; generate until max_tokens
+    uint8_t  reserved[7];         // must be 0
+} ds41_submit_opts_t;
+
 // Request admission & execution (rank-invariant lockstep)
 ds41_status_t ds41_engine_submit(
     ds41_engine_t* engine,
     const ds41_req_params_t* params,
     const int32_t* prompt_tokens,
     size_t prompt_len
+);
+// Extended text submission with per-request cache_salt isolation, ignore_eos, and exact cached_tokens readout.
+ds41_status_t ds41_engine_submit_ex(
+    ds41_engine_t* engine,
+    const ds41_req_params_t* params,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    const ds41_submit_opts_t* opts,
+    uint32_t* out_cached_tokens
+);
+// Exact teacher-forced prompt log-probabilities over full vocabulary (FP64 distributed log-softmax).
+// `out_logprobs` must have `prompt_len` floats; `out_logprobs[0]` is NaN and
+// `out_logprobs[i]` (i >= 1) is log P(prompt_tokens[i] | prompt_tokens[0..i-1]).
+// Optional `out_next_token_id` and `out_next_logprob` receive greedy next token & logprob at the final prompt position.
+ds41_status_t ds41_engine_prompt_logprobs(
+    ds41_engine_t* engine,
+    const int32_t* prompt_tokens,
+    size_t prompt_len,
+    float* out_logprobs,
+    int32_t* out_next_token_id,
+    float* out_next_logprob
 );
 // Multimodal VL submission (delegates directly to ds41_engine_submit when num_images == 0).
 ds41_status_t ds41_engine_submit_vl(

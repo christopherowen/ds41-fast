@@ -763,6 +763,153 @@ bool Ds41Tp4Runtime::eval_dspark_token_probs_distributed(
     return true;
 }
 
+bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
+    const int32_t* target_ids,
+    int M,
+    float* out_logprobs,
+    bool sample_last,
+    int32_t* out_last_token_id,
+    float* out_last_logprob,
+    std::string* err_out
+) {
+    using namespace ds41::bverify;
+    if (!initialized_ || !weights_ || M <= 0 || M > cfg_.max_batch_tokens || !target_ids) {
+        if (err_out) *err_out = "compute_chunk_prompt_logprobs: invalid arguments";
+        return false;
+    }
+    const auto& fnw = weights_->final_norm();
+    const auto& hw  = weights_->head_weight();
+    if (!fnw.valid() || !hw.valid() || !d_h4_a_ || !d_pre_mix_a_ || !d_x_norm_ || !d_logits_local_) {
+        if (err_out) *err_out = "compute_chunk_prompt_logprobs: runtime head buffers unavailable";
+        return false;
+    }
+    const int V_local   = hw.rows;
+    const int vocab_off = weights_->head_vocab_offset();
+    const int W         = weights_->world_size();
+    if (V_local <= 0 || logits_buf_rows_ <= 0) {
+        if (err_out) *err_out = "compute_chunk_prompt_logprobs: invalid LM head dimensions";
+        return false;
+    }
+
+    // 1. Collapse final 4-stream hidden states + RMSNorm across all M rows of the chunk.
+    rt_mhc_pre_mix_rmsnorm_kernel<<<M, 256, 0, stream_>>>(
+        d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype, d_x_norm_, M, kHiddenSize, kRmsNormEps);
+    if (!check_cuda(cudaGetLastError(), "prompt_logprobs final_norm", err_out)) {
+        return false;
+    }
+
+    // 2. Chunk dense BF16 LM head + exact distributed FP64 log-softmax (<=128 rows per tile = <=4 KiB allgather).
+    const int step_rows = std::min(logits_buf_rows_, 128);
+    if (!ensure_block_verify_scratch(0, std::max(step_rows, 8), V_local, err_out)) {
+        return false;
+    }
+
+    std::vector<int32_t> h_row_idx(static_cast<size_t>(step_rows));
+    std::vector<int32_t> h_tok_ids(static_cast<size_t>(step_rows));
+    std::vector<double>  h_inv_t(static_cast<size_t>(step_rows), 1.0);
+    std::vector<ShardLogSumExpTok> h_local(static_cast<size_t>(step_rows));
+    std::vector<ShardLogSumExpTok> h_all(static_cast<size_t>(W) * static_cast<size_t>(step_rows));
+    std::vector<ShardLogSumExpTok> sh(static_cast<size_t>(W));
+
+    for (int m0 = 0; m0 < M; m0 += step_rows) {
+        const int mc = std::min(step_rows, M - m0);
+        const bool is_last_tile = sample_last && (m0 + mc == M);
+
+        launch_linear_dense<false, 0>(
+            d_x_norm_ + static_cast<size_t>(m0) * kHiddenSize,
+            hw.data, hw.dtype, d_logits_local_, mc, V_local, kHiddenSize, 1.0f, nullptr, stream_);
+        if (!check_cuda(cudaGetLastError(), "prompt_logprobs lm_head", err_out)) {
+            return false;
+        }
+
+        int32_t sampled_last_tok = 0;
+        if (is_last_tile) {
+            rt_lm_head_local_argmax_kernel<<<1, 256, 0, stream_>>>(
+                d_logits_local_ + static_cast<size_t>(mc - 1) * static_cast<size_t>(V_local),
+                nullptr, nullptr, nullptr, d_arg_scores_, d_arg_ids_, 1, V_local, vocab_off);
+            double h_score = 0.0;
+            int32_t h_id = 0;
+            if (!check_cuda(cudaMemcpyAsync(&h_score, d_arg_scores_, sizeof(double),
+                                            cudaMemcpyDeviceToHost, stream_), "D2H prompt_lp arg_score", err_out) ||
+                !check_cuda(cudaMemcpyAsync(&h_id, d_arg_ids_, sizeof(int32_t),
+                                            cudaMemcpyDeviceToHost, stream_), "D2H prompt_lp arg_id", err_out) ||
+                !check_cuda(cudaStreamSynchronize(stream_), "sync prompt_lp argmax", err_out)) {
+                return false;
+            }
+            DistributedArgmaxCandidate cand{h_score, h_id, 0};
+            if (W > 1) {
+                const uint32_t seq = comm_seq_++;
+                if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(&cand, 1, seq)) {
+                    if (err_out) *err_out = "TP4 allreduce_argmax failed in compute_chunk_prompt_logprobs";
+                    return false;
+                }
+            }
+            sampled_last_tok = cand.token_id;
+            if (out_last_token_id) *out_last_token_id = sampled_last_tok;
+        }
+
+        for (int i = 0; i < mc; ++i) {
+            h_row_idx[static_cast<size_t>(i)] = i;
+            const int32_t tid = (is_last_tile && i == mc - 1)
+                ? sampled_last_tok
+                : target_ids[m0 + i];
+            h_tok_ids[static_cast<size_t>(i)] = (tid >= 0 && tid < kVocabSize) ? tid : 0;
+        }
+        if (!check_cuda(cudaMemcpyAsync(d_bv_d_row_, h_row_idx.data(),
+                                        static_cast<size_t>(mc) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_), "H2D prompt_lp rows", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_bv_tok_ids_, h_tok_ids.data(),
+                                        static_cast<size_t>(mc) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, stream_), "H2D prompt_lp toks", err_out) ||
+            !check_cuda(cudaMemcpyAsync(d_bv_inv_tq_, h_inv_t.data(),
+                                        static_cast<size_t>(mc) * sizeof(double),
+                                        cudaMemcpyHostToDevice, stream_), "H2D prompt_lp inv_t", err_out)) {
+            return false;
+        }
+        launch_sharded_logsumexp_and_tok(
+            d_logits_local_, d_bv_d_row_, d_bv_tok_ids_, d_bv_inv_tq_,
+            d_bv_lse_part_, d_bv_lse_out_, mc, V_local, vocab_off, stream_);
+
+        if (!check_cuda(cudaMemcpyAsync(h_local.data(), d_bv_lse_out_,
+                                        static_cast<size_t>(mc) * sizeof(ShardLogSumExpTok),
+                                        cudaMemcpyDeviceToHost, stream_), "D2H prompt_lp lse", err_out) ||
+            !check_cuda(cudaStreamSynchronize(stream_), "sync prompt_lp lse", err_out)) {
+            return false;
+        }
+        if (comm_.check_fault && !comm_.check_fault()) {
+            if (err_out) *err_out = "TP4 comm fault detected in compute_chunk_prompt_logprobs";
+            return false;
+        }
+        if (W <= 1) {
+            std::memcpy(h_all.data(), h_local.data(), static_cast<size_t>(mc) * sizeof(ShardLogSumExpTok));
+        } else if (comm_.allgather_host_small) {
+            if (!comm_.allgather_host_small(h_local.data(), h_all.data(),
+                                            static_cast<size_t>(mc) * sizeof(ShardLogSumExpTok), comm_seq_++)) {
+                if (err_out) *err_out = "TP4 allgather_host_small failed in compute_chunk_prompt_logprobs";
+                return false;
+            }
+        } else {
+            if (err_out) *err_out = "TP4 allgather_host_small unavailable in compute_chunk_prompt_logprobs";
+            return false;
+        }
+
+        for (int i = 0; i < mc; ++i) {
+            for (int r = 0; r < W; ++r) {
+                sh[static_cast<size_t>(r)] = h_all[static_cast<size_t>(r) * static_cast<size_t>(mc) + static_cast<size_t>(i)];
+            }
+            const auto mq = merge_logsumexp_shards(sh.data(), W, 1.0);
+            const float lp = (mq.valid && std::isfinite(mq.log_prob_tok))
+                ? static_cast<float>(mq.log_prob_tok)
+                : std::numeric_limits<float>::quiet_NaN();
+            if (out_logprobs) out_logprobs[m0 + i] = lp;
+            if (is_last_tile && i == mc - 1 && out_last_logprob) {
+                *out_last_logprob = lp;
+            }
+        }
+    }
+    return true;
+}
+
 bool Ds41Tp4Runtime::extract_local_top32_logits(
     bool from_draft,
     int row_idx,

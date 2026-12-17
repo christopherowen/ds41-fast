@@ -2894,6 +2894,15 @@ public:
     void set_cache_namespace_id(uint64_t ns_id) noexcept { cache_namespace_id_ = ns_id; }
     uint64_t cache_namespace_id() const noexcept { return cache_namespace_id_; }
 
+    static uint64_t effective_namespace_id(uint64_t base_ns, uint64_t salt_hash) noexcept {
+        if (salt_hash == 0ULL) return base_ns;
+        uint64_t x = base_ns ^ (salt_hash * 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL);
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        x ^= (x >> 31);
+        return (x == base_ns) ? (base_ns ^ 0x9e3779b97f4a7c15ULL) : x;
+    }
+
     int32_t min_prefix_tokens() const noexcept { return min_prefix_tokens_; }
     size_t parked_count() const noexcept { return parked_.size(); }
 
@@ -2916,6 +2925,15 @@ public:
         std::vector<int32_t> tokens,
         std::vector<CheckpointEntry> checkpoints
     ) {
+        return park_slot_in_namespace(slot_id, std::move(tokens), std::move(checkpoints), cache_namespace_id_);
+    }
+
+    bool park_slot_in_namespace(
+        int32_t slot_id,
+        std::vector<int32_t> tokens,
+        std::vector<CheckpointEntry> checkpoints,
+        uint64_t namespace_id
+    ) {
         if (slot_id < 0 || tokens.empty()) return false;
         const int32_t tok_sz = static_cast<int32_t>(tokens.size());
         std::vector<CheckpointEntry> valid_ckpts;
@@ -2934,7 +2952,7 @@ public:
 
         ParkedSlot ps;
         ps.slot_id = slot_id;
-        ps.namespace_id = cache_namespace_id_;
+        ps.namespace_id = namespace_id;
         ps.lru_tick = ++lru_clock_;
         ps.kv_tokens = tok_sz;
         ps.tokens = std::move(tokens);
@@ -2947,6 +2965,14 @@ public:
     // prefix match against `prompt[0..prompt_len)` with `hit_len >= min_prefix_tokens_`.
     // Tie-break: most recently used (higher lru_tick), then smaller slot_id.
     MatchResult find_longest_match(const int32_t* prompt, size_t prompt_len) const noexcept {
+        return find_longest_match_in_namespace(prompt, prompt_len, cache_namespace_id_);
+    }
+
+    MatchResult find_longest_match_in_namespace(
+        const int32_t* prompt,
+        size_t prompt_len,
+        uint64_t namespace_id
+    ) const noexcept {
         MatchResult best{};
         if (!prompt || prompt_len < static_cast<size_t>(min_prefix_tokens_) || parked_.empty()) {
             return best;
@@ -2957,7 +2983,7 @@ public:
 
         for (const auto& kv : parked_) {
             const ParkedSlot& ps = kv.second;
-            if (ps.namespace_id != cache_namespace_id_) continue;
+            if (ps.namespace_id != namespace_id) continue;
             if (ps.checkpoints.empty()) continue;
             // Quick upper-bound skip: largest checkpoint cannot beat current best
             int32_t max_possible = 0;
