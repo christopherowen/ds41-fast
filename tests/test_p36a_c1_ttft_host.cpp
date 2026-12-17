@@ -47,6 +47,32 @@ static void profile() {
     assert(!summarize(stamps, 0, kNumLayers + 1).valid);
 }
 
+static void profile_dispatch() {
+    // M=31 is the tail of a 16415-token request after a 16K chunk.
+    // Reproduce rank 0 profiling and the optional rank 0 shared expert.
+    static_assert(lpt::profile_lpt_separately(true, 1));
+    static_assert(!lpt::profile_lpt_separately(false, 1));
+    for (bool replicated : {false, true}) for (bool profiling : {false, true}) {
+        for (int rank = 0; rank < kWorldSize; ++rank) {
+            const bool separate = lpt::profile_lpt_separately(profiling && rank == 0, kWorldSize);
+            const bool shared = !replicated || rank == 0;
+            for (int m = 1; m <= 96; ++m) {
+                const bool extended = lpt::extend_prompt_lpt(true, m, 576, lpt::LptGateMode::Auto, separate);
+                const bool enabled = extended || lpt::decode_moe_lpt_enabled(m, 2);
+                const bool c1_short = m < lpt::kLptMinM && c1::supports(m, kHiddenSize, 576, shared, 0, 0);
+                const lpt::LptDispatch route{m, enabled, extended, replicated, separate};
+                for (bool asym : {false, true}) {
+                    const bool two = route.allow_two_wave(lpt::lpt_wormhole_w0_cols(m, true, asym));
+                    assert(two == (m >= (asym ? 6 : 9) && m <= 32));
+                    const bool four = m > 8 && !two;
+                    assert(route.use_pair(c1_short, four) == (m <= 32 && (m >= 4 || !replicated)));
+                    assert(route.use_pair(c1_short, false) == (m >= 4 || !replicated));
+                }
+            }
+        }
+    }
+}
+
 static void dispatch() {
     using Gate = lpt::LptGateMode;
     static_assert(lpt::detail::kLptThreeCtaBytes<true> <= 32768);
@@ -186,6 +212,7 @@ static void argmax() {
 
 int main() {
     profile();
+    profile_dispatch();
     dispatch();
     compact_dispatch<576, 0>();
     compact_dispatch<576, 1>();

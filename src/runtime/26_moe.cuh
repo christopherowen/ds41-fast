@@ -317,16 +317,19 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         env_decode_moe_opt() && (I_rank == 576 || I_rank == 512) && ((H & 63) == 0);
     // Pass 16F/17D: Persistent LPT-Sorted Hybrid MoE Decode (`DS41_DECODE_MOE_LPT=1`, M = 4..96) +
     // Pass 17D-B Wave-Major LPT-1K + 2-Wave Wormhole (`2560+2560` M=9..32, optional `4096+1024` M=6..8)!
+    const bool profile_separately = ds41::decode_moe_lpt::profile_lpt_separately(
+        op_prof_ != nullptr, weights_->world_size());
     const bool extend_lpt = short_prompt_lpt && ds41::decode_moe_lpt::extend_prompt_lpt(
-        short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), op_prof_ != nullptr);
+        short_prompt_lpt, M, I_rank, ds41::decode_moe_lpt::decode_moe_lpt_env_mode(), profile_separately);
     const bool use_decode_moe_lpt_pre =
         use_p13c_decode_moe_pre && (!force_prefill_kernels) && (!sp_active) &&
         ((H & 1023) == 0) && (extend_lpt || ds41::decode_moe_lpt::decode_moe_lpt_enabled(M)) &&
         (d_moe_lpt_state_ != nullptr);
     const int lpt_wh_w0_cols = ds41::decode_moe_lpt::lpt_wormhole_w0_cols(M);
+    const ds41::decode_moe_lpt::LptDispatch lpt_dispatch{
+        M, use_decode_moe_lpt_pre, extend_lpt, lw.shared_replicated, profile_separately};
     const bool use_lpt_wormhole_2w =
-        use_decode_moe_lpt_pre && (M <= 32) && (!op_prof_) &&
-        (lpt_wh_w0_cols > 0) && (H == ds41::comm::kRingWormholeHiddenSize) &&
+        lpt_dispatch.allow_two_wave(lpt_wh_w0_cols) && (H == ds41::comm::kRingWormholeHiddenSize) &&
         (weights_->world_size() == kWorldSize) &&
         comm_.lpt_wormhole_2wave_enabled &&
         comm_.wormhole_high_m_rsag_enabled &&
@@ -366,8 +369,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         ds41::decode_moe_lpt::decode_moe_lpt_env_default() &&
         ds41::c1::supports(M, H, I_rank, wide_sh && ds41::decode_moe_lpt::lpt_split_shared_overlap_enabled(),
                            ds41::decode_moe_lpt::select_decode_moe_lpt_fused_mode(M), 0);
-    const bool use_lpt_pair =
-        (use_decode_moe_lpt_pre || c1_short) && (!use_wormhole_w2) && (M <= 48 || extend_lpt) && (!op_prof_);
+    const bool use_lpt_pair = lpt_dispatch.use_pair(c1_short, use_wormhole_w2);
 
     // Helper: Launch Shared W2 only (reused by both launch_shared_expert_on and Pass 15S RIDES co-schedule)
     auto launch_shared_w2_only_on = [&](cudaStream_t sh_stream) {
@@ -2018,6 +2020,8 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 ds41::decode_moe_lpt::prompt_mode(extend_lpt,
                     ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default()),
                 lpt_dmr_sink, -1, -1, -1, c1_opts)) return false;
+            // Keep the shared join and both projections together in the fused interval.
+            if (op_prof_) prof_end(op_prof_->moe_combine_ms);
         } else {
             const bool use_p16h_hybrid_p13c =
                 (!use_decode_moe_lpt_pre) && env_prefill_moe_hybrid_w1w3() && env_prefill_opt_enabled() &&

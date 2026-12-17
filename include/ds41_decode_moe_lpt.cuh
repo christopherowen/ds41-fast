@@ -180,12 +180,39 @@ inline bool decode_moe_lpt_enabled(int M, int override_flag = -1) noexcept {
     return M <= kLptAutoMaxM;
 }
 
+// The operator profiler is local to the measuring rank. Only a single-rank
+// run may replace a fused LPT pair with separately timed W1W3 and W2.
+inline constexpr bool profile_lpt_separately(bool profiling, int world_size) noexcept {
+    return profiling && world_size == 1;
+}
+
+// Keep transport selection independent of which rank collects timings and
+// which rank computes the shared expert in a replicated pack.
+struct LptDispatch {
+    int rows;
+    bool lpt;
+    bool extended;
+    bool shared_replicated;
+    bool profile_separately;
+
+    constexpr bool allow_two_wave(int w0_cols) const noexcept {
+        return lpt && rows <= kLptAutoMaxM && w0_cols > 0 && !profile_separately;
+    }
+
+    constexpr bool use_pair(bool c1_short, bool four_wave) const noexcept {
+        // At M=1..3 the C1 split requires local shared work. Only rank 0
+        // has it for replicated weights, so all ranks retain P13C there.
+        return (lpt || (c1_short && !shared_replicated)) && !four_wave &&
+               (rows <= 48 || extended) && !profile_separately;
+    }
+};
+
 // Separate from the M<=32 decode policy and the two-wave wire gate.
 // Compact W1W3 handles >8 rows in repeated M16 tiles with two K halves.
 // W2 uses M32 tiles and canonical tickets, without an M*6*H scratch pass.
 inline constexpr bool extend_prompt_lpt(bool prompt, int m, int intermediate,
-                                        LptGateMode gate, bool op_profile) noexcept {
-    return prompt && !op_profile && gate != LptGateMode::Off &&
+                                        LptGateMode gate, bool profile_separately) noexcept {
+    return prompt && !profile_separately && gate != LptGateMode::Off &&
            m > kLptAutoMaxM && m <= kLptMaxM && intermediate == kMoeInterPerRank;
 }
 inline constexpr int prompt_mode(bool extend, int configured) noexcept {
