@@ -887,10 +887,9 @@ __device__ __forceinline__ float cq_fast_exp2f(float x) {
 
 __device__ __forceinline__ void cq_bar_sync_hg4_64(int hg) {
 #if defined(__CUDA_ARCH__)
-    if (hg == 0)      asm volatile("barrier.cta.sync 1, 64;" ::: "memory");
-    else if (hg == 1) asm volatile("barrier.cta.sync 2, 64;" ::: "memory");
-    else if (hg == 2) asm volatile("barrier.cta.sync 3, 64;" ::: "memory");
-    else              asm volatile("barrier.cta.sync 4, 64;" ::: "memory");
+    // Two warps per head group. Keep ID 0 for __syncthreads() and pass
+    // IDs 1..4 directly to avoid branching at each pairwise rendezvous.
+    asm volatile("barrier.cta.sync %0, 64;" :: "r"(hg + 1) : "memory");
 #else
     (void)hg;
 #endif
