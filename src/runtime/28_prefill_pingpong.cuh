@@ -966,8 +966,10 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
         // FlashAttention (SWA-128 + CSA2 Top-512) -> mb.act_fp8 / mb.act_sc
         const int head_base = lw.attn_sharded_in_pack ? 0 : (R * H_local);
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(kHeadDim));
+        // Match the unsplit forward's reduction order. A large request can
+        // still have a half small enough to select decode-style split-K.
         const bool lctx_flash_binv =
-            (env_batch_invariant_exact() > 0) && (mb.m <= 1024) && env_longctx_opt() &&
+            (env_batch_invariant_exact() > 0) && (M <= 1024) && env_longctx_opt() &&
             (kv_pool_.d_comp_kv_fp4_pool() != nullptr || ratio == 0);
         if (lctx_flash_binv) {
             const int fixed_splits = (ratio > 0) ? 3 : 1;

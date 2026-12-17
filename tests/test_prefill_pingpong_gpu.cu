@@ -4,15 +4,13 @@
 //
 // Runs 4 in-process TP4 `Ds41Tp4Runtime` ranks on GB10 with lockstep
 // `alltoall_bytes`, `allgather_bytes`, and `reducescatter_f32_to_bf16` hooks
-// (plus full replicated `wo_b` [5120, 8192] so `wo_a2a` & Ping-Pong are LIVE!)
-// and verifies 0-BYTE-DIFF parity between:
-//   - `DS41_PREFILL_PINGPONG=0` (SingleBatch baseline)
-//   - `DS41_PREFILL_PINGPONG=1` (Mode 1: Attn Ping-Pong + Unified MoE + 2-Band Split-AB RS)
-//   - `DS41_PREFILL_PINGPONG=2` (Mode 2: Full A/B Ping-Pong + 48-SM Uncontested W2)
-// across cold & multi-chunk (prefix > 512 -> active CSA2 Top-512 indexer!) runs!
+// with replicated wo_b. Compare unsplit prefill with modes 1 and 2 on cold
+// and multi-chunk runs. Check final chunk streams, the SWA window ring,
+// last-row local logits and the sampled token on each rank.
 // ============================================================================
 
 #include "ds41_tp4_runtime.hpp"
+#include "prefill_mock_agreement.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -70,6 +68,9 @@ public:
         ) -> bool {
             return this->do_reducescatter_f32_to_bf16(rank, d_in, d_out_bf16, total_elems, s);
         };
+        h.allgather_host_small = [this, rank](const void* in, void* out, size_t bytes, uint32_t seq) {
+            return host_gather_.gather(rank, in, out, bytes, seq, [this]() { barrier(); });
+        };
         h.allgather_bytes = [this, rank](
             const void* d_in_q, void* d_out_full, size_t qb, cudaStream_t s, uint32_t
         ) -> bool {
@@ -87,6 +88,8 @@ public:
     }
 
 private:
+    prefill_test::HostGather host_gather_;
+
     void barrier(const std::function<void()>& leader_fn = nullptr) {
         std::unique_lock<std::mutex> lk(mu_);
         const uint64_t g = gen_;
@@ -419,7 +422,7 @@ struct RunOut {
 
 RunOut run_case(
     std::array<ds41::runtime::Ds41Tp4Runtime, 4>& rts,
-    int M, int num_chunks, int pp_mode
+    int M, int num_chunks, int pp_mode, int expected_a
 ) {
     setenv("DS41_SP_PREFILL", "1", 1);
     setenv("DS41_SP_MIN_M", "256", 1);
@@ -472,6 +475,7 @@ RunOut run_case(
             });
         }
         for (auto& t : threads) t.join();
+        for (int r = 0; r < 4; ++r) prefill_test::check_dispatch(rts[r], r, M, pp_mode, expected_a);
     }
     res.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     for (int r = 0; r < 4; ++r) {
@@ -520,6 +524,8 @@ void check_exact(const RunOut& ref, const RunOut& got, const char* tag) {
 } // namespace
 
 int main() {
+    setenv("DS41_LONGCTX_OPT", "1", 1);
+    setenv("DS41_ENC_CQSP64", "0", 1);
     std::printf("=== Pass 15H/15J GB10 CUDA 4-Rank Prefill Ping-Pong 0-ULP Parity Test ===\n");
     Arena arena;
     std::array<ds41::runtime::Ds41ModelWeights, 4> weights;
@@ -531,7 +537,7 @@ int main() {
     ds41::runtime::ForwardConfig cfg{};
     cfg.max_slots = 2;
     cfg.kv_pool_tokens = 8192;
-    cfg.max_batch_tokens = 2048;
+    cfg.max_batch_tokens = 2304;
     cfg.start_layer = 0;
     cfg.end_layer = kTestLayers;
     cfg.run_embed = true;
@@ -541,21 +547,23 @@ int main() {
         CHECK_TRUE(rts[r].init(&weights[r], cfg, comm.make_hooks(r), {}, &err), err.c_str());
     }
 
-    struct TestCase { int M; int chunks; const char* desc; };
+    // Check both asymmetric splits at the 1024-row attention cutoff.
+    struct TestCase { int M; int chunks; int expected_a; };
     const TestCase cases[] = {
-        {256,  1, "M=256  x1 (Mode 2 exercises p13c, Mode 1 exercises A4C4)"},
-        {512,  1, "M=512  x1 (p0=0, SWA ring A->B handoff + L2 2:1 CSA2)"},
-        {1024, 2, "M=1024 x2 (chunk2 prefix=1024 -> active L2 CSA2 Top-512 indexer!)"},
-        {2048, 1, "M=2048 x1 (Ma=1024+Mb=1024 full A4C4+p13e+p13d+wo_a2a!)"},
+        {256, 1, 128}, {512, 1, 256}, {1024, 2, 512}, {1025, 1, 512},
+        {2048, 1, 1024}, {2048, 2, 1024}, {2049, 1, 1024},
+        {2176, 1, 1152}, {2177, 1, 1152},
     };
     for (const auto& tc : cases) {
-        RunOut r0 = run_case(rts, tc.M, tc.chunks, 0);
-        RunOut r1 = run_case(rts, tc.M, tc.chunks, 1);
-        RunOut r2 = run_case(rts, tc.M, tc.chunks, 2);
+        // Batch-invariant decode deliberately bypasses SP for M <= 1024.
+        setenv("DS41_BATCH_INVARIANT_EXACT", tc.M <= 1024 ? "0" : "1", 1);
+        RunOut r0 = run_case(rts, tc.M, tc.chunks, 0, tc.expected_a);
+        RunOut r1 = run_case(rts, tc.M, tc.chunks, 1, tc.expected_a);
+        RunOut r2 = run_case(rts, tc.M, tc.chunks, 2, tc.expected_a);
         check_exact(r0, r1, "Mode 1 vs SingleBatch");
         check_exact(r0, r2, "Mode 2 vs SingleBatch");
-        std::printf("  PASS [%s]: 0 BYTE DIFFS (Mode 0 == Mode 1 == Mode 2; h4, win_ring, logits, tok=%d) | M0=%.1fms M1=%.1fms M2=%.1fms\n",
-                    tc.desc, r0.last_tok[0], r0.wall_ms, r1.wall_ms, r2.wall_ms);
+        std::printf("  PASS [M=%d x%d BINV=%d]: 0 BYTE DIFFS (Mode 0 == Mode 1 == Mode 2; h4, win_ring, logits, tok=%d) | M0=%.1fms M1=%.1fms M2=%.1fms\n",
+                    tc.M, tc.chunks, int(tc.M > 1024), r0.last_tok[0], r0.wall_ms, r1.wall_ms, r2.wall_ms);
         std::fflush(stdout);
     }
 
