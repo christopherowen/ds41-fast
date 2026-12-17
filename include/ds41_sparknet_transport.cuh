@@ -7,12 +7,11 @@
 #include "ds41_sparknet_config.hpp"
 #include "ds41_tp4_runtime.hpp"
 
-#include <sparknet_roce_mesh.h>
-#include <sparknet_roce_proxy.h>
-
-#if !defined(SPARKNET_ROCE_MESH_RELAY_SLOTS) || SPARKNET_ROCE_MESH_RELAY_SLOTS < 64
-#error "ds41-fast requires dgx-spark-networking v0.7.1 or newer (SPARKNET_ROCE_MESH_RELAY_SLOTS >= 64)"
+#include <sparknet.h>
+#if !defined(SPARKNET_VERSION_AT_LEAST) || !SPARKNET_VERSION_AT_LEAST(0, 8, 0)
+#error "ds41-fast requires dgx-spark-networking >= v0.8.0 (sparknet.h / SPARKNET_VERSION_AT_LEAST)"
 #endif
+
 
 #include <algorithm>
 #include <atomic>
