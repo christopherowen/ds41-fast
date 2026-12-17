@@ -1583,7 +1583,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
 
             // 4. Exact ks=0 (keys 0..15) THEN ks=1 (keys 16..31) P@V with ONLY 2 named barriers!
             //    sw==1 is the ONLY reader of P(0..15) in smP2, so after its ldmatrix_x4 it writes
-            //    P(16..31) immediately in program order with ZERO middle barrier!
+            //    P(16..31) after a warp sync. No extra inter-warp barrier is needed.
             if (sw == 0) {
                 smP2[(h_base + g) * 8 + 0 + t]     = mp0;
                 smP2[(h_base + g + 8) * 8 + 0 + t] = mp1;
@@ -1605,6 +1605,9 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
                 pa0 = mp0; pa1 = mp1; pa2 = mp2; pa3 = mp3;
             } else {
                 cq_ldmatrix_x4(pa0, pa1, pa2, pa3, &smP2[(h_base + (lane & 15)) * 8 + (lane >> 4) * 4]);
+                // All lanes must finish reading P[0..15] before reusing its
+                // shared storage for P[16..31] with different lane indices.
+                __syncwarp();
                 smP2[(h_base + g) * 8 + 0 + t]     = mp0;
                 smP2[(h_base + g + 8) * 8 + 0 + t] = mp1;
                 smP2[(h_base + g) * 8 + 4 + t]     = mp2;
@@ -2357,6 +2360,9 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
             if (sw == 0) { pa0 = mp0; pa1 = mp1; pa2 = mp2; pa3 = mp3; }
             else {
                 cq_ldmatrix_x4(pa0, pa1, pa2, pa3, &smP2[(h_base + (lane & 15)) * 8 + (lane >> 4) * 4]);
+                // All lanes must finish reading P[0..15] before reusing its
+                // shared storage for P[16..31] with different lane indices.
+                __syncwarp();
                 smP2[(h_base + g) * 8 + 0 + t] = mp0; smP2[(h_base + g + 8) * 8 + 0 + t] = mp1;
                 smP2[(h_base + g) * 8 + 4 + t] = mp2; smP2[(h_base + g + 8) * 8 + 4 + t] = mp3;
             }
