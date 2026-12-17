@@ -487,6 +487,15 @@ int main() {
             }
             CHECK_CUDA(cudaDeviceSynchronize());
 
+            // One terminal claim per worker CTA after all real jobs.
+            int32_t routed_tiles = 0;
+            uint32_t claims = 0;
+            CHECK_CUDA(cudaMemcpy(&routed_tiles, dr.d_nt, sizeof(routed_tiles), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(&claims, d_ctr, sizeof(claims), cudaMemcpyDeviceToHost));
+            const int shared_tiles = use_fused_sh ? (m_cur + 127) / 128 : 0;
+            const auto expected = static_cast<uint32_t>((routed_tiles + shared_tiles) * nt_band + ovl_sm);
+            CHECK_TRUE(claims == expected, "P24A queue claimed padded jobs");
+
             std::vector<float> h_lref(q_el), h_ltst(q_el), h_tref(3u * q_el), h_ttst(3u * q_el);
             CHECK_CUDA(cudaMemcpy(h_lref.data(), d_loc_ref, q_el * sizeof(float), cudaMemcpyDeviceToHost));
             CHECK_CUDA(cudaMemcpy(h_ltst.data(), d_loc_tst, q_el * sizeof(float), cudaMemcpyDeviceToHost));
@@ -505,6 +514,8 @@ int main() {
     verify_case("Mode4-Split HalfA (Ma=9344, ext_sh, 10x512)",             dra,   kMa,  0,    4, 2, 2, false, true,  false, 0,   0);
     verify_case("Mode4-Split HalfB (Mb=7040, FUSE_SHARED, 10x512)",        drb,   kMb,  0,    6, 2, 2, true,  false, false, 0,   0);
     verify_case("Multi-Group FUSE_SHARED (Mb=7040, 5x1024, g_idx=0..1)",   drb,   kMb,  0,    4, 4, 2, true,  false, false, 0,   0);
+    verify_case("Partial 3+1 fused group", drb, kMb, 0, 4, 4, 3, true, false, false, 0, 0);
+    verify_case("Partial 3+1 external group", dra, kMa, 0, 4, 4, 3, false, true, false, 0, 0);
     verify_case("Odd-M + tok_sub + comp_s2 (Mb=6869, FUSE_SHARED, 10x512)",drodd, 6869, 9344, 2, 2, 2, true,  false, true,  0,   0);
     verify_case("Mode4-Unified Split-AB (M=16384, sh_ext_limit=Ma)",       dru,   kM,   0,    2, 2, 2, false, true,  true,  kMa, kMa);
 

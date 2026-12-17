@@ -145,11 +145,12 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
         : min(nt256_per_band, (m_est <= 2048) ? 5 : ((m_est <= 4096) ? 3 : ((m_est <= 8192) ? 2 : 1)));
 
     const int n_sh_mtiles  = FUSE_SHARED ? ((sh_M + M_TILE - 1) / M_TILE) : 0;
-    const int grp_sh_tiles = FUSE_SHARED ? (n_sh_mtiles * nt_group) : 0;
-    const int grp_rt_tiles = n_tiles * nt_group;
-    const int grp_tiles    = grp_sh_tiles + grp_rt_tiles;
+    const int tiles_per_n = n_sh_mtiles + n_tiles;
+    const int grp_tiles   = tiles_per_n * nt_group;
     const int n_groups     = FRESH_BAND ? 1 : (nt256_per_band + nt_group - 1) / nt_group;
-    const int total_tiles  = n_groups * grp_tiles;
+    // A partial final group has no padded jobs. Every claimed job must
+    // reach a CTA barrier before thread 0 replaces sm_tile_id.
+    const int total_tiles = tiles_per_n * nt256_per_band;
 
     const uint64_t ef = dev_evict_first_pol();
     const uint64_t el = dev_evict_last_pol();
@@ -414,7 +415,6 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
 
         // ---- 2. Routed W2 Tile (Unrolled-5 K-loop, Sibling act_fp8 L2 Reuse, TX L2::evict_first) ----
         const int rem_rt = FUSE_SHARED ? (rem_all - n_sh_mtiles * cur_grp) : rem_all;
-        if (rem_rt >= n_tiles * cur_grp) continue;
         const int wt         = p39e::tile_row(rem_rt, cur_grp);
         const int loc_in_grp = rem_rt - wt * cur_grp;
         const int nt_loc     = nt_base + loc_in_grp;
