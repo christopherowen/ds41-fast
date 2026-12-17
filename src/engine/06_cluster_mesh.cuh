@@ -222,6 +222,173 @@ public:
             return false;
         }
 
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (ds41::sparknet_bridge::SparknetTransport::requested_by_env()) {
+            auto tcp_allgather = [&](const void* local_in, void* out_all, size_t nbytes) -> bool {
+                auto* dst = static_cast<uint8_t*>(out_all);
+                if (rank_ == 0) {
+                    std::memcpy(dst, local_in, nbytes);
+                    for (int r = 1; r < world_size_; ++r) {
+                        const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
+                        if (fd < 0 || !recv_all(fd, dst + static_cast<size_t>(r) * nbytes, nbytes)) {
+                            return false;
+                        }
+                    }
+                    for (int r = 1; r < world_size_; ++r) {
+                        const int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
+                        if (fd < 0 || !send_all(fd, dst, static_cast<size_t>(world_size_) * nbytes)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                if (rank0_ctrl_fd_ < 0 ||
+                    !send_all(rank0_ctrl_fd_, local_in, nbytes) ||
+                    !recv_all(rank0_ctrl_fd_, dst, static_cast<size_t>(world_size_) * nbytes)) {
+                    return false;
+                }
+                return true;
+            };
+
+            ds41::comm::GpuDirectRingSlabConfig scfg{};
+            scfg.rank = rank_;
+            scfg.world_size = world_size_;
+            scfg.slot_tx_bytes = kRingSlotTxBytes;
+            scfg.slot_rx_bytes = kRingSlotRxBytes;
+            scfg.slot_aux_bytes = kRingSlotAuxBytes;
+            scfg.gpu_device_id = 0;
+            scfg.host_numa_id = 0;
+            scfg.prefer_cu_mem_host_numa = true;
+            scfg.allow_cuda_mapped_fallback = true;
+            scfg.allow_posix_fallback = false;
+
+            int ring_pin_cpu = -1;
+            if (const char* erp = std::getenv("DS41_RING_PIN_CPU"); erp && erp[0] != '\0') {
+                char* end = nullptr;
+                long val = std::strtol(erp, &end, 10);
+                if (end != erp && *end == '\0' && val >= -1 && val <= 4096) {
+                    ring_pin_cpu = static_cast<int>(val);
+                }
+            } else {
+                const int main_pin = parse_pin_cpu_env();
+                const long nprocs = ::sysconf(_SC_NPROCESSORS_ONLN);
+                if (nprocs >= 10) {
+                    ring_pin_cpu = ds41::gb10::default_proxy_cpu(main_pin);
+                } else if (main_pin >= 0) {
+                    ring_pin_cpu = (nprocs > 1) ? ((main_pin + 1 < nprocs) ? (main_pin + 1) : (main_pin - 1)) : main_pin;
+                } else if (nprocs >= 2) {
+                    ring_pin_cpu = 1;
+                }
+            }
+
+            if (!ring_alloc_.allocate_ring_slab(scfg)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet GpuDirectRingAllocator slab alloc FAILED\n", rank_);
+                shutdown_and_close(false);
+                return false;
+            }
+
+            std::string sn_err;
+            if (!sparknet_.init(rank, world_size, ring_alloc_.slab_host_ptr(), ring_alloc_.slab_bytes(),
+                                tcp_allgather, sn_err)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet Direct-MR mesh init FAILED: %s\n",
+                             rank, sn_err.c_str());
+                shutdown_and_close(false);
+                return false;
+            }
+            if (!control_ready_barrier()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet ready barrier failed\n", rank);
+                shutdown_and_close(false);
+                return false;
+            }
+            if (sparknet_.ring4()) {
+                const char* ersb = std::getenv("DS41_RING_RSBAL_MIN_BYTES");
+                if (!ersb || ersb[0] == '\0') {
+                    ring_rsbal_min_bytes_ = 4096u;
+                }
+            }
+            if (!exchange_and_agree_wire_thresholds()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet wire threshold agreement failed\n", rank);
+                shutdown_and_close(false);
+                return false;
+            }
+
+            ds41::comm::GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank = rank_;
+            pcfg.world_size = world_size_;
+            pcfg.pin_cpu = ring_pin_cpu;
+            pcfg.rsbal_enabled = rsbal_enabled_;
+            pcfg.rsbal_min_bytes = ring_rsbal_min_bytes_;
+            pcfg.inline_max_bytes = ds41::comm::kGpuDirectRingInlineMaxBytes;
+            pcfg.pairwise_min_bytes = ring_pairwise_min_bytes_;
+            pcfg.idle_spin_ns = ds41::comm::kGpuDirectRingEngineIdleSpinNs;
+            if (const char* eis = std::getenv("DS41_RING_IDLE_SPIN_MS"); eis && eis[0] != '\0') {
+                long long ms = std::atoll(eis);
+                if (ms >= 0LL && ms <= 5000LL) {
+                    pcfg.idle_spin_ns = static_cast<uint64_t>(ms) * 1000000ull;
+                }
+            }
+            pcfg.enable_direct_mr = true;
+            if (!ring_proxy_.start(ring_alloc_.control_host(), sparknet_.ring_mesh(), pcfg)) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet GpuDirectRingProxy start FAILED\n", rank_);
+                shutdown_and_close(false);
+                return false;
+            }
+            ring_slot_max_elems_ = std::min(kRingSlotTxBytes, kRingSlotRxBytes) / sizeof(float);
+
+            if (cdfp16_rs_enabled_ && ring_direct_active() && ring_prefill_rs_enabled_ && sp_prefill_enabled_) {
+                const size_t slot_cap = std::min(
+                    roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+                const size_t chunk_cap = ds41::cdfp16::max_chunk_elems_for_slot_cap(slot_cap);
+                if (chunk_cap < ds41::cdfp16::kBlockSize || !cdfp16_ws_.alloc(chunk_cap)) {
+                    cdfp16_ws_.release();
+                    cdfp16_rs_enabled_ = false;
+                }
+            } else {
+                cdfp16_ws_.release();
+                cdfp16_rs_enabled_ = false;
+            }
+            if (w2_direct_mr_cdfp16_enabled_ && ring_direct_active() && ring_proxy_.direct_mr_active() &&
+                ring_prefill_rs_enabled_ && sp_prefill_enabled_ && !cdfp16_rs_enabled_) {
+                const size_t slot_cap = std::min(
+                    roce_chunk_bytes_, std::min(kRingSlotTxBytes / 3u, kRingSlotRxBytes));
+                const size_t cap_q = ds41::prefill_p16l::workspace_q_elems(slot_cap);
+                if (cap_q < 256u || !p16l_ws_.alloc(cap_q)) {
+                    p16l_ws_.release();
+                    w2_direct_mr_cdfp16_enabled_ = false;
+                }
+            } else {
+                p16l_ws_.release();
+                w2_direct_mr_cdfp16_enabled_ = false;
+            }
+
+            if (!exchange_and_agree_capabilities()) {
+                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet capability agreement failed\n", rank);
+                shutdown_and_close(false);
+                return false;
+            }
+            connected_ = true;
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d/%d sparknet Direct-MR RoCE mesh (ring4=%d, n_hca=%d, n_stripes=%d, "
+                "slab=%zuMiB/%s, ring_direct=%d, zc=%d, wh=%d, dmr=%d, lpt_wh=%d, pf_rs=%d, pf_ag=%d, "
+                "dec_ag=%d, rdma_ctrl=%d, ring_pin=%d, relay_cpu=%llu)\n",
+                rank_, world_size_, sparknet_.ring4(), sparknet_.n_hca(), sparknet_.n_stripes(),
+                ring_alloc_.slab_bytes() / (1024u * 1024u),
+                ds41::comm::GpuDirectRingAllocator::backend_name(ring_alloc_.backend()),
+                ring_direct_active() ? 1 : 0,
+                ring_proxy_.direct_mr_active() ? 1 : 0,
+                (ring_direct_active() && ring_proxy_.direct_mr_active() && wormhole_roce_enabled_) ? 1 : 0,
+                (ring_direct_active() && ring_proxy_.direct_mr_active() && decode_direct_mr_enabled_) ? 1 : 0,
+                (ring_direct_active() && ring_proxy_.direct_mr_active() && lpt_wormhole_2wave_enabled_) ? 1 : 0,
+                (ring_direct_active() && ring_prefill_rs_enabled_) ? 1 : 0,
+                (ring_direct_active() && ring_prefill_ag_enabled_) ? 1 : 0,
+                (ring_direct_active() && ring_decode_ag_enabled_) ? 1 : 0,
+                rdma_ctrl_active() ? 1 : 0,
+                ring_pin_cpu,
+                static_cast<unsigned long long>(sparknet_.relay_cpu_observed()));
+            return true;
+        }
+#endif
+
         // Step 2: Connect pairwise DualRailRoceLink mesh for every pair (a < b) in canonical order:
         //   Rank a = server on base_port + a*4 + b
         //   Rank b = client connecting to peers[a].ip : base_port + a*4 + b
@@ -504,6 +671,11 @@ public:
     bool is_active() const noexcept { return connected_ && world_size_ > 1; }
     bool rdma_ctrl_links_ready() const noexcept {
         if (world_size_ <= 1) return false;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            return sparknet_.ctrl_ready();
+        }
+#endif
         if (rank_ == 0) {
             for (int r = 1; r < world_size_; ++r) {
                 if (!peer_links_[static_cast<size_t>(r)] ||
@@ -526,11 +698,26 @@ public:
     bool ring_direct_active() const noexcept {
         return ring_direct_enabled_ && ring_alloc_.is_allocated() && ring_proxy_.is_running();
     }
+    bool sparknet_active() const noexcept {
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        return sparknet_.active();
+#else
+        return false;
+#endif
+    }
     bool can_compact_engram_roce(int M) const noexcept {
         if (world_size_ != 4 || !connected_ || poisoned_ ||
             M < 1 || M > ds41::engram_dpf::kCompactRoceMaxM) {
             return false;
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            const size_t max_bytes =
+                static_cast<size_t>(M) * ds41::runtime::kEngramRowsPerLayer *
+                ds41::engram_dpf::kDecodeCompactEntryBytes;
+            return sparknet_.healthy() && max_bytes <= sparknet_.host_slot_bytes();
+        }
+#endif
         auto* link0 = peer_links_[static_cast<size_t>(rank_ ^ 1)].get();
         auto* link1 = peer_links_[static_cast<size_t>(rank_ ^ 2)].get();
         if (!link0 || !link1) return false;
@@ -635,6 +822,11 @@ public:
         } else {
             if (rank0_ctrl_fd_ < 0 || worker_shutdown_) return false;
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            return sparknet_.healthy();
+        }
+#endif
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
             if (!peer_links_[static_cast<size_t>(p)] || peer_links_[static_cast<size_t>(p)]->is_poisoned()) {
@@ -1011,6 +1203,11 @@ public:
             if (!from_bg_thread) poisoned_ = true;
             return false;
         };
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            return sparknet_.host_gather_disjoint_bf16(h_buf, num_elems) ? true : fail_op();
+        }
+#endif
 
         const int hops = (world_size_ == 4) ? 2 : 1;
         const int peer0 = rank_ ^ 1;
@@ -1112,6 +1309,15 @@ public:
         }
         if (poisoned_) return false;
         if (!drain_legacy_qp_gpu_reads()) return false;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            if (!sparknet_.host_reducescatter_disjoint_bf16(h_buf, total_elems)) {
+                poisoned_ = true;
+                return false;
+            }
+            return true;
+        }
+#endif
 
         const int peer0 = rank_ ^ 1;
         const int peer1 = rank_ ^ 2;
@@ -1266,6 +1472,13 @@ public:
         } else if (!check_ring_fault()) {
             return false;
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            return sparknet_.host_exchange_engram_sparse_a2a_268b(
+                tx_by_dst, max_rx_entries_per_peer, on_rx_entries, out_total_rx_entries)
+                ? true : fail_op();
+        }
+#endif
 
         constexpr size_t kEntryBytes = ds41::engram::kSparseA2aEntryBytes; // 268 B
         constexpr size_t kCopyParallelMinBytes = 1048576u; // 1 MiB threshold
@@ -1407,6 +1620,28 @@ public:
         } else if (!check_ring_fault()) {
             return false;
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            const uint32_t max_rows_u32 = static_cast<uint32_t>(total_expected_rows);
+            auto scatter_fn = [&](const uint8_t* entries, size_t cnt) noexcept -> bool {
+                for (size_t i = 0u; i < cnt; ++i) {
+                    const uint8_t* ent = entries + i * ds41::engram_dpf::kDecodeCompactEntryBytes;
+                    uint32_t idx = 0u;
+                    if (!ds41::engram_dpf::read_decode_compact_entry_idx(ent, max_rows_u32, idx)) {
+                        return false;
+                    }
+                    std::memcpy(
+                        dst_raw_buf + static_cast<size_t>(idx) * ds41::engram::kPhysicalRowBytes,
+                        ent + ds41::engram_dpf::kDecodeCompactHdrBytes,
+                        ds41::engram::kPhysicalRowBytes);
+                }
+                return true;
+            };
+            return sparknet_.host_allgather_compact_268b(
+                local_entries_268b, local_count, total_expected_rows, scatter_fn)
+                ? true : fail_op();
+        }
+#endif
 
         auto* link0 = peer_links_[static_cast<size_t>(rank_ ^ 1)].get();
         auto* link1 = peer_links_[static_cast<size_t>(rank_ ^ 2)].get();
@@ -1562,6 +1797,25 @@ public:
                 unacked_rdma_ctrl_ = 0u;
             }
             const uint32_t seq = rdma_tx_seq_;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+            if (sparknet_.active()) {
+                for (int r = 1; r < world_size_; ++r) {
+                    if (!sparknet_.post_ctrl_send(r, data, len, seq)) {
+                        poisoned_ = true;
+                        return false;
+                    }
+                }
+                for (int r = 1; r < world_size_; ++r) {
+                    if (!sparknet_.wait_ctrl_send(r, seq, 5000)) {
+                        poisoned_ = true;
+                        return false;
+                    }
+                }
+                ++rdma_tx_seq_;
+                ++unacked_rdma_ctrl_;
+                return true;
+            }
+#endif
             for (int r = 1; r < world_size_; ++r) {
                 auto* link = peer_links_[static_cast<size_t>(r)].get();
                 if (!link || !link->post_ctrl_send(data, len, seq)) {
@@ -2627,7 +2881,19 @@ public:
         if (rank0_ctrl_fd_ < 0) return WorkerPollStatus::Error;
 
         const bool use_rdma = rdma_ctrl_active();
-        ds41::comm::DualRailRoceLink* r0_link = use_rdma ? peer_links_[0].get() : nullptr;
+        bool sparknet_rdma_ctrl = false;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        sparknet_rdma_ctrl = use_rdma && sparknet_.active();
+#endif
+        ds41::comm::DualRailRoceLink* r0_link = (use_rdma && !sparknet_rdma_ctrl) ? peer_links_[0].get() : nullptr;
+        auto poll_rdma_ctrl = [&](const uint8_t** pkt_out, size_t* len_out) -> int {
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+            if (sparknet_rdma_ctrl) {
+                return sparknet_.try_poll_ctrl_recv(rdma_ctrl_sync_.rdma_rx_seq, pkt_out, len_out);
+            }
+#endif
+            return r0_link ? r0_link->try_poll_ctrl_recv(rdma_ctrl_sync_.rdma_rx_seq, pkt_out, len_out) : 0;
+        };
 
         auto consume_rdma_pkt = [&](const uint8_t* pkt, size_t pkt_len) -> WorkerPollStatus {
             ctrl_spin_active_ = true;
@@ -2658,10 +2924,10 @@ public:
 
         for (;;) {
             // 1. Always check RDMA control channel first (zero-syscall userspace CQ poll!)
-            if (r0_link) {
+            if (use_rdma) {
                 const uint8_t* pkt = nullptr;
                 size_t pkt_len = 0u;
-                const int rrc = r0_link->try_poll_ctrl_recv(rdma_ctrl_sync_.rdma_rx_seq, &pkt, &pkt_len);
+                const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
                 if (rrc > 0) {
                     return consume_rdma_pkt(pkt, pkt_len);
                 }
@@ -2713,10 +2979,10 @@ public:
                     std::chrono::steady_clock::now() + std::chrono::microseconds(ctrl_spin_us_);
                 uint32_t iters = 0u;
                 for (;;) {
-                    if (r0_link) {
+                    if (use_rdma) {
                         const uint8_t* pkt = nullptr;
                         size_t pkt_len = 0u;
-                        const int rrc = r0_link->try_poll_ctrl_recv(rdma_ctrl_sync_.rdma_rx_seq, &pkt, &pkt_len);
+                        const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
                         if (rrc > 0) {
                             return consume_rdma_pkt(pkt, pkt_len);
                         }
@@ -2725,7 +2991,7 @@ public:
                             return WorkerPollStatus::Error;
                         }
                     }
-                    if (rdma_ctrl_sync_.can_read_tcp() && (!r0_link || (iters & 31u) == 0u)) {
+                    if (rdma_ctrl_sync_.can_read_tcp() && (!use_rdma || (iters & 31u) == 0u)) {
                         const int tr = ctrl_rx_buf_.try_fill_nonblocking(rank0_ctrl_fd_);
                         if (tr > 0) {
                             woke = true;
@@ -2775,6 +3041,52 @@ public:
                     pfds[nfds].events = POLLIN;
                     ++nfds;
                 }
+            }
+
+            if (sparknet_rdma_ctrl) {
+                const auto idle_deadline =
+                    (timeout_ms >= 0)
+                        ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))
+                        : std::chrono::steady_clock::time_point::max();
+                for (;;) {
+                    const uint8_t* pkt = nullptr;
+                    size_t pkt_len = 0u;
+                    const int rrc = poll_rdma_ctrl(&pkt, &pkt_len);
+                    if (rrc > 0) return consume_rdma_pkt(pkt, pkt_len);
+                    if (rrc < 0) {
+                        poisoned_ = true;
+                        return WorkerPollStatus::Error;
+                    }
+                    int slice_ms = 1;
+                    if (timeout_ms >= 0) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= idle_deadline) {
+                            ctrl_spin_active_ = false;
+                            return WorkerPollStatus::Timeout;
+                        }
+                        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(idle_deadline - now).count();
+                        slice_ms = static_cast<int>(std::min<long long>(1LL, std::max<long long>(1LL, rem)));
+                    }
+                    int pr = 0;
+                    do {
+                        pr = ::poll(pfds, static_cast<nfds_t>(nfds), slice_ms);
+                    } while (pr < 0 && errno == EINTR);
+                    if (pr < 0) return WorkerPollStatus::Error;
+                    if (pr > 0) {
+                        if (tcp_idx >= 0 && (pfds[tcp_idx].revents & (POLLERR | POLLNVAL)) != 0) {
+                            return WorkerPollStatus::Error;
+                        }
+                        if (tcp_idx >= 0 && (pfds[tcp_idx].revents & (POLLIN | POLLHUP)) != 0) {
+                            const int tr = ctrl_rx_buf_.try_fill_nonblocking(rank0_ctrl_fd_);
+                            if (tr < 0) {
+                                worker_shutdown_ = true;
+                                return WorkerPollStatus::CmdShutdown;
+                            }
+                            break;
+                        }
+                    }
+                }
+                continue;
             }
 
             int pr = 0;
@@ -2872,6 +3184,9 @@ public:
                 link.reset();
             }
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        sparknet_.shutdown();
+#endif
         ring_alloc_.release();
         h_ar_buf_.free_buf();
         h_ar_pair_.free_buf();
@@ -3438,6 +3753,11 @@ private:
                 &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
         }
         ring_proxy_.stop();
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            sparknet_.shutdown();
+        }
+#endif
         ring_direct_enabled_ = false;
         ring_ops_pending_ = false;
     }
@@ -3447,6 +3767,15 @@ private:
             quiesce_and_poison_ring();
             return false;
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            if (!sparknet_.healthy()) {
+                quiesce_and_poison_ring();
+                return false;
+            }
+            roce_wake_all();
+        }
+#endif
         if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
             const uint32_t fault =
                 ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault);
@@ -3551,6 +3880,11 @@ private:
             quiesce_and_poison_ring();
             return false;
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            return check_ring_fault();
+        }
+#endif
         if ((ring_ops_pending_ || ring_direct_active()) && !ring_proxy_.direct_mr_active()) {
             if (!drain_ring_pending(/*force_sync_main_stream=*/true)) {
                 return false;
@@ -6467,6 +6801,21 @@ private:
             return ring_allreduce_f32(d_buf, num_elems, stream, /*use_rsag_bf16=*/true,
                                       pf_ptr0, pf_bytes0, pf_ptr1, pf_bytes1);
         }
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active() && ring_direct_active()) {
+            const size_t chunk = std::min(ring_max_elems_, ring_slot_max_elems_) & ~3ull;
+            const bool use_rsag = bf16_ag_exact && ar_bf16_ag_enabled_ && decode_rsag_enabled_;
+            for (size_t off = 0u; off < num_elems; off += chunk) {
+                const size_t cnt = std::min(chunk, num_elems - off);
+                if (!ring_allreduce_f32(d_buf + off, cnt, stream, use_rsag,
+                                        (off == 0u) ? pf_ptr0 : nullptr, (off == 0u) ? pf_bytes0 : 0u,
+                                        (off == 0u) ? pf_ptr1 : nullptr, (off == 0u) ? pf_bytes1 : 0u)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+#endif
 
         // Pass 17B: Non-ring fallback does not run GPU overlap -> clear without invoking so
         // the caller's `ensure_ran()` executes deferred mHC cleanly before post-update.
@@ -6763,6 +7112,15 @@ private:
         if (world_size_ <= 1 || M <= 0) return true;
         if (poisoned_) return false;
         if (!drain_legacy_qp_gpu_reads()) return false;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            if (!sparknet_.host_allreduce_argmax(cands, M)) {
+                poisoned_ = true;
+                return false;
+            }
+            return true;
+        }
+#endif
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         const int hops = (world_size_ == 4) ? 2 : 1;
@@ -6808,6 +7166,15 @@ private:
         if (world_size_ <= 1) return true;
         if (poisoned_) return false;
         if (!drain_legacy_qp_gpu_reads()) return false;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            if (!sparknet_.host_allgather_bytes(local_in, out_all, bytes_per_rank)) {
+                poisoned_ = true;
+                return false;
+            }
+            return true;
+        }
+#endif
 
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
 
@@ -6932,6 +7299,9 @@ private:
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
     int rank0_ctrl_fd_ = -1;
     std::array<std::unique_ptr<ds41::comm::DualRailRoceLink>, ds41::kWorldSize> peer_links_{};
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+    ds41::sparknet_bridge::SparknetTransport sparknet_{};
+#endif
     std::array<float*, ds41::kWorldSize> peer_tx_dev_{};
     std::array<uint8_t*, ds41::kWorldSize> peer_rx_base_dev_{};
     cudaStream_t d2h_stream_ = nullptr;
