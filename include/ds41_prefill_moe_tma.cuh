@@ -409,6 +409,8 @@ void rt_prefill_moe_w1w3_tma_64x96_kernel(
     } else {
         sp_row = s_e + __ldg(o_e + sc_row);
         mode_row = __ldg(sp_row);
+        // Hybrid raw rows have a mode byte. A dense UE8M0 tensor does not.
+        if (mode_row == 0u) ++sp_row;
         if (mode_row == 1u) {
             base_row = __ldg(sp_row + 1);
             if (preload_m1) {

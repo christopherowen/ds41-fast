@@ -372,6 +372,9 @@ struct ScaleRowCompact {
             } else if (md == 2u) {
                 b = __ldg(sp_row + 1);
             }
+            // Hybrid raw rows include a mode byte before the scales.
+            // Headerless raw tensors use the separate o_e == nullptr path.
+            if (md == 0u) ++sp_row;
             meta = md | (b << 8) | pm1;
         }
     }
@@ -438,6 +441,9 @@ struct ScaleRowSmemM1 {
             sp_row = s_e + __ldg(o_e + sc_row);
             const uint32_t md = __ldg(sp_row);
             const uint32_t b  = (md == 1u || md == 2u) ? static_cast<uint32_t>(__ldg(sp_row + 1)) : 0u;
+            // Hybrid raw rows include a mode byte before the scales.
+            // Headerless raw tensors use the separate o_e == nullptr path.
+            if (md == 0u) ++sp_row;
             meta = md | (b << 8) | pm1;
         }
     }
