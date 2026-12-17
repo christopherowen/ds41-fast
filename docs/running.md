@@ -19,14 +19,14 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 | RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
 | Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
 
-The v0.7 transport requires a **200G RoCE switch** for the full mesh of six rank pairs. A switchless four-Spark ring is still planned. The [porting guide](switchless-ring.md) is open to community contributors.
+The default transport uses a **200G RoCE switch** for the full mesh of six rank pairs. An opt-in **switchless four-Spark ring** via `dgx-spark-networking` (`SPARKNET_DIR=...`) is supported in v0.7.4 — see the [switchless ring guide](switchless-ring.md).
 
 ## Upgrading from v0.6.0 or v0.7.x
 
 **No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change. Deploy both together, because the frontend rejects a library with a different ABI version.
 
 1. Stop the cluster: `scripts/cluster_4x_stop.sh --config cluster.conf`
-2. Check out v0.7.3 and run the [build step](#1-build-on-gb10) on rank 0.
+2. Check out v0.7.4 and run the [build step](#1-build-on-gb10) on rank 0.
 3. Copy both files to the workers and relaunch:
 
 ```bash

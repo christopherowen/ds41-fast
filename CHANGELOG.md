@@ -1,5 +1,50 @@
 # Changelog
 
+## v0.7.4 — 2026-12-17
+
+Adds an opt-in switchless four-Spark ring, fixes two numerical parity bugs and several CUDA and RoCE races, and lowers small-batch GLP decode overhead.
+
+**Upgrading from v0.6.0 / v0.7.x:** no repacking. Rebuild and deploy `ds41-serve` and `libds41_fast.so` together on all four nodes. See [running.md](docs/running.md#upgrading-from-v060-or-v07x).
+
+### Switchless 4-Spark Ring (Opt-In)
+
+New Direct-MR transport through [`dgx-spark-networking`](https://github.com/christopherowen/dgx-spark-networking), contributed by [@christopherowen](https://github.com/christopherowen) in PR&nbsp;#6. See the [setup guide](docs/switchless-ring.md).
+
+- **Strict opt-in:** `SPARKNET_DIR` defaults to empty, and the build never searches for a checkout.
+- **Ring schedule:** writes to both neighbors at once on separate HCAs, then splits opposite-rank traffic 50/50 across two relay directions. Host collectives use their own context.
+- **Switched runs:** the topology is read once at startup, so there is no per-operation topology call.
+
+Follow-up hardening:
+
+- Startup fails closed if a required Direct-MR ring path is disabled, or if wire parameters or slab layout checksums differ between ranks.
+- On faults, the transport stays alive until the Engram prefetch threads have joined.
+- `StartupAgreement` uses the same ring-decode AllGather condition as the runtime hooks.
+- Sparse Engram A2A zeros unused per-peer tail bytes.
+- The topology JSON parser rejects malformed input and is tested under ASan and UBSan (`test_sparknet_config_host`).
+
+### Correctness & Parity Fixes
+
+- **Shared-expert SwiGLU parity:** rounds `w1` and `w3` outputs to BF16 before the SwiGLU clamp, matching `inference/model.py`. Contributed by [@christopherowen](https://github.com/christopherowen) in PR&nbsp;#7. A follow-up covers the DSpark `m32` and diet kernels and the GPU test references. `BINV=1` holds for `M <= 16` and `M > 16`.
+- **Hybrid raw W1/W3 scales (PR&nbsp;#15):** skips the leading mode byte on raw rows in the TMA and tiled W1/W3 prefill kernels. No repacking needed. Covered by `tests/test_w1w3_hybrid_raw_gpu.cu`.
+
+CUDA and RoCE synchronization fixes:
+
+| PR | Fix |
+| :--- | :--- |
+| #5 | Disarms Engram prefetch workers before switching batch layouts |
+| #8 | Removes a concurrent ring-fault read in the CED W2 producer |
+| #9 | Keeps TP4 LPT transport in sync while profiling prefill |
+| #10 | Preserves attention reduction order across prefill microbatches |
+| #12 | Synchronizes W2 P24A warps after ticket acquisition |
+| #13 | Avoids racing P24A claims in partial groups |
+
+### Performance & CI
+
+- **Small-batch GLP (PR&nbsp;#2):** keeps GLP inputs in registers, which lowers decode overhead while GLP is active. Output stays `0-ULP` identical.
+- **CQSP barriers (PR&nbsp;#14):** synchronizes tile reuse and removes the paired barrier branches.
+- **W2 GPU fixture (PR&nbsp;#4):** uses the production cache policy for async copies.
+- **Ring host tests:** fixes a use-after-free in `wait_until` and makes the `p15q` out-of-order wave check deterministic on busy CI runners.
+
 ## v0.7.3 — 2026-12-16
 
 Aligns the Weightless GLP `hc_fold_pre_engram` fold site, consolidates shared CUDA primitives with 0-byte SASS diff on GB10, renames internal pass-numbered headers, promotes the verified TP4 tuning flags to built-in defaults, and expands CI with ASan/UBSan and Clippy.
@@ -133,12 +178,30 @@ RDMA `packet_seq_err` stayed at `delta=0` on 16/16 counters in every configurati
   - **Certified Long-Context Pruning (`DS41_LONGCTX_CERT_PRUNE=1`):** Exact L20 top-2048 indexer pruning (`speedbench longctx` **`16K = 99.0 tok/s`**, **`64K = 100.1 tok/s`**; Needle PASS at `118,752` and `459,951` tokens).
 - **20M Lossless KV Pool & 64 Concurrent Users (`DS41_C64_K0_MIN_SLOTS=48`, `DS41_MIN_FREE_MIB=3072`):**
   - Scaled shared packed-FP4 KV pool to **`20,971,520` tokens (`20M`)** across **`64` slots** (`1,048,576` max context) with full `8 GiB/rank` Engram cache (`DS41_ENGRAM_SAFETY_FLOOR_MIB=4096`, `hard_clamped=0`), retaining `4.68–5.25 GiB` free RAM per node after peak `C64 + 256K + 457K` workloads.
-  - Live unprofiled rank-0 localhost results (`sparkDash` / `speedbench`): **`PF_8K = 13,546.5`**, **`PF_16K = 14,814.4`**, **`PF_64K = 15,713.5`**, **`PF_128K = 15,690.0`**, **`PF_256K = 15,276.9 tok/s`**; **`C1 = 88.6 tok/s`** (`10-run median 88.4`, `126 ms` TTFT), **`C16 = 344.2 tok/s`** (`286 ms` TTFT), **`C32 = 386.2`**, **`C64 = 547.1 tok/s`** (`989 ms` TTFT); **`speedbench` ALL median `92.0 tok/s` / aggregate `91.4 tok/s`** (`90.8` non-buffered geomean: `agentic 113.5`, `structured 103.9`, `code 100.3`, `longctx 91.3`); **`RealMark` quick = `1,533.2 · 98.4% (Grade A)`** (`3/3` in `47.8 s`, `0%` thinking leak); **`qeval = 71/75` (94.7%)**; **`qualify 6/6 PASS`** (`8/8` + `solo==C8` determinism, `16/16` RDMA `delta=0`).
+  - Live rank-0 localhost results with profiling off:
+
+    | Check | Result |
+    | :--- | :--- |
+    | Prefill 8K · 16K | 13,546.5 · 14,814.4&nbsp;tok/s |
+    | Prefill 64K · 128K · 256K | 15,713.5 · 15,690.0 · 15,276.9&nbsp;tok/s |
+    | Decode C1 | 88.6&nbsp;tok/s (10-run median 88.4&nbsp;tok/s, 126&nbsp;ms TTFT) |
+    | Decode C16 | 344.2&nbsp;tok/s (286&nbsp;ms TTFT) |
+    | Decode C32 | 386.2&nbsp;tok/s |
+    | Decode C64 | 547.1&nbsp;tok/s (989&nbsp;ms TTFT) |
+    | `speedbench` ALL | 92.0&nbsp;tok/s median, 91.4&nbsp;tok/s aggregate, 90.8&nbsp;tok/s non-buffered geomean |
+    | `speedbench` by category | agentic&nbsp;113.5 · structured&nbsp;103.9 · code&nbsp;100.3 · longctx&nbsp;91.3 |
+    | RealMark quick | 1,533.2 · 98.4% (Grade&nbsp;A), 3/3 in 47.8&nbsp;s, 0% thinking leak |
+    | `qeval` | 71/75 (94.7%) |
+    | `qualify` | 6/6 PASS: 8/8 and `solo==C8` determinism, 16/16 RDMA counters at `delta=0` |
+
 - **Frontend, Tool Calling, Security & Release Hardening:**
   - Wired official `DeepSeek-V4.1-Flash-1214` DSML `"tools"` / `"tool_choice"` encoding (OpenAI & Anthropic APIs, verified 16/16 byte-exact against official `encoding/encoding.py`), `enable_thinking` / `thinking` overrides, Claude Code `/v1/messages?beta=true` query-string routing, randomized omitted seed (while preserving deterministic explicit `seed`), `reasoning_effort` standard values, Anthropic `thinking` round-trip, and `/v1/models` `max_model_len` (`51/51` Rust tests PASS, `9/9` launcher tests PASS).
   - Bound rank-0 TCP control listeners and per-rank RoCE handshake listeners strictly to configured local IPv4 addresses (loopback-only HTTP on `127.0.0.1:8199` with `Host` CSRF check and `Connection: close`).
   - Hardened Rust `ds41-serve`: non-streaming disconnect detection (`<=250 ms` slot cancel), configurable request/stream timeouts (`900s`/`1800s`), safe UTF-16 slicing, failed SSE error framing without `[DONE]`, `/health_generate` fault distinction, `developer` role mapping, `tool_choice: "none"` DSML preservation, `max_tokens` clamping.
   - Enforced exact `engram_hash_meta_1214.bin` preflight on all ranks, aligned launcher watchdog floor (`DS41_MIN_FREE_MIB=3072`) with 3-sample hysteresis + log rotation + `DS41_EXTRA_ARGS` reject list, strict unknown-dtype rejection in `pack_model_1214.py`, and added the community [Switchless 4-Spark Ring Porting Guide](docs/switchless-ring.md).
+
+<details>
+<summary><strong>Development history: v0.1.0 to v0.5.0</strong></summary>
 
 ## v0.5.0 — 2026-12-14
 
@@ -149,7 +212,7 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 - **`CQSP-64 v2` Register-Score 64-Head FP4-KV Attention:**
   - Eliminates `k_half` split & `smSc` barriers with 8-warp `K_TILE=32` register-resident scores, deferred `row_l` reduction, exact FP16 `HMUL2` FP4×FP8_E4M3 dequant, and L2-pinned KV pool (`0 B` spills): **`0.907 ms/L` (`M=2K`, `47.3 TF`)**, **`1.673 ms/L` (`M=4K`, `51.3 TF`)**, **`3.205 ms/L` (`M=8K`, `53.6 TF`)**, and **`6.269 ms/L` (`M=16K`, `54.8 TFLOPS`, `1.92×` vs v0.4 `28.6 TF` with `8.3×` tighter FP64 parity `max_err = 1.214e-4`)**.
 - **Official `1214` Exact `Expert.forward` (`rw * a` BEFORE `BF16 → e4m3 → W2`) & `M=16K` MoE Prefill (`src/cpu_ref_layer.cpp`):**
-  - Verified live on `spark-01` GB10 (including the `0x3EA0` vs `0x3E9A` rounding counterexample) with `0 / 327,680` exact BF16 bit diffs: Cold-L2 `M=64` **`1.939 ms/L` (`77.5 ms` × 40L, `251.3 GB/s` W2)**, `M=4096` **`11.728 ms/L` (`37.1 TF`)**, `M=8192` **`19.074 ms/L` (`45.6 TF`, `10,737 tok/s` MoE)**, `M=16384` **`42.521 ms/L` (`40.9 TF`)**.
+  - Verified live on GB10 (including the `0x3EA0` vs `0x3E9A` rounding counterexample) with `0 / 327,680` exact BF16 bit diffs: Cold-L2 `M=64` **`1.939 ms/L` (`77.5 ms` × 40L, `251.3 GB/s` W2)**, `M=4096` **`11.728 ms/L` (`37.1 TF`)**, `M=8192` **`19.074 ms/L` (`45.6 TF`, `10,737 tok/s` MoE)**, `M=16384` **`42.521 ms/L` (`40.9 TF`)**.
 - **C1 Per-Layer Fused Non-MoE Megakernel & L20 Token-Peek Rank-64 Pruner (`kernels/ds41_c1_megakernel.cu`, `include/ds41_l20_pruner.hpp`, `tests/test_l20_pruner_host.cpp`):**
   - Fuses `mHC + RMSNorm + Top-6 Router + CSR Pack + ActQuant` (`0` bit diffs across 8/8 configs): 40-layer `M=1` **`10.67 → 1.219 ms` (`8.75×`)**, `M=6` **`14.87 → 1.747 ms` Eager (`8.51×`) / `24.53 → 2.744 ms` Graph (`8.94×`)**.
   - `L20TokenPeekProbe`: `655 KB`, `29.5 µs/draft` on Grace ARM64, exhaustive 64-seq TVD = **`3.178e-16`**, `0/2000` Philox diffs.
@@ -157,20 +220,20 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
   - Verified live on real 40-layer `DeepSeek-V4.1-Flash-1214` weights (`'The capital of France is' → ' Paris' (0.7424)`, `'def fibonacci...' → ' n' (0.9870)`): measured `U_contig(6/64) = 21.40 / 89.64`, shared-KV sibling tree `U_sib(8) = 16.19` (`3.526/6` = `58.8%` overlap, `1.46` marginal experts/leaf), and mixed 4-domain `U_mix(64) = 139.69`.
 - **Content-Addressed KV Database, Shared-Load FlashMLA & Tool-Window Shadow Re-Render (`include/ds41_kv_database.hpp`, `tests/test_kv_database_host.cpp`):**
   - `890 B/tok/rank` (`27.7M` tokens in 23 GiB RAM), `8.0×` shared prefix KV read savings across 8 parallel 64K forks, instant-cancel Shadow Re-Render (`208/208` checks PASS under ASan/UBSan & GCC 13 `-DNDEBUG`).
-- **Live Dual-Rail 200G RoCE Verification on CRS812 (`src/rdma_direct4.cpp`, `spark-01 ↔ spark-03`):**
+- **Live Dual-Rail 200G RoCE Verification on CRS812 (`src/rdma_direct4.cpp`, two nodes):**
   - **`6.81 µs`** (`10 KiB` 1-rail), **`7.22 µs`** (`16 KiB` 1-rail), **`9.69 µs`** (`60 KiB` 2-rail), **`53.46 µs`** (`1 MiB` 2-rail = **`156.93 Gb/s` uni / `313.85 Gb/s` bidir**), exact `0-ULP` BF16 AllReduce (`1.0 + 2.0 = 3.0 / 0x4040`), plus `scripts/cluster_4x_start.sh` `DS41_TOKENIZER` 4-rank SHA-256 preflight & `front/src/main.rs` `--allow-scaffold` live guard (`13/13` `.cu` 0-warn, `9/9` host C++ suites, `13/13` Rust tests `-D warnings`).
 - **Zero-Dependency Raw Linux `io_uring READ_FIXED` + `bg-APST=7 ms` Keepalive (`include/ds41_engram_uring.hpp`, `tests/bench_engram_uring_apst.cpp`):**
   - Raw `<linux/io_uring.h>` syscalls (zero `liburing-dev`) with 64 KiB-aligned `IORING_REGISTER_BUFFERS`, `128 KiB` MDTS auto-splitting, ARM64 acquire/release + `dmb osh` DMA fence, per-ID CQE tracking with fail-closed `ring_poisoned_` (P0-09), Cortex-X925 `SCHED_FIFO` pinning, and dedicated `lifecycle_mu_` RAII `EngramApstKeepalive` (P0-10).
-  - **Live `spark-01` receipts on REAL 94.56 GiB `1214` Engram shard (`model-00047-of-00048.safetensors`):**
+  - **Live GB10 receipts on REAL 94.56 GiB `1214` Engram shard (`model-00047-of-00048.safetensors`):**
     - `C16 QD=48 × 16 KiB`: `pread` `28.80 ms` → `io_uring READ_FIXED` **`0.432 ms` (`66.66×` faster, bit-exact)**.
     - Controlled idle-gap APST cliff (`25 ms` / `120 ms` idle): `1.240 → 0.744 ms` (`1.67×`, p95 `2.26×`) and **`10.319 → 0.601 ms` (`17.18×` — saves `9.72 ms/step` at C16)**.
 - **2-Tier 448 MiB Deterministic Engram Hot-RAM & Previous-Turn Replay Cache (`include/ds41_engram_hot_cache.hpp`, `tests/test_engram_hot_cache.cpp`):**
   - Exact 1214 `264 B` row / `15 rows/4 KiB` zero-straddle packing, immutable Tier-1 Zipf table (`<= 256 MiB`) + position-independent Tier-2 LRU replay cache (`<= 192 MiB`), 64-bit `(CRC32|FNV-1a)` integrity tag with 1-bit corruption auto-heal: **`99.08%` Turn-2 RAM hit rate (`99.9919%` on shifted post-edit suffixes)** on 50K-token 20-line agentic edits and **`89.44%`** Zipf C16 hit rate (`0-ULP` byte-identical).
 - **`19.61 MB` L2-Resident Causal Residual EAGLE-3 Training Suite + Engram L15 Tap (archived):**
   - Complete PyTorch 5-phase recurrent rollout (`K=1→4→8→failure→MXFP4 QAT`) + `Philox4x32` Gumbel-Max winner loss + DSpark Residual Cascade + 22 KB per-session Rank-8 LoRA + **Engram L15 Tap** (`+174,082 B` → **`19,608,578 B < 20 MB < 24 MB` L2**) + `.ds41_eagle3` exporter.
-  - Live smoke-tested on `spark-01` GB10 GPU (`nvcr.io/nvidia/pytorch:26.07-py3`): **`6.34 s`**, `loss 6.79 → 3.90`, `SQNR = 18.87 dB`, `Philox4x32` GPU vs CPU `0.000e+00`, 18/18 SHA-256 checksums verified.
+  - Live smoke-tested on a GB10 GPU (`nvcr.io/nvidia/pytorch:26.07-py3`): **`6.34 s`**, `loss 6.79 → 3.90`, `SQNR = 18.87 dB`, `Philox4x32` GPU vs CPU `0.000e+00`, 18/18 SHA-256 checksums verified.
 - **Zero-Training Speculation Trio & CAST/Censoring (`include/ds41_spec_oracle.hpp`, `include/ds41_spec.hpp`):**
-  - Added `CounterfactualAcceptanceOracle` (`992 B`, **`1.86 µs/depth`** on live `spark-01` Grace ARM64), `post_gumbel_margin_confidence` (`Δ_g`), 256-bit `SrpFuzzyCopyIndex` (`2 MiB` for 64K `h_39` vectors), `ced_forced_token_half_depth_eligible`, `CensoredAcceptanceTracker` (fixes C8–C32 shallow-`k` starvation), `CastTreeBuilder`, `CleanPrefixPass2Controller`, 256-row `RouterBranchDiscontinuer` (`12 KiB` mask), and full `NaN`-safe `safe_clamp01` guards (P1-03..P1-07).
+  - Added `CounterfactualAcceptanceOracle` (`992 B`, **`1.86 µs/depth`** on live GB10 Grace ARM64), `post_gumbel_margin_confidence` (`Δ_g`), 256-bit `SrpFuzzyCopyIndex` (`2 MiB` for 64K `h_39` vectors), `ced_forced_token_half_depth_eligible`, `CensoredAcceptanceTracker` (fixes C8–C32 shallow-`k` starvation), `CastTreeBuilder`, `CleanPrefixPass2Controller`, 256-row `RouterBranchDiscontinuer` (`12 KiB` mask), and full `NaN`-safe `safe_clamp01` guards (P1-03..P1-07).
 - **Canonical 11-Bucket CUDA Graphs, Row-Sharded Embed, Opt-In Weightless GLP, Double-Buffered Direct-to-Wire RoCE & 4-Spark Ops:**
   - `src/ds41_engine.cu`, `kernels/ds41_layer_full.cu`, `kernels/ds41_mxfp4_blackwell_mma.cu`, `kernels/ds41_glp.cu`: 11 canonical graph buckets `{1..64}`, device `d_active_m` skipping padded rows in CSR/MoE (P1-08), canonical FP32 `pair_out_f32` gather eliminating extra BF16 rounding (P0-08), RAII `GpuWorkspace` (P1-09), buffered `health_generate` with real `timeout_ms` & 0 lost tokens (P0-06), warp-safe opt-in `ds41_glp.cu` (P1-10, `12/12` `.cu` modules 0 warnings).
   - `include/ds41_sharded_embed.hpp`: TP4 row-sharded `embed.weight` (`+0.993 GiB/rank` freed) with self-view/overlap/overflow guards (P0-14).
@@ -184,17 +247,17 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 ### `CQSP-64` Swizzled `ldmatrix` Attention, Exact `1214` `model.py`/`kernel.py` Parity & Full P0/P1 Hardening
 - **Complete-Query Sequence-Parallel 64-Head FP4-KV Attention (`CQSP-64`):**
   - 1 CTA (512 threads = 16 warps) owns 1 query × ALL 64 heads, dequantizing each 288B FP4-KV tile (`16 × 512`) ONCE via vectorized `uint4` 128B XOR-swizzled stores + register-prefetched KV pipelining + zero-bank-conflict hardware `ldmatrix.x4` (`QK^T`) & `ldmatrix.x4.trans` (`P@V`) directly into `mma.m16n8k16.row.col.f32.bf16` Tensor Cores.
-  - **Live `spark-01` receipts (`0 / 8,192` exact FP32 bit diffs vs TP4-16, `4.98e-4` vs FP64 CPU ref):**
+  - **Live GB10 receipts (`0 / 8,192` exact FP32 bit diffs vs TP4-16, `4.98e-4` vs FP64 CPU ref):**
     - `M=2048`: **`1.670 ms/L` (`25.7 TF`)** — `1.85×` vs swizzled TP4-16 (`3.10×` vs original TP4-16) → **`33.4 ms` × 20L**.
     - `M=4096`: **`3.188 ms/L` (`26.9 TF`)** — `1.91×` vs swizzled TP4-16 (`3.22×` vs original) → **`63.8 ms` × 20L**.
     - `M=8192`: **`6.109 ms/L` (`28.1 TF`)** — `2.01×` vs swizzled TP4-16.
     - `M=16384`: **`12.023 ms/L` (`28.6 TF`)** — **`2.06×`** vs swizzled TP4-16 (**`3.38×`** vs original `40.63 ms`, saving **`572 ms` × 20L** and removing all 20 Attention RoCE collectives).
 - **Exact Official `DeepSeek-V4.1-Flash-1214` `inference/model.py` & `inference/kernel.py` Parity (`tests/test_real_1214_golden_layer.cu`):**
-  - Audited official downloaded `1214` `inference/{model.py,kernel.py}` directly on `spark-01` and aligned all GPU + CPU operators:
+  - Audited official downloaded `1214` `inference/{model.py,kernel.py}` directly on GB10 and aligned all GPU + CPU operators:
     - **Sinkhorn-20 (`kernels/ds41_mhc_norm.cu`, `src/cpu_ref_layer.cpp`):** Exact match to `kernel.py:436-459` (row-wise FP32 `softmax(-1) + eps`, col-norm, then `19×` row+col norm) — live GPU vs CPU `max_err = 5.96e-08`.
     - **mHC Post-Residual (`kernels/ds41_layer_full.cu`):** Fixed orientation to official `model.py:967` (`comb[i*4 + r]`, P1-04) — live GPU vs CPU `max_err = 4.47e-08`.
     - **Compressed KV Format (`kernels/ds41_layer_full.cu`, `tests/test_full_layer_1214.cu`):** Fixed compressed KV scale layout to official `model.py:760` (`16`-element groups, `32 × FP8 E4M3` scales = `288 B`, P0-08) + `kv_id < 0` bounds masking (`0.0512 ms/L` = `2.05 ms` × 40L).
-  - **Live Real-Checkpoint Golden Parity on `spark-01` (`model-00002`, `model-00005`, `model-00043`):**
+  - **Live Real-Checkpoint Golden Parity on GB10 (`model-00002`, `model-00005`, `model-00043`):**
     - Real `embed.weight` → Real `layers.2.ffn_norm.weight` RMSNorm: `max_err = 5.96e-08`.
     - Real `layers.2.ffn.gate` Top-6 Canonical Router + Zero-Host-Bubble Device CSR Packer: **`0/48` ID diffs, `rw_err = 0.00e+00`**.
     - Real `norm.weight` → Real `head.weight` Per-Row INT8 Certified Target LM Head: **`0/8` diffs @ `T=0` AND `0/8` diffs @ `T=1.0` Philox4x32 Gumbel-Max (`99.9351%` pruned)**.
@@ -208,15 +271,15 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 ### Blackwell `sm_121a` kernel optimizations and release audit
 - **Warp-Native `N8K32` Fused MoE + L2-Pinned Canonical `0-ULP` `W2+Gather`:**
   - Offline `N8K32` warp-native layout kills `288 B` `W2` cache-line misalignment and runtime warp shuffles; zero-extra-smem unioned `smA`/`smAct` + 16-byte XOR swizzle eliminates 8-way shared-memory bank conflicts; `BF16(rw * d)` before cast guarantees **`0 / 327,680` exact BF16 bit diffs even with unequal router weights**.
-  - Live `spark-01` receipts: Cold-L2 `M=64` (95 exp) **`2.099 ms/L` (`83.9 ms` × 40L, `W2 = 215.6 GB/s`)**, Prefill `M=2048` **`8.852 ms/L` (`2.37×` vs `20.94 ms` cuBLAS BF16)**, Prefill `M=4096` **`11.159 ms/L` (`39.0 TF`)**.
+  - Live GB10 receipts: Cold-L2 `M=64` (95 exp) **`2.099 ms/L` (`83.9 ms` × 40L, `W2 = 215.6 GB/s`)**, Prefill `M=2048` **`8.852 ms/L` (`2.37×` vs `20.94 ms` cuBLAS BF16)**, Prefill `M=4096` **`11.159 ms/L` (`39.0 TF`)**.
 - **Weight-As-A Hardware Check:** Verified Blackwell `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e2m1.e4m3.f32.ue8m0` (Weight-As-A `m16` interleaving `W1`/`W3` for zero-smem in-register `SwiGLU`, `n8` activation half-padding): **`max_rel = 1.62e-7` (`0 ULP` hardware pass)**, **`1.407 ms`** (`M=64`) and **`6.673 ms`** (`M=4096`).
 - **Native `sm_121a` `MXFP8 × MXFP8` Dense Prefill GEMMs (`kernels/ds41_dense_mxfp8_mma.cu`):** **`104.6 TFLOPS`** (`0/4096` exact bit diffs vs official `1214` `fp8_gemm`), all 5 dense GEMMs = **`1.657 ms/L` @ `M=2048` (`1.86×` vs cuBLAS BF16)** and **`3.182 ms/L` @ `M=4096`**; added `"memory"` clobbers to `cp.async` PTX.
 - **Per-Row `INT8`-Coarse Certified Target LM Head for `T=0` & `T=1.0` Philox4x32 Gumbel-Max (`kernels/ds41_cert_int8_lmhead.cu`):**
   - Hardened with P0/P1 fixes: shared canonical `dev_canonical_bf16_dot_row()` reduction tree (P0-04), FP64 norm/residual accumulation + outward rounding (P0-05), exact `-INFINITY` ordered sentinel (P1-01), and exact symmetric `||x - x_bf16||_2 * ||W_v||_2` multi-row Cauchy-Schwarz enclosure.
-  - Live `spark-01` on REAL `DeepSeek-V4.1-Flash-1214` `head.weight` (`model-00043-of-00048.safetensors`, `[32320, 5120]` BF16, `0.962%` residual): **`0/64` diffs**, **`99.997%` pruned (median=1, p95=1, max=1)**, **`0.790 ms`** (`2.08×`) at BOTH `T=0` and `T=1.0`, plus **`1.116 ms`** for ALL 6 C1-Verify tokens simultaneously @ `T=1.0` (`0/6` diffs) via zero-error `int8→bf16` `m16n8k16` Tensor Cores.
+  - Live GB10 on REAL `DeepSeek-V4.1-Flash-1214` `head.weight` (`model-00043-of-00048.safetensors`, `[32320, 5120]` BF16, `0.962%` residual): **`0/64` diffs**, **`99.997%` pruned (median=1, p95=1, max=1)**, **`0.790 ms`** (`2.08×`) at BOTH `T=0` and `T=1.0`, plus **`1.116 ms`** for ALL 6 C1-Verify tokens simultaneously @ `T=1.0` (`0/6` diffs) via zero-error `int8→bf16` `m16n8k16` Tensor Cores.
 - **Tensor-Core Shared-Latent L2-Pinned FlashMLA:** Uses `1214` `kv_source=[2,8,14,20]` L2-pinned compaction + `m16n8k16` MQA-16 Tensor Cores (with `SPLIT_K` divisibility `static_assert` fix): **`0.0247 ms/L` (`0.99 ms` × 40L)** C1 `M=1`, **`0.0390 ms/L` (`1.56 ms` × 40L)** C1 Verify `M=6`, **`0.0900 ms/L` (`3.60 ms` × 40L)** C16 `M=16`, **`0.1948 ms/L` (`7.79 ms` × 40L)** C16 Verify `M=64` 2-TOK-FUSED (**`-17.79 ms/step`** vs scattered).
 - **L2-Resident `19.80 MB` 1-Layer Dense Causal EAGLE-3 Drafter:** Vectorized `__hfma2` + `__dp4a` inside ONE CUDA Graph: Cold-L2 Step 1 = `0.1532 ms`, L2-Hot Steps 2..6 = **`0.0549 ms/step` (`2.79×`)**, FULL 6-step rollout = **`0.3461 ms`** (`2.43×` faster than `0.842 ms` 3L DSpark).
-- **Live Dual-Rail 200G RoCE Sequence-Parallel `BF16 RS + x_fp8 AG` (`src/rdma_direct4.cpp`, `tests/bench_roce_sp_rs_fp8ag.cpp`):** Fixed CQ early-completion race (`done_s`/`done_r` counters) + bounds/timeout guards (P0-09/P1-08/P1-09); live `spark-01 ↔ spark-02` **`177.3 Gbps`** sustained full-duplex: **`1.98×` @ `M=64` (`-3.66 ms/step`)**, **`2.64×` @ `M=2048/4096` (`-141 to -282 ms` / 80 ARs)**.
+- **Live Dual-Rail 200G RoCE Sequence-Parallel `BF16 RS + x_fp8 AG` (`src/rdma_direct4.cpp`, `tests/bench_roce_sp_rs_fp8ag.cpp`):** Fixed CQ early-completion race (`done_s`/`done_r` counters) + bounds/timeout guards (P0-09/P1-08/P1-09); live two-node **`177.3 Gbps`** sustained full-duplex: **`1.98×` @ `M=64` (`-3.66 ms/step`)**, **`2.64×` @ `M=2048/4096` (`-141 to -282 ms` / 80 ARs)**.
 - **Zero-Training Speculation & Concurrency Hardening (`include/ds41_spec.hpp`, `include/ds41_kv_state.hpp`, `include/ds41_config.h`, `front/src/main.rs`, `src/ds41_engine.cu`, `pack/pack_model_1214.py`):**
   - Added `MarkovConditionalTreeForker`, `OnlineSessionNgramBias`, `BytePricedRowMarket` (C1 + Global C16), `RouterBranchDiscontinuer` (768 B in-flight 0-ULP branch pruner), and 256-row multi-occurrence `CopyPredictionDrafter` (`8→32→64→128→192→256`).
   - Applied P0/P1 audit fixes: synchronized multi-request token dispatcher + full Anthropic SSE lifecycle + exact Content-Length in `front/src/main.rs` (P0-03/P1-12), CSA2 subnormal underflow bound (P0-06), `ds41::kRmsNormEps` (`1e-20`) & metrics mutex in `src/ds41_engine.cu` (P0-07/P1-16), cross-request `state_uid_` guard in `CedKvStateMachine` (P1-15), `pack_model_1214.py` rank/length validation (P1-14), official 1214 Engram vocab/table constants in `ds41_config.h`, and `11/11` `sm_121a` `.cu` modules in `Makefile cuda-check`.
@@ -224,7 +287,7 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 ## v0.2.1 — 2026-12-14
 
 ### FP8-Coarse Certified Target LM Head, Gumbel-Max Coupled Drafting & Claude Code Native Serving
-- **FP8-Coarse Certified Target LM Head (`kernels/ds41_cert_lmhead.cu`):** Verified live on `spark-01` using real `1214` `[32320, 5120]` BF16 (`2.85%` row residual vs `75.3%` SVD): **`0/64` mismatches (`0 ULP`)**, **`99.997%` pruned** (median `1`, max `3` survivors), Cold-L2 **`1.6189 → 0.8022 ms` (`2.02×`, `-0.817 ms/step`)**.
+- **FP8-Coarse Certified Target LM Head (`kernels/ds41_cert_lmhead.cu`):** Verified live on GB10 using real `1214` `[32320, 5120]` BF16 (`2.85%` row residual vs `75.3%` SVD): **`0/64` mismatches (`0 ULP`)**, **`99.997%` pruned** (median `1`, max `3` survivors), Cold-L2 **`1.6189 → 0.8022 ms` (`2.02×`, `-0.817 ms/step`)**.
 - **Gumbel-Max Coupled Drafting + 15-Scalar Confidence MLP + 64-Row Copy/Prediction Drafts (`include/ds41_sampler.hpp`, `include/ds41_spec.hpp`):** Shared `Philox4x32` Gumbel noise (`gcouple=0.8`) for exact-distribution `T>0` drafting, deterministic `15→64→5` confidence MLP gate + dynamic `5→7` draft widening, and 64-row exact copy/prediction drafter (`8→32→64` with exponential backoff).
 - **Anthropic Messages API & Claude Code Prefix-Cache Protection (`front/src/main.rs`):** Added `POST /v1/messages` (JSON + SSE) and `POST /v1/messages/count_tokens`, automatic `x-anthropic-billing-header` stripping, canonical `tool_use_id` argument cache (`16,384` entries), and OpenAI `prediction` parsing.
 - **Official `1214` Numerics & GB10 Unified-Memory Hygiene:** Added `amax >= 1e-4` clamp in `ds41_act_quant_mxfp8_kernel` and `posix_fadvise(POSIX_FADV_DONTNEED)` in `src/pack_vmm_loader.cpp` so OS page cache never steals GB10's KV pool.
@@ -233,10 +296,10 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 ## v0.2.0 — 2026-12-14
 
 ### Native Blackwell `sm_121a` MXFP8×MXFP4 Tensor Cores, Full-Layer Kernels & Hardware Physics Gates
-- **Official `1214` Reference Audit:** Inspected real `DeepSeek-V4.1-Flash-1214` `config.json` & `inference/model.py` on `spark-01`, confirming `1214` natively uses dynamic block-32 `UE8M0` `e4m3` activations × `e2m1` expert weights (`act_quant(32,ue8m0) + fp4_gemm`) and includes a built-in trained `DSparkConfidenceHead` + rank-256 `DSparkMarkovHead`.
+- **Official `1214` Reference Audit:** Inspected real `DeepSeek-V4.1-Flash-1214` `config.json` & `inference/model.py` on GB10, confirming `1214` natively uses dynamic block-32 `UE8M0` `e4m3` activations × `e2m1` expert weights (`act_quant(32,ue8m0) + fp4_gemm`) and includes a built-in trained `DSparkConfidenceHead` + rank-256 `DSparkMarkovHead`.
 - **Native `sm_121a` Block-Scaled `MXFP8 × MXFP4` Grouped MoE (`kernels/ds41_mxfp4_blackwell_mma.cu`):** Exploits Blackwell's `mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0` (verified `0 ULP` / `rel_err = 2.18e-7` vs `1214` CPU ref), coalesced `uint4` + `L2::evict_first` streaming loads, `smA`-resident multi-N grouped `W2`, and lock-free BF16 gather-reduce:
-  - Live `spark-01` `M=2048` (`384×32`) FULL 1-layer MoE (`W1+W3+SwiGLU+W2+Gather`): **`11.150 ms/L`** (`W1+W3 = 5.703 ms` @ `200.3 GB/s`, **`1.88×`** faster than `20.94 ms` cuBLAS BF16).
-  - Live `spark-01` `M=4096` (`384×64`) FULL 1-layer MoE: **`14.664 ms/L` (`29.7 TFLOPS`)**.
+  - Live GB10 `M=2048` (`384×32`) FULL 1-layer MoE (`W1+W3+SwiGLU+W2+Gather`): **`11.150 ms/L`** (`W1+W3 = 5.703 ms` @ `200.3 GB/s`, **`1.88×`** faster than `20.94 ms` cuBLAS BF16).
+  - Live GB10 `M=4096` (`384×64`) FULL 1-layer MoE: **`14.664 ms/L` (`29.7 TFLOPS`)**.
   - Live Cold-L2 3-Bucket Blackwell Hybrid Wide `M=64` REAL Full MoE (`95` exp, `W1+W3 + REAL Grouped W2`, ZERO `1.5×` estimates): **`2.340 ms/L` (`93.6 ms` × 40L)**.
 - **Round-2 GB10 Physics Gates:**
   - Gate 1 (True Peak TFLOPS): **`107.06 TFLOPS`** BF16→FP32, **`214.00 TFLOPS`** MXFP8×MXFP4 (`856 TF ×4`), **`213.68 TFLOPS`** MXFP8×MXFP8.
@@ -252,13 +315,13 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 
 ## v0.1.0 — 2026-12-14
 
-### Live Blackwell GB10 & 200G RoCE (`spark-01` & `spark-02`, `sm_121a`) Bringup
+### Live Blackwell GB10 & 200G RoCE (two nodes, `sm_121a`) Bringup
 - Compiled all five production CUDA `sm_121a` kernel modules (`ds41_mxfp4_moe.cu`, `ds41_mhc_norm.cu`, `ds41_comm_direct4.cu`, `ds41_drafter_svd_head.cu`, `ds41_csa2_attn.cu`) cleanly on CUDA `13.0.88`.
 - **C1 MXFP4 MoE:** Upgraded `ds41_mxfp4_moe.cu` to CUDA 13 native `<cuda_fp4.h>` + coalesced `uint4`/`float4` (`0 B` spills, 52 regs): **`240.2 GB/s`** sustained effective DRAM BW with hybrid 1b/2b UE8M0 scales (**`+8.20%`** vs raw at exact **`0 ULP`**).
 - **Wide `M=64` Hybrid MoE:** Added `ds41_moe_cold_m1_smem_h_kernel` (`236.1 GB/s`) + software-pipelined `ds41_moe_tc_fused_w1w3_swiglu_kernel` (`180.8 GB/s`) → **`1.984 ms/layer`** (`79.4 ms` × 40L, `213.6 GB/s` eff BW, passing the `≤ 2.0 ms/L` gate).
 - **Real `1214` Rank-256 Int8 SVD Drafter LM Head:** Built `pack/build_svd_head.cu` (cuBLAS + cuSOLVER, `802.3 ms` build time on real `1214` `[129280, 5120]` BF16) → **`100.00%` (64/64) Top-1 argmax**, **`99.06%` Top-5 recall@512**, and **`0.063 ms` cold-L2** (`22.0×`, saves `1.320 ms/step`) at `M=1` / **`0.083 ms`** (`17.5×`) at `M=5`.
 - **L2 Bubble-Prefetch & Higham CSA2 GPU Pruning:** Verified **`5.82×`** L2 bubble-prefetch (`1,375 GB/s` across `133 µs` bubble) and **`7.36×`** Higham-certified CSA2 GPU pruning (`0/512` exact diffs at 65K ctx, `98.8%` sub-pages pruned).
-- **Live 200G ConnectX-7 RoCE Direct-4 (`spark-01 ↔ spark-02`):** Verified `libibverbs` `RDMA_WRITE_WITH_IMM` over `rocep1s0f0` GID 3: `6.83 µs` (`M=1`), `11.17 µs` (`M=6`, `0.89 ms/step`), `18.25 µs` (`M=16`), `55.62 µs` (`M=64`).
+- **Live 200G ConnectX-7 RoCE Direct-4 (two nodes):** Verified `libibverbs` `RDMA_WRITE_WITH_IMM` over `rocep1s0f0` GID 3: `6.83 µs` (`M=1`), `11.17 µs` (`M=6`, `0.89 ms/step`), `18.25 µs` (`M=16`), `55.62 µs` (`M=64`).
 - **Real `1214` Layer-2 GPU vs CPU Verification:** Added `ds41_moe_down_mxfp4_0ulp_kernel` and `ds41_dense_fp8.cu` (32×32 FP8 E4M3 + BF16 RMSNorm + BF16 router); verified full Layer-2 routed MoE directly on real `model-00005-of-00048.safetensors` (`norm_err=0`, `rw_err=0`, `rel_err=3.79e-7`, `0.1168 ms` / `4.67 ms × 40L`).
 - **Production `libds41_fast.so` & `O_DIRECT` VMM Loader:** Built `src/ds41_engine.cu` + `src/pack_vmm_loader.cpp` (`2.15 GB/s` `O_DIRECT` streaming on real `1214` shard `01`) and verified live GB10 `dlopen` execution (`test_so_gpu_e2e`).
 - **Real `1214` BPE Tokenizer (`front/src/tokenizer1214.rs`):** Zero-dependency byte-level BPE + `tokenizer.json` loader enforcing `special_spans` anti-injection boundaries (7/7 `cargo test` PASS, zero warnings).
@@ -272,3 +335,5 @@ Standalone kernel benchmarks cited in this and earlier entries are archived and 
 - Implemented `1214` co-sharded ViT `64 KiB O_DIRECT` packer (`pack/ds41_pack.py`) + C++ SHA-256 verifier.
 - Implemented standalone Rust `ds41-serve` frontend with `1214` anti-injection `special_spans`, 8 grounding tokens, multi-turn `role: "tool"` merging, and exact streaming/full-parity parallel DSML parser.
 - Incorporated full architecture and code review fixes.
+
+</details>

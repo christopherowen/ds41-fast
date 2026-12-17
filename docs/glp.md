@@ -9,7 +9,20 @@
 
 GLP is the steering format from Matt Suiche's [Weightless](https://github.com/msuiche/weightless) project, based on directional ablation ([Arditi et al.](https://arxiv.org/abs/2406.11717)). The reader (`include/ds41_glp.hpp`, `src/ds41_glp.cpp`) and kernels (`kernels/ds41_glp.cu`) are clean-room implementations, with no vendored code. See [CREDITS.md](../CREDITS.md).
 
+## Recommended Vectors and Versions
+
+**Use an `L1-30` vector with `ds41-fast >= v0.7.3`**, for example `glp.dsv41-flash-1214-GLP-40-L1-30.gguf`.
+
+| Choice | Why |
+| :--- | :--- |
+| `L1-30` vector | Stops before the DSpark tap layers (`37..39`) |
+| Older full-depth `L1-39` vector | Not recommended: can leak Chinese tokens in thinking mode and perturb the tap layers |
+| `ds41-fast >= v0.7.3` | Aligns the `hc_fold_pre_engram` fold site with the vector's layer index |
+| `ds41-fast >= v0.7.4` | Adds register-cached GLP kernels that lower small-batch decode overhead |
+
 ## Live 4-Spark Verification
+
+Measured on v0.7.0:
 
 | Check | Result |
 | :--- | :--- |
@@ -40,7 +53,7 @@ Both GLP hook points work in prefill (non-SP, Block-SP, Cyclic-4 SP, CED exact-t
 
 ### 2. `hc_fold_pre_engram` (GLP `spec_version` 3 — mHC fold + companion `o_proj` writer)
 
-- **Site A (mHC fold, pre-Engram):** At the entry of Layer $L$, **before** Engram injection (layers `1` and `14`), Layer `20` CED KV writes and the Attention mHC pre-mix. It computes the 4-stream mean and subtracts its projection from all 4 streams (`launch_ds41_glp_project_mhc4_mean_bf16`):
+- **Site A (mHC fold, pre-Engram):** Direction $\hat{d}_L$ steers the fold that consumes Layer $L$'s FFN write. Since v0.7.3 it runs on entry to Layer $L+1$, **before** Engram injection (layers `1` and `14`), Layer `20` CED KV writes and the Attention mHC pre-mix. It computes the 4-stream mean and subtracts its projection from all 4 streams (`launch_ds41_glp_project_mhc4_mean_bf16`):
   $$h_{\text{mean}} = \frac{1}{4}\sum_{s=0}^{3} h^{(s)}, \qquad h^{(s)} \leftarrow \operatorname{bf16\_rn}\!\left(h^{(s)} - \alpha \,(h_{\text{mean}} \cdot \hat{d}_L)\,\hat{d}_L\right) \quad \forall s \in \{0,1,2,3\}$$
   This projects the 4-stream mean along $\hat{d}_L$ while preserving inter-stream differences $(h^{(s)} - h^{(s')})$.
 - **Site B (companion Attention `o_proj` / `wo_b` writer):** Inside Layer $L$, after the Attention AllReduce or ReduceScatter and before the Attention mHC post-update. It uses the same $\hat{d}_L$ and $\alpha$. Steered layers always use the full FP32 Attention AllReduce, which keeps all batch sizes, SP modes and ranks bit-exact under `DS41_BATCH_INVARIANT_EXACT=1`:
@@ -48,7 +61,7 @@ Both GLP hook points work in prefill (non-SP, Block-SP, Cyclic-4 SP, CED exact-t
 
 ### Note on DSpark Tap Layers (`37..39`)
 
-The DSpark drafter reads its taps before layers `{37, 38, 39}`, so steering late layers can change draft acceptance. GLP files can cover any subset of layers. Compare a range that skips the taps (for example `10..35`) with a full-depth range on your own prompts.
+The DSpark drafter reads its taps before layers `{37, 38, 39}`, so steering late layers can change draft acceptance. GLP files can cover any subset of layers. The recommended `L1-30` range stops before the taps.
 
 GLP never modifies DSpark's own 3 MTP layers. Speculative verification stays distribution-exact with respect to the steered model.
 
@@ -63,7 +76,7 @@ GLP never modifies DSpark's own 3 MTP layers. Speculative verification stays dis
 With alpha > 0, some optimizations are switched off around steered layers:
 
 - Cross-layer mHC and PDL fusions stop only at steered layer boundaries.
-- Prefill ping-pong is disabled for its whole range if any steered layer falls inside it. This includes Layer `20` under `hc_fold_pre_engram` with CED active.
+- Prefill ping-pong is disabled for its whole range if any steered layer falls inside it. With CED active, this includes direction `19` under `hc_fold_pre_engram`, which folds on entry to Layer `20`.
 
 ## Accepted GGUF v3 Profile (Fail-Closed)
 
@@ -74,7 +87,10 @@ With alpha > 0, some optimizations are switched off around steered layers:
 - **Mode & rank:** `glp.mode = "project"`, optional `glp.rank = 1` (rank-1 only).
 - **Hook point:** `glp.hook_point` must be `"residual_stream_post_layer"` (v1/v2/v3, default if omitted in v1/v2) or `"hc_fold_pre_engram"` (requires `spec_version = 3`). Version 3 files must declare `glp.hook_point` explicitly.
 - **Alpha:** `glp.alpha_default` (or `glp.alpha`) and optional `--glp-alpha` override must be finite and in `[0.0, 8.0]` (a warning is logged above `4.0`; `-0.0` canonicalizes to `+0.0`).
-- **Tensors:** 1..40 FP32 (`GGML_TYPE_F32`) 1-D (or `[5120,1]`/`[1,5120]`) vectors of width `5120`, finite, unit-normalized within `|‖d‖₂ - 1| <= 1e-3`, unique layer indices in `0..39`, named `direction.<L>` (or `glp.layer.<L>.direction`, `glp.layers.<L>.direction`, `blk.<L>.glp.direction`, `layer.<L>.direction`).
+- **Tensors:** 1 to 40 finite FP32 (`GGML_TYPE_F32`) vectors of width `5120`, with unique layer indices in `0..39`.
+  - Shape: 1-D, `[5120,1]` or `[1,5120]`.
+  - Norm: `|‖d‖₂ - 1| <= 1e-3`.
+  - Name: `direction.<L>`, `glp.layer.<L>.direction`, `glp.layers.<L>.direction`, `blk.<L>.glp.direction` or `layer.<L>.direction`.
 - **Integrity metadata (verified when present):** `glp.content_sha256` (64-hex SHA-256 over raw FP32 tensor bytes in ascending layer order) and `glp.layer_ids_zero_based` (comma-separated zero-based layer set matching tensors exactly).
 
 ## Server & Cluster Usage

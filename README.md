@@ -4,19 +4,28 @@
 
 There is no framework underneath: a custom C++/CUDA engine for GB10 (`sm_121a`), raw ConnectX-7 200G RoCE RDMA, lossless speculative decoding (`BINV=1`), and a small Rust server speaking both OpenAI and Anthropic APIs.
 
-**Current version · v0.7.3** (2026-12-16) ·
+**Current version · v0.7.4** (2026-12-17) ·
 [Run it](#-from-hugging-face-to-the-first-request) · [Operations](docs/running.md) · [Tuning](docs/tuning.md) · [Architecture](docs/architecture.md) · [Design notes](docs/design-notes.md) · [Quality](docs/quality.md) · [Vision](docs/vision.md) · [GLP](docs/glp.md) · [Switchless guide](docs/switchless-ring.md) · [Changelog](CHANGELOG.md)
 
 ## ✨ What you get
 
-- **92.2 tok/s** geomean single-stream decode across `speedbench` (**116.9 ms** median TTFT; **113.9 tok/s** agentic, **104.2 tok/s** structured, **100.1 tok/s** code, **100.1 tok/s** @ 64K long context), with thinking on
-- **344.2 tok/s** total with 16 concurrent streams (**286 ms** TTFT), scaling to **547.1 tok/s** with 64 concurrent streams (**989 ms** TTFT)
-- **15,713 tok/s** cold prompt processing at 64K (**15,690 tok/s** at 128K, **15,277 tok/s** at 256K, **14,814 tok/s** at 16K, **13,547 tok/s** at 8K)
-- **Opt-in multi-turn prefix caching** (`DS41_PREFIX_PARK=1`) — a 64K prompt with 301 new tokens drops from **4,344 ms** to **270 ms**, bit-exact against a cold run. [Turn it on](docs/running.md#multi-turn-prefix-caching) for coding agents
-- **100% lossless** original `DeepSeek-V4.1-Flash-1214` weights — lossless speculative decoding (`BINV=1`), byte-identical determinism under load, **1,533.2 (Grade A · 98.4%)** `RealMark` quick, **71/75** `qeval`
-- **1M tokens** of context per request, backed by a **20,971,520-token** shared lossless KV pool, **64** concurrent slots, and **8 GiB/rank** Engram cache (4.68–5.25 GiB free RAM per node post-peak)
-- **OpenAI & Anthropic APIs** (`/v1/chat/completions` and `/v1/messages`, including Claude Code `/v1/messages?beta=true`) with live incremental SSE streaming for thinking, prose, and tool-call arguments, thinking control, and tool calling
-- **Opt-in [native Vision](docs/vision.md)** (`--vision`) and **[Weightless GLP steering](docs/glp.md)** (`--glp`) — no repacking from v0.6.0, and zero overhead while off (the default). Needs a **200G RoCE switch**; a [switchless ring](docs/switchless-ring.md) is still planned and community-guided
+- **Single-stream decode:** **92.2&nbsp;tok/s** geomean on `speedbench` with thinking on, **116.9&nbsp;ms** median TTFT
+- **Concurrent decode:** **344.2&nbsp;tok/s** across 16 streams (286&nbsp;ms TTFT), **547.1&nbsp;tok/s** across 64 (989&nbsp;ms TTFT)
+- **Cold prefill:** **13,547&nbsp;tok/s** at 8K, **15,713&nbsp;tok/s** at 64K, **15,277&nbsp;tok/s** at 256K
+- **Lossless:** original weights, speculative decoding with `BINV=1` and byte-identical output under load. Scores **1,533.2 (98.4%, Grade&nbsp;A)** on RealMark quick and **71/75** on `qeval`
+- **Context:** **1M tokens** per request, with a shared 20,971,520-token KV pool, 64 slots and an 8&nbsp;GiB/rank Engram cache
+- **APIs:** OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` (including Claude Code), with live SSE streaming of thinking, prose and tool-call arguments
+
+**Opt-in features**, all off by default. None needs repacking from v0.6.0:
+
+| Feature | Enable with | What it does |
+| :--- | :--- | :--- |
+| [Prefix caching](docs/running.md#multi-turn-prefix-caching) | `DS41_PREFIX_PARK=1` | Cuts TTFT for 64K&nbsp;+&nbsp;301 new tokens from 4,344&nbsp;ms to 270&nbsp;ms, bit-exact |
+| [Native Vision](docs/vision.md) | `--vision` | PNG and JPEG input |
+| [GLP steering](docs/glp.md) | `--glp FILE` | Activation steering from a GGUF vector file |
+| [Switchless ring](docs/switchless-ring.md) | Build with `SPARKNET_DIR=...` | Runs four Sparks without a switch through `dgx-spark-networking` |
+
+The default build needs a 200G RoCE switch.
 
 ## 📊 Performance
 
@@ -36,9 +45,14 @@ Measured on rank 0 (`127.0.0.1:8199`) across four DGX Sparks with the [example c
 | Multilingual | 4 | 79.8&nbsp;tok/s | 2.31 |
 | Prose | 8 | 79.6&nbsp;tok/s | 2.36 |
 
-All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is **91.4&nbsp;tok/s**, aggregate **90.2&nbsp;tok/s** and median TTFT **116.9&nbsp;ms**. Both sentinels were byte-identical, with 0.334% drift. Tool calls now stream live: `agentic-01` runs at 135–190&nbsp;tok/s with about 500&nbsp;ms TTFT.
+All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-call spikes). Median is **91.4&nbsp;tok/s**, aggregate **90.2&nbsp;tok/s** and median TTFT **116.9&nbsp;ms**. Both sentinels were byte-identical, with 0.334% drift. Tool calls stream live: `agentic-01` runs at 135–190&nbsp;tok/s with about 500&nbsp;ms TTFT.
 
-**`speedbench longctx` (cold):** **99.0 tok/s** at 16K (`18,572` tok, `1.53 s` TTFT) and **100.1 tok/s** at 64K (`73,936` tok, `5.27 s` TTFT).
+**Cold long context:** `speedbench longctx`
+
+| Context | Decode | TTFT | Tokens |
+| :--- | ---: | ---: | ---: |
+| 16K | **99.0&nbsp;tok/s** | 1.53&nbsp;s | 18,572 |
+| 64K | **100.1&nbsp;tok/s** | 5.27&nbsp;s | 73,936 |
 
 ### Multi-turn prefix caching
 
@@ -53,7 +67,7 @@ All 90 requests gave a valid decode measurement (`0` failed, `0` buffered tool-c
 
 Output is `0-ULP` bit-exact against the cold runs. The example configuration leaves caching off so cold-prefill benchmarks stay uncached. [Enable it](docs/running.md#multi-turn-prefix-caching) for interactive multi-turn sessions.
 
-### Quality & Qualification (RealMark, qeval, qualify)
+### Quality and qualification
 
 | Check | Result | Scope |
 | :--- | :--- | :--- |
@@ -61,7 +75,7 @@ Output is `0-ULP` bit-exact against the cold runs. The example configuration lea
 | qeval (75 tasks) | **71/75&nbsp;(94.7%)** | code&nbsp;24/25 · format&nbsp;7/7 · json&nbsp;6/8 · math&nbsp;13/14 · prose&nbsp;5/5 · reason&nbsp;16/16 |
 | Determinism | **PASS&nbsp;(8/8&nbsp;+&nbsp;solo=C8)** | T=0 and T=1.0 thinking on, BINV=1, byte-identical |
 | RDMA counters | **PASS&nbsp;(delta=0)** | 16/16 ConnectX-7 `packet_seq_err` counters across 4 nodes |
-| Needle retrieval | **PASS&nbsp;(118K&nbsp;&&nbsp;457K)** | 118,752&nbsp;tok&nbsp;(14.5k&nbsp;t/s) and 459,951&nbsp;tok&nbsp;(14.3k&nbsp;t/s) |
+| Needle retrieval | **PASS&nbsp;(2/2)** | 118,752&nbsp;tokens (14.5K&nbsp;tok/s) and 459,951&nbsp;tokens (14.3K&nbsp;tok/s) |
 | C64 isolation | **PASS&nbsp;(0&nbsp;leaks)** | 64 concurrent slots, 4.68–5.25&nbsp;GiB free RAM post-peak |
 | SSE & disconnect | **PASS** | `[DONE]` + usage, mid-stream abort reaps slot to 0 |
 
@@ -99,7 +113,7 @@ Vision adds 0.00&nbsp;MiB of weight RAM and a 211.30&nbsp;MiB workspace.
 
 <sup>1</sup> 10-run `×1` stability check (`T=1.0`, thinking on): **88.4&nbsp;tok/s** median (**87.3&nbsp;tok/s** mean, range `76.7–97.2`), **126&nbsp;ms** median TTFT.
 
-**Prefill:** cold, unique prompts (official `sparkDash` 16-token overhead calibration, `98.6 ms`)
+**Prefill:** cold, unique prompts (`sparkDash` 16-token overhead calibration, 98.6&nbsp;ms)
 
 | Context | Prefill | TTFT | Tokens |
 | :--- | ---: | ---: | ---: |
@@ -116,14 +130,14 @@ See [quality checks](docs/quality.md) for the method and [historical benchmarks]
 ## 🧱 Verified stack
 
 | Component | Version or configuration |
-| --- | --- |
-| Hardware | 4 × NVIDIA DGX Spark GB10, one TP4 rank per node |
-| OS | NVIDIA DGX OS 7.5.0 (Ubuntu 24.04.3 LTS, ARM64) |
-| Kernel | 6.17.0-1032-nvidia |
+| :--- | :--- |
+| Hardware | 4&nbsp;×&nbsp;NVIDIA DGX Spark GB10, one TP4 rank per node |
+| OS | NVIDIA DGX&nbsp;OS&nbsp;7.5.0 (Ubuntu&nbsp;24.04.3&nbsp;LTS, ARM64) |
+| Kernel | `6.17.0-1032-nvidia` |
 | GPU driver | 595.91.07 |
-| CUDA Toolkit | 13.0.88 (nvcc V13.0.88, sm_121a) |
-| RDMA / RoCE | rdma-core 50.0 / ConnectX-7 200G RoCEv2 |
-| Compilers and Python | g++ 13.3.0, rustc 1.100.0, Python 3.12.3 |
+| CUDA Toolkit | 13.0.88 (`sm_121a`) |
+| RDMA / RoCE | rdma-core&nbsp;50.0, ConnectX-7 200G RoCEv2 |
+| Compilers and Python | g++&nbsp;13.3.0, rustc&nbsp;1.100.0, Python&nbsp;3.12.3 |
 
 ## 🚀 From Hugging Face to the first request
 
@@ -251,6 +265,8 @@ To turn on the opt-in features, stop the cluster and add flags to the launch com
 | `--glp FILE` | [Steering](docs/glp.md) from a GGUF vector file you supply |
 | `--glp-alpha A` | Steering strength, `0.0` to `8.0` |
 
+The switchless ring has no launch flag. [Rebuild with `SPARKNET_DIR` and add a topology map](docs/switchless-ring.md).
+
 ## ✅ Qualify and measure
 
 Run on rank 0 with profiling off and no other clients. Keep the four SSH targets so the suite can check RDMA counters, and keep raw receipts private.
@@ -282,7 +298,7 @@ scripts/cluster_4x_stop.sh --config cluster.conf
 | Quality and verification | [docs/quality.md](docs/quality.md) |
 | Native Vision | [docs/vision.md](docs/vision.md) |
 | Weightless GLP steering | [docs/glp.md](docs/glp.md) |
-| Switchless ring port | [docs/switchless-ring.md](docs/switchless-ring.md) |
+| Switchless four-Spark ring | [docs/switchless-ring.md](docs/switchless-ring.md) |
 | Golden teacher and routing traces | [tools/README.md](tools/README.md) |
 
 ## 🙏 Credits and license
