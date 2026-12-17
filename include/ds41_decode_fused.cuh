@@ -4673,10 +4673,10 @@ void rt_shared_w1w3_swiglu_quant_144cta_p12_kernel(
 
     const int n_blk_col = nb * 32 + lane;
     for (int mr = warp_id; mr < M; mr += LOAD_WARPS) {
-        const float ga = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * N + n_blk_col);
-        const float ua = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * N + n_blk_col);
+        const float ga = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * N + n_blk_col)));
+        const float ua = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * N + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit), u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v = __bfloat162float(__float2bfloat16(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
+        const float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
         float amax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
@@ -6103,10 +6103,10 @@ void rt_rides_shared_w1w3_plus_router_kernel(
 
     const int n_blk_col = nb * 32 + lane;
     for (int mr = warp_id; mr < M; mr += 4) {
-        const float ga = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * I_shared + n_blk_col);
-        const float ua = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * I_shared + n_blk_col);
+        const float ga = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * I_shared + n_blk_col)));
+        const float ua = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * I_shared + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit), u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v = __bfloat162float(__float2bfloat16(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
+        const float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
         float amax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
@@ -6659,11 +6659,11 @@ void rt_binv_cosched_shared_w1w3_plus_router_p17e_kernel(
 
     const int n_blk_col = nb * 32 + lane;
     for (int mr = warp_id; mr < M; mr += 4) {
-        const float ga  = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * I_shared + n_blk_col);
-        const float ua  = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * I_shared + n_blk_col);
+        const float ga  = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(mr) * I_shared + n_blk_col)));
+        const float ua  = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + mr) * I_shared + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit);
         const float u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v   = __bfloat162float(__float2bfloat16(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
+        const float v   = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
         float amax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));

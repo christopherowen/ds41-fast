@@ -1202,10 +1202,12 @@ __global__ __launch_bounds__(256, 2) void rt_prefill_shared_w1w3_64x64_k128_kern
     __syncthreads();
 
     auto swiglu_bf16 = [](float ga, float ua) -> float {
-        float g_c = fminf(ga, kSwiGluLimit);
-        float u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
+        float g_bf = __bfloat162float(__float2bfloat16_rn(ga));
+        float u_bf = __bfloat162float(__float2bfloat16_rn(ua));
+        float g_c = fminf(g_bf, kSwiGluLimit);
+        float u_c = fmaxf(-kSwiGluLimit, fminf(u_bf, kSwiGluLimit));
         float silu_g = g_c / (1.0f + expf(-g_c));
-        return __bfloat162float(__float2bfloat16(__fmul_rn(silu_g, u_c)));
+        return __bfloat162float(__float2bfloat16_rn(__fmul_rn(silu_g, u_c)));
     };
     auto emit_row = [&](int lr, bool hi) {
         const int gm = m_cta + lr;
