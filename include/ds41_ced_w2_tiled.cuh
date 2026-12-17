@@ -390,7 +390,9 @@ __global__ __maxnreg__(PAIR_M32 ? 160 : 128) void rt_ced_w2_direct_mr_p24b_kerne
             const ds41::comm::GpuRingDirectTxSlot& dslot = ring_ds->direct_tx_slot[di];
             sm_tx_base   = dslot.tx_base;
             sm_self_rank = static_cast<int>(dslot.self_rank);
-            sm_tx_ok     = (dslot.ok != 0u && dslot.tx_base != nullptr && ring_ds->fault_cached == 0u) ? 1 : 0;
+            // RX on another stream can update fault_cached after reservation.
+            // Only the signal step checks that fault before publishing the slot.
+            sm_tx_ok     = dslot.ok && sm_tx_base;
         } else {
             sm_tx_base   = nullptr;
             sm_self_rank = 0;
