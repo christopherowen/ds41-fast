@@ -1376,6 +1376,10 @@ private:
         size_t tx_off_p0, size_t tx_off_p1, size_t tx_off_p2,
         size_t nbytes, bool dual, bool inl
     ) noexcept;
+    uint32_t run_direct_ring4_allgather(
+        GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
+        size_t tx_off, size_t chunk_bytes
+    ) noexcept;
     bool receive_and_reduce_rsag(
         GpuDirectRingSlot& slot, uint64_t seq, const RingQuarterPartition& qp,
         size_t r1_rx_off, uint64_t posted_ns, uint64_t& recv_ns

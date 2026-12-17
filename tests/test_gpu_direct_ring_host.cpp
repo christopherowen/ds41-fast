@@ -4484,6 +4484,188 @@ void test_pass15q_unified_wormhole_4wave_roce() {
     std::printf("[PASS] test_pass15q_unified_wormhole_4wave_roce (Direct-MR M=1,6,8,12,24,48,64 + OOO waves + cut-through wave-0 + 220 interleaved + UINT64_MAX wrap + fallback + caps: 0 BIT DIFFS!)\n");
 }
 
+void test_ring4_native_allgather_and_pairwise_exact() {
+    class Ring4DirectMrTransport final : public IRingTransport {
+    public:
+        Ring4DirectMrTransport(RdmaDirect4MeshT<MockDirectMrLink>& inner, int rank, bool forbid_opp)
+            : inner_(inner), rank_(rank), forbid_opp_(forbid_opp) {}
+        int rank() const noexcept override { return inner_.rank(); }
+        int world_size() const noexcept override { return inner_.world_size(); }
+        size_t max_msg_bytes() const noexcept override { return inner_.max_msg_bytes(); }
+        bool is_ring4() const noexcept override { return true; }
+        bool supports_direct_mr() const noexcept override { return inner_.supports_direct_mr(); }
+        bool exchange_round(const RingPeerTransfer* xfers, size_t count) noexcept override {
+            return inner_.exchange_round(xfers, count);
+        }
+        bool post_direct_write_with_flag(
+            int peer_rank, uint32_t rail, size_t local_data_off, size_t remote_data_off,
+            size_t data_bytes, size_t remote_flag_off, uint64_t flag_val, uint64_t wr_id
+        ) noexcept override {
+            if (peer_rank == (rank_ ^ 2)) {
+                opp_posts_.fetch_add(1u, std::memory_order_relaxed);
+                if (forbid_opp_) return false;
+            }
+            return inner_.post_direct_write_with_flag(
+                peer_rank, rail, local_data_off, remote_data_off,
+                data_bytes, remote_flag_off, flag_val, wr_id);
+        }
+        int poll_direct_send_cq(int peer_rank, uint32_t rail, uint64_t* wr_ids_out, int max_cqes) noexcept override {
+            return inner_.poll_direct_send_cq(peer_rank, rail, wr_ids_out, max_cqes);
+        }
+        void record_direct_stats(size_t wb, size_t r0, size_t r1, bool inl, bool cr) noexcept override {
+            inner_.record_direct_stats(wb, r0, r1, inl, cr);
+        }
+        void set_forbid_opp(bool v) noexcept { forbid_opp_ = v; }
+        uint64_t opp_posts() const noexcept { return opp_posts_.load(std::memory_order_relaxed); }
+
+    private:
+        RdmaDirect4MeshT<MockDirectMrLink>& inner_;
+        int rank_;
+        bool forbid_opp_;
+        std::atomic<uint64_t> opp_posts_{0u};
+    };
+
+    constexpr size_t kCap = 2u * 1024u * 1024u;
+    InProcessDirectMrFabric mr_fabric;
+    std::array<GpuDirectRingAllocator, 4> allocs;
+    std::array<std::array<std::unique_ptr<MockDirectMrLink>, 3>, 4> links;
+    std::array<RdmaDirect4MeshT<MockDirectMrLink>, 4> inner_meshes;
+    std::array<std::unique_ptr<Ring4DirectMrTransport>, 4> r4_meshes;
+    std::array<GpuDirectRingProxy, 4> proxies;
+
+    for (int r = 0; r < 4; ++r) {
+        GpuDirectRingSlabConfig scfg{};
+        scfg.rank = r;
+        scfg.world_size = 4;
+        scfg.slot_tx_bytes = 3u * kCap;
+        scfg.slot_rx_bytes = kCap;
+        scfg.slot_aux_bytes = 256u * 1024u;
+        scfg.initial_seq = UINT64_MAX - 2ull;
+        scfg.prefer_cu_mem_host_numa = false;
+        scfg.allow_cuda_mapped_fallback = false;
+        scfg.allow_posix_fallback = true;
+        CHECK(allocs[r].allocate_ring_slab(scfg), "ring4 alloc failed rank=%d", r);
+        mr_fabric.attach_rank(r, static_cast<uint8_t*>(allocs[r].slab_host_ptr()), allocs[r].slab_bytes());
+    }
+    for (int r = 0; r < 4; ++r) {
+        for (int k = 0; k < 3; ++k) {
+            links[r][k] = std::make_unique<MockDirectMrLink>(mr_fabric, r, ring_peer_rank(r, k), kCap);
+        }
+        CHECK(inner_meshes[r].init(r, links[r][0].get(), links[r][1].get(), links[r][2].get()),
+              "ring4 inner mesh init failed rank=%d", r);
+        r4_meshes[r] = std::make_unique<Ring4DirectMrTransport>(inner_meshes[r], r, /*forbid_opp=*/true);
+        GpuDirectRingProxyConfig pcfg{};
+        pcfg.rank = r;
+        pcfg.world_size = 4;
+        pcfg.initial_seq = UINT64_MAX - 2ull;
+        pcfg.enable_direct_mr = true;
+        pcfg.rsbal_enabled = true;
+        pcfg.rsbal_min_bytes = 4096u;
+        pcfg.pairwise_min_bytes = 512u * 1024u;
+        CHECK(proxies[r].start(allocs[r].control_host(), r4_meshes[r].get(), pcfg),
+              "ring4 proxy start failed rank=%d", r);
+    }
+
+    // 1. Native 3-step 1-hop 400G Ring AllGather: strictly 0 opposite-rank writes, 0 byte diffs!
+    const size_t ag_sizes[] = {512u * 1024u + 1u, 768u * 1024u + 17u, 1024u * 1024u, 1536u * 1024u + 3u};
+    for (int rep = 0; rep < 3; ++rep) {
+        for (size_t si = 0; si < sizeof(ag_sizes) / sizeof(ag_sizes[0]); ++si) {
+            const size_t nbytes = ag_sizes[si];
+            std::array<std::vector<uint8_t>, 4> src;
+            std::array<uint64_t, 4> seqs{};
+            for (int r = 0; r < 4; ++r) {
+                src[r].resize(nbytes);
+                for (size_t i = 0; i < nbytes; ++i) {
+                    src[r][i] = static_cast<uint8_t>((r * 53u + rep * 29u + si * 17u + i) & 0xFFu);
+                }
+                CHECK(ring_host_try_stage_and_submit_bytes(
+                          allocs[r].control_host(), src[r].data(),
+                          GpuDirectRingOp::ALLGATHER_BYTES_1HOP, nbytes, kRingFlagDefault, &seqs[r]),
+                      "ring4 AG submit failed rank=%d", r);
+            }
+            for (int r = 0; r < 4; ++r) {
+                auto* ctrl = allocs[r].control_host();
+                CHECK(ring_host_wait_slot(ctrl, seqs[r]), "ring4 AG wait failed rank=%d", r);
+                CHECK(r4_meshes[r]->opp_posts() == 0u, "ring4 native AG must emit 0 opposite-rank writes");
+                const auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+                for (int k = 0; k < 3; ++k) {
+                    const int peer = ring_peer_rank(r, k);
+                    const uint8_t* got = static_cast<const uint8_t*>(slot.rx_buf[k]);
+                    CHECK(std::memcmp(got, src[peer].data(), nbytes) == 0,
+                          "ring4 native AG byte diff rank=%d peer=%d nbytes=%zu", r, peer, nbytes);
+                }
+            }
+        }
+    }
+
+    // 2. Interleaved PREFILL_RS (2-phase without redundant 2-hop opp ACK) + native Ring AG!
+    for (int r = 0; r < 4; ++r) r4_meshes[r]->set_forbid_opp(false);
+    for (int step = 0; step < 6; ++step) {
+        if ((step & 1) == 0) {
+            constexpr size_t q_elems = 160u * 1024u; // 640 KiB > 512 KiB -> pairwise ring4
+            std::array<std::vector<float>, 4> tx;
+            std::array<uint64_t, 4> seqs{};
+            for (int r = 0; r < 4; ++r) {
+                tx[r].resize(3u * q_elems);
+                for (size_t k = 0; k < 3u; ++k) {
+                    for (size_t i = 0; i < q_elems; ++i) {
+                        tx[r][k * q_elems + i] = static_cast<float>((r + 1) * 100 + step * 7 + (i & 31u));
+                    }
+                }
+                auto* ctrl = allocs[r].control_host();
+                const uint64_t next_seq = ring_host_load_acquire(&ctrl->gpu_seq_counter) + 1ull;
+                GpuDirectRingSlot& slot = ctrl->slots[ring_slot_index(next_seq, ctrl->initial_seq)];
+                std::memcpy(slot.tx_buf, tx[r].data(), 3u * q_elems * sizeof(float));
+                CHECK(ring_host_try_submit_slot(
+                          ctrl, GpuDirectRingOp::PREFILL_RS_F32_TO_BF16,
+                          q_elems, sizeof(float), kRingFlagDefault | kRingFlagOutputBf16, &seqs[r]),
+                      "ring4 RS submit failed rank=%d", r);
+            }
+            for (int r = 0; r < 4; ++r) {
+                auto* ctrl = allocs[r].control_host();
+                CHECK(ring_host_wait_slot(ctrl, seqs[r]), "ring4 RS wait failed rank=%d", r);
+                const auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+                for (int k = 0; k < 3; ++k) {
+                    const int peer = ring_peer_rank(r, k);
+                    const int peer_k = ring_peer_index(peer, r);
+                    const float* got = reinterpret_cast<const float*>(slot.rx_buf[k]);
+                    const float* exp = tx[peer].data() + static_cast<size_t>(peer_k) * q_elems;
+                    CHECK(std::memcmp(got, exp, q_elems * sizeof(float)) == 0,
+                          "ring4 RS byte diff rank=%d peer=%d", r, peer);
+                }
+            }
+        } else {
+            const size_t nbytes = 700u * 1024u + 13u;
+            std::array<std::vector<uint8_t>, 4> src;
+            std::array<uint64_t, 4> seqs{};
+            for (int r = 0; r < 4; ++r) {
+                src[r].resize(nbytes);
+                for (size_t i = 0; i < nbytes; ++i) src[r][i] = static_cast<uint8_t>((r * 31u + step * 11u + i) & 0xFFu);
+                CHECK(ring_host_try_stage_and_submit_bytes(
+                          allocs[r].control_host(), src[r].data(),
+                          GpuDirectRingOp::ALLGATHER_BYTES_1HOP, nbytes, kRingFlagDefault, &seqs[r]),
+                      "ring4 interleaved AG submit failed rank=%d", r);
+            }
+            for (int r = 0; r < 4; ++r) {
+                auto* ctrl = allocs[r].control_host();
+                CHECK(ring_host_wait_slot(ctrl, seqs[r]), "ring4 interleaved AG wait failed rank=%d", r);
+                const auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+                for (int k = 0; k < 3; ++k) {
+                    const int peer = ring_peer_rank(r, k);
+                    CHECK(std::memcmp(slot.rx_buf[k], src[peer].data(), nbytes) == 0,
+                          "ring4 interleaved AG byte diff rank=%d peer=%d", r, peer);
+                }
+            }
+        }
+    }
+
+    for (int r = 0; r < 4; ++r) {
+        proxies[r].stop();
+        allocs[r].release();
+    }
+    std::printf("[PASS] test_ring4_native_allgather_and_pairwise_exact (0 opp writes on AG, odd sizes, UINT64_MAX wrap, interleaved RS+AG: 0 BIT DIFFS!)\n");
+}
+
 } // namespace
 
 int main() {
@@ -4505,6 +4687,7 @@ int main() {
     test_pass14a_12mib_slot_and_32kib_1cta();
     test_pass15_global_4rank_phase_isolation_zero_incast();
     test_pass15q_unified_wormhole_4wave_roce();
+    test_ring4_native_allgather_and_pairwise_exact();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

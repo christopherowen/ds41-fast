@@ -300,6 +300,12 @@ public:
                 shutdown_and_close(false);
                 return false;
             }
+            if (sparknet_.ring4()) {
+                const char* ersb = std::getenv("DS41_RING_RSBAL_MIN_BYTES");
+                if (!ersb || ersb[0] == '\0') {
+                    ring_rsbal_min_bytes_ = 4096u;
+                }
+            }
             if (!exchange_and_agree_wire_thresholds()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d sparknet wire threshold agreement failed\n", rank);
                 shutdown_and_close(false);
