@@ -577,9 +577,10 @@ __global__ __launch_bounds__(128, (M_SUB <= 2 ? 3 : 1)) void ref_shared_w1w3_dec
     }
     __syncthreads();
     for (int mr = warp_id; mr < m_valid; mr += 4) {
-        const float ga = smG[mr][lane], ua = smU[mr][lane];
+        const float ga = __bfloat162float(__float2bfloat16_rn(smG[mr][lane]));
+        const float ua = __bfloat162float(__float2bfloat16_rn(smU[mr][lane]));
         const float gc = fminf(ga, kSwiGluLimit), uc = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v  = __bfloat162float(__float2bfloat16(__fmul_rn(gc / (1.0f + expf(-gc)), uc)));
+        const float v  = __bfloat162float(__float2bfloat16_rn(__fmul_rn(gc / (1.0f + expf(-gc)), uc)));
         float amax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));

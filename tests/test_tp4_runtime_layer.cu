@@ -1183,8 +1183,8 @@ void test_independent_host_golden_parity() {
     std::sort(top6.begin(), top6.end());
 
     // Shared expert
-    auto sg = linear_fp8_host(x_in, lh.sh_w1_w, lh.sh_w1_s, I, H, false);
-    auto su = linear_fp8_host(x_in, lh.sh_w3_w, lh.sh_w3_s, I, H, false);
+    auto sg = linear_fp8_host(x_in, lh.sh_w1_w, lh.sh_w1_s, I, H, true);
+    auto su = linear_fp8_host(x_in, lh.sh_w3_w, lh.sh_w3_s, I, H, true);
     std::vector<float> sa(I);
     for (int i = 0; i < I; ++i) {
         float g = std::fmin(sg[i], ds41::kSwiGluLimit);

@@ -1160,10 +1160,10 @@ void dspark_shared_w1w3_swiglu_quant_mxfp4_p20a_kernel(
     const int n_blk_col = nb * 32 + lane;
     for (int mr = warp_id; mr < m_valid; mr += 4) {
         const int gm = m0 + mr;
-        const float ga = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(gm) * N + n_blk_col);
-        const float ua = detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + gm) * N + n_blk_col);
+        const float ga = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(gm) * N + n_blk_col)));
+        const float ua = __bfloat162float(__float2bfloat16_rn(detail::ld_cg_f32(scratch_gu + static_cast<size_t>(M + gm) * N + n_blk_col)));
         const float g_c = fminf(ga, kSwiGluLimit), u_c = fmaxf(-kSwiGluLimit, fminf(ua, kSwiGluLimit));
-        const float v = __bfloat162float(__float2bfloat16(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
+        const float v = __bfloat162float(__float2bfloat16_rn(__fmul_rn(g_c / (1.0f + expf(-g_c)), u_c)));
         float amax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
