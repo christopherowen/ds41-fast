@@ -383,6 +383,9 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
                                 rdy = __shfl_sync(0xFFFFFFFFu, rdy, 0);
                                 if (!rdy) __nanosleep(32u);
                             }
+                            // Lane 0 acquired the previous group's ticket.
+                            // Order the whole warp before reusing its accumulator.
+                            __syncwarp();
                         }
                         const float4* row_f4 = reinterpret_cast<const float4*>(smOut + lr * N_TILE);
                         float4 v0 = row_f4[p39e::out_vec(lr, lane)];
@@ -714,6 +717,9 @@ __global__ __maxnreg__(128) void rt_prefill_moe_w2_p24a_kernel(
 #endif
                     continue;
                 }
+                // The ballot shares readiness but does not order memory.
+                // All lanes consume rows acquired by lanes 0 through 3.
+                __syncwarp();
                 empty_sweeps = 0;
                 rem_mask &= ~ready_mask;
                 uint32_t rel_mask = 0u;
