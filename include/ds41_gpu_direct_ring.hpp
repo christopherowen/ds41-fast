@@ -1392,6 +1392,7 @@ private:
     IRingTransport*          transport_ = nullptr;
     GpuDirectRingProxyConfig cfg_{};
     bool                     direct_mr_active_ = false;
+    bool                     is_ring4_         = false;
     const uint8_t*           slab_base_ = nullptr;
     size_t                   slab_bytes_ = 0;
 

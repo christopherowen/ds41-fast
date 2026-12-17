@@ -224,6 +224,17 @@ public:
 
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (ds41::sparknet_bridge::SparknetTransport::requested_by_env()) {
+            if (!ring_direct_enabled_ || !ring_zero_copy_enabled_ ||
+                !ring_prefill_rs_enabled_ || !ring_prefill_ag_enabled_) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d FATAL: sparknet requires DS41_RING_DIRECT=1, Direct-MR "
+                    "(DS41_RING_ZERO_COPY=1), DS41_RING_PREFILL_RS=1, and DS41_RING_PREFILL_AG=1 "
+                    "(got ring_direct=%d zc=%d pf_rs=%d pf_ag=%d)\n",
+                    rank_, ring_direct_enabled_ ? 1 : 0, ring_zero_copy_enabled_ ? 1 : 0,
+                    ring_prefill_rs_enabled_ ? 1 : 0, ring_prefill_ag_enabled_ ? 1 : 0);
+                shutdown_and_close(false);
+                return false;
+            }
             auto tcp_allgather = [&](const void* local_in, void* out_all, size_t nbytes) -> bool {
                 auto* dst = static_cast<uint8_t*>(out_all);
                 if (rank_ == 0) {
@@ -328,8 +339,10 @@ public:
                 }
             }
             pcfg.enable_direct_mr = true;
-            if (!ring_proxy_.start(ring_alloc_.control_host(), sparknet_.ring_mesh(), pcfg)) {
-                std::fprintf(stderr, "[ds41_engine] rank=%d sparknet GpuDirectRingProxy start FAILED\n", rank_);
+            if (!ring_proxy_.start(ring_alloc_.control_host(), sparknet_.ring_mesh(), pcfg) ||
+                !ring_proxy_.direct_mr_active()) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d sparknet GpuDirectRingProxy Direct-MR start FAILED\n", rank_);
                 shutdown_and_close(false);
                 return false;
             }
@@ -386,6 +399,17 @@ public:
                 ring_pin_cpu,
                 static_cast<unsigned long long>(sparknet_.relay_cpu_observed()));
             return true;
+        }
+#else
+        if (const char* sn_map = std::getenv("DS41_SPARKNET_MAP");
+            (sn_map && sn_map[0] != '\0') ||
+            (std::getenv("DS41_TRANSPORT") && std::strcmp(std::getenv("DS41_TRANSPORT"), "sparknet") == 0)) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d FATAL: sparknet transport requested, but libds41_fast.so was built "
+                "without SPARKNET_DIR (rebuild with make -B lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking)\n",
+                rank_);
+            shutdown_and_close(false);
+            return false;
         }
 #endif
 
@@ -3594,6 +3618,14 @@ private:
         roce_chunk_bytes_        = std::max<size_t>(64u * 1024u, std::min(static_cast<size_t>(agreed.roce_chunk_bytes), kRoceBufBytes));
         ring_pairwise_min_bytes_ = static_cast<size_t>(agreed.pairwise_min_bytes);
         ring_prefill_ag_enabled_ = (agreed.ring_prefill_ag_enabled != 0ull);
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active() && !ring_prefill_ag_enabled_) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d FATAL: sparknet requires DS41_RING_PREFILL_AG=1 on all ranks\n",
+                rank_);
+            return false;
+        }
+#endif
         cdfp16_rs_min_elems_     = static_cast<size_t>(agreed.cdfp16_rs_min_elems);
         if (mismatch) {
             std::fprintf(stderr,
@@ -3681,6 +3713,21 @@ private:
         }
 
         const bool agreed_ring = (agreed.flags & ds41::comm::kClusterCapRingDirect) != 0u;
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+        if (sparknet_.active()) {
+            const bool agreed_zc = (agreed.flags & ds41::comm::kClusterCapRingZeroCopy) != 0u;
+            const bool agreed_pf_rs = (agreed.flags & ds41::comm::kClusterCapRingPrefillRs) != 0u;
+            const bool agreed_sp_pf = (agreed.flags & ds41::comm::kClusterCapSpPrefill) != 0u;
+            if (!agreed_ring || !agreed_zc || (agreed_sp_pf && (!agreed_pf_rs || !ring_prefill_ag_enabled_))) {
+                std::fprintf(stderr,
+                    "[ds41_engine] rank=%d FATAL: sparknet cluster capability agreement disabled required Direct-MR ring path "
+                    "(ring=%d zc=%d sp_pf=%d pf_rs=%d pf_ag=%d)\n",
+                    rank_, agreed_ring ? 1 : 0, agreed_zc ? 1 : 0, agreed_sp_pf ? 1 : 0,
+                    agreed_pf_rs ? 1 : 0, ring_prefill_ag_enabled_ ? 1 : 0);
+                return false;
+            }
+        }
+#endif
         if (!agreed_ring) {
             if (ring_proxy_.is_running() || ring_alloc_.is_allocated()) {
                 std::fprintf(stderr,
@@ -3753,11 +3800,9 @@ private:
                 &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
         }
         ring_proxy_.stop();
-#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
-        if (sparknet_.active()) {
-            sparknet_.shutdown();
-        }
-#endif
+        // Do NOT destroy sparknet_ here: background Engram prefetch threads may still be
+        // finishing a host collective. Destroy sparknet_ only in shutdown_and_close()
+        // after Engram threads are joined (matching legacy peer_links_ teardown).
         ring_direct_enabled_ = false;
         ring_ops_pending_ = false;
     }

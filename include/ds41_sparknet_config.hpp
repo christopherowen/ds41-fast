@@ -4,6 +4,8 @@
 
 #include <arpa/inet.h>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -38,15 +40,159 @@ inline bool parse_cidr_v4(const std::string& cidr, uint32_t& out_net_host, int& 
     const std::string ip_str = cidr.substr(0, slash);
     const std::string pfx_str = cidr.substr(slash + 1);
     if (ip_str.empty() || pfx_str.empty()) return false;
+    for (char c : pfx_str) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    }
     struct in_addr addr{};
     if (inet_pton(AF_INET, ip_str.c_str(), &addr) != 1) return false;
+    errno = 0;
     char* end = nullptr;
     long pfx = std::strtol(pfx_str.c_str(), &end, 10);
-    if (!end || *end != '\0' || pfx < 0 || pfx > 32) return false;
+    if (errno != 0 || !end || *end != '\0' || pfx < 0 || pfx > 32) return false;
     out_net_host = ntohl(addr.s_addr);
     out_prefix = static_cast<int>(pfx);
     return true;
 }
+
+namespace detail {
+
+inline void skip_ws(const std::string& s, size_t& pos) noexcept {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\n' || s[pos] == '\r' || s[pos] == '\t')) {
+        ++pos;
+    }
+}
+
+// Parse a JSON string literal starting at s[pos] == '"'.
+// Properly handles backslash escapes (including \\" and \"). Advances pos past closing '"'.
+inline bool parse_json_string(const std::string& s, size_t& pos, std::string& out) {
+    if (pos >= s.size() || s[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < s.size()) {
+        const char c = s[pos++];
+        if (c == '\\') {
+            if (pos >= s.size()) return false;
+            const char esc = s[pos++];
+            switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                default:   out.push_back(esc); break;
+            }
+            continue;
+        }
+        if (c == '"') return true;
+        out.push_back(c);
+    }
+    return false;
+}
+
+// Advance pos past a balanced '{...}' or '[...]' block starting at s[pos] == open_ch.
+// Properly handles string escapes including \\".
+inline bool skip_balanced_block(const std::string& s, size_t& pos, char open_ch, char close_ch) noexcept {
+    if (pos >= s.size() || s[pos] != open_ch) return false;
+    int depth = 0;
+    bool in_str = false;
+    bool escaped = false;
+    while (pos < s.size()) {
+        const char c = s[pos++];
+        if (in_str) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            continue;
+        }
+        if (c == open_ch) {
+            ++depth;
+        } else if (c == close_ch) {
+            --depth;
+            if (depth == 0) return true;
+        }
+    }
+    return false;
+}
+
+// Advance pos past a single JSON value at top level (string, object, array, number, bool, null).
+inline bool skip_json_value(const std::string& s, size_t& pos) noexcept {
+    skip_ws(s, pos);
+    if (pos >= s.size()) return false;
+    const char c = s[pos];
+    if (c == '"') {
+        std::string tmp;
+        return parse_json_string(s, pos, tmp);
+    }
+    if (c == '{') return skip_balanced_block(s, pos, '{', '}');
+    if (c == '[') return skip_balanced_block(s, pos, '[', ']');
+    const size_t start = pos;
+    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+           s[pos] != ' ' && s[pos] != '\n' && s[pos] != '\r' && s[pos] != '\t') {
+        ++pos;
+    }
+    return pos > start;
+}
+
+// Find a top-level field `target_key` inside a JSON object string `obj` (`{...}`).
+// On success returns true and sets `val_pos` to the first non-ws char of its value.
+inline bool find_object_field(const std::string& obj, const std::string& target_key, size_t& val_pos) {
+    size_t pos = 0;
+    skip_ws(obj, pos);
+    if (pos >= obj.size() || obj[pos] != '{') return false;
+    ++pos;
+    while (pos < obj.size()) {
+        skip_ws(obj, pos);
+        if (pos >= obj.size()) return false;
+        if (obj[pos] == '}') return false;
+        std::string key;
+        if (!parse_json_string(obj, pos, key)) return false;
+        skip_ws(obj, pos);
+        if (pos >= obj.size() || obj[pos] != ':') return false;
+        ++pos;
+        skip_ws(obj, pos);
+        if (key == target_key) {
+            val_pos = pos;
+            return pos < obj.size();
+        }
+        if (!skip_json_value(obj, pos)) return false;
+        skip_ws(obj, pos);
+        if (pos >= obj.size()) return false;
+        if (obj[pos] == ',') {
+            ++pos;
+        } else if (obj[pos] == '}') {
+            return false;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+inline bool parse_strict_nonneg_int(const std::string& s, int& out) noexcept {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0 || v > 1000000) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+}  // namespace detail
 
 inline bool load_rank_config_from_json_text(
     const std::string& text,
@@ -59,93 +205,107 @@ inline bool load_rank_config_from_json_text(
         err = "rank out of range for TP4 sparknet map: " + std::to_string(rank);
         return false;
     }
-    const size_t nodes_key = text.find("\"nodes\"");
-    if (nodes_key == std::string::npos) {
+    if (ring4_override < -1 || ring4_override > 2) {
+        err = "invalid ring4_override: " + std::to_string(ring4_override);
+        return false;
+    }
+
+    size_t nodes_val_pos = 0;
+    if (!detail::find_object_field(text, "nodes", nodes_val_pos)) {
         err = "DS41_SPARKNET_MAP missing \"nodes\" array";
         return false;
     }
-    size_t pos = text.find('[', nodes_key);
-    if (pos == std::string::npos) {
+    if (nodes_val_pos >= text.size() || text[nodes_val_pos] != '[') {
         err = "DS41_SPARKNET_MAP malformed \"nodes\" array";
         return false;
     }
-    ++pos;
-    size_t node_start = std::string::npos;
-    size_t node_end = std::string::npos;
+
+    size_t pos = nodes_val_pos + 1;
+    std::string matched_node;
+    bool closed_nodes_array = false;
+    bool expect_elem = false;
     while (pos < text.size()) {
-        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\n' || text[pos] == '\r' ||
-                                     text[pos] == '\t' || text[pos] == ',')) {
+        detail::skip_ws(text, pos);
+        if (pos >= text.size()) break;
+        if (text[pos] == ']') {
+            if (expect_elem) {
+                err = "DS41_SPARKNET_MAP trailing comma in \"nodes\" array";
+                return false;
+            }
+            closed_nodes_array = true;
             ++pos;
+            break;
         }
-        if (pos >= text.size() || text[pos] == ']') break;
         if (text[pos] != '{') {
             err = "DS41_SPARKNET_MAP unexpected token in nodes array";
             return false;
         }
         const size_t obj_beg = pos;
-        int depth = 0;
-        bool in_str = false;
-        while (pos < text.size()) {
-            const char c = text[pos];
-            if (c == '"' && (pos == 0 || text[pos - 1] != '\\')) in_str = !in_str;
-            else if (!in_str) {
-                if (c == '{') ++depth;
-                else if (c == '}') {
-                    --depth;
-                    if (depth == 0) {
-                        ++pos;
-                        break;
-                    }
-                }
-            }
-            ++pos;
+        if (!detail::skip_balanced_block(text, pos, '{', '}')) {
+            err = "DS41_SPARKNET_MAP unterminated node object";
+            return false;
         }
         const std::string obj = text.substr(obj_beg, pos - obj_beg);
-        const size_t rk = obj.find("\"rank\"");
-        if (rk != std::string::npos) {
-            size_t col = obj.find(':', rk + 6);
-            if (col != std::string::npos) {
-                ++col;
-                while (col < obj.size() && (obj[col] == ' ' || obj[col] == '\t')) ++col;
-                char* end = nullptr;
-                long val = std::strtol(obj.c_str() + col, &end, 10);
-                if (end != obj.c_str() + col && static_cast<int>(val) == rank) {
-                    node_start = obj_beg;
-                    node_end = pos;
-                    break;
+
+        size_t rank_val_pos = 0;
+        if (detail::find_object_field(obj, "rank", rank_val_pos)) {
+            size_t end_p = rank_val_pos;
+            while (end_p < obj.size() && obj[end_p] != ',' && obj[end_p] != '}' &&
+                   obj[end_p] != ' ' && obj[end_p] != '\n' && obj[end_p] != '\r' && obj[end_p] != '\t') {
+                ++end_p;
+            }
+            int parsed_rank = -1;
+            if (!detail::parse_strict_nonneg_int(obj.substr(rank_val_pos, end_p - rank_val_pos), parsed_rank) ||
+                parsed_rank < 0 || parsed_rank >= kSparknetWorld) {
+                err = "DS41_SPARKNET_MAP invalid node rank value";
+                return false;
+            }
+            if (parsed_rank == rank) {
+                if (!matched_node.empty()) {
+                    err = "DS41_SPARKNET_MAP duplicate node entry for rank " + std::to_string(rank);
+                    return false;
                 }
+                matched_node = obj;
             }
         }
+
+        detail::skip_ws(text, pos);
+        if (pos >= text.size()) break;
+        if (text[pos] == ',') {
+            ++pos;
+            expect_elem = true;
+        } else if (text[pos] == ']') {
+            closed_nodes_array = true;
+            ++pos;
+            break;
+        } else {
+            err = "DS41_SPARKNET_MAP expected ',' or ']' in nodes array";
+            return false;
+        }
     }
-    if (node_start == std::string::npos) {
+    if (!closed_nodes_array) {
+        err = "DS41_SPARKNET_MAP unterminated \"nodes\" array";
+        return false;
+    }
+    if (matched_node.empty()) {
         err = "DS41_SPARKNET_MAP has no node entry for rank " + std::to_string(rank);
         return false;
     }
-    const std::string node = text.substr(node_start, node_end - node_start);
 
-    auto extract_block = [&](const std::string& key, char open_ch, char close_ch) -> std::string {
-        const size_t k = node.find("\"" + key + "\"");
-        if (k == std::string::npos) return {};
-        const size_t b = node.find(open_ch, k + key.size() + 2);
-        if (b == std::string::npos) return {};
-        int d = 0;
-        bool in_s = false;
-        for (size_t i = b; i < node.size(); ++i) {
-            const char c = node[i];
-            if (c == '"' && (i == 0 || node[i - 1] != '\\')) in_s = !in_s;
-            else if (!in_s) {
-                if (c == open_ch) ++d;
-                else if (c == close_ch && --d == 0) {
-                    return node.substr(b, i - b + 1);
-                }
-            }
-        }
-        return {};
+    auto extract_object_field = [&](const std::string& key, std::string& blk_out) -> bool {
+        size_t vp = 0;
+        if (!detail::find_object_field(matched_node, key, vp)) return false;
+        if (vp >= matched_node.size() || matched_node[vp] != '{') return false;
+        const size_t beg = vp;
+        if (!detail::skip_balanced_block(matched_node, vp, '{', '}')) return false;
+        blk_out = matched_node.substr(beg, vp - beg);
+        return true;
     };
 
-    const std::string peer_hcas_blk = extract_block("roce_peer_hcas", '{', '}');
-    const std::string subnets_blk = extract_block("roce_subnets", '{', '}');
-    if (peer_hcas_blk.empty() || subnets_blk.empty()) {
+    std::string peer_hcas_blk;
+    std::string subnets_blk;
+    if (!extract_object_field("roce_peer_hcas", peer_hcas_blk) ||
+        !extract_object_field("roce_subnets", subnets_blk)) {
         err = "rank " + std::to_string(rank) + " missing roce_peer_hcas or roce_subnets in DS41_SPARKNET_MAP";
         return false;
     }
@@ -153,18 +313,60 @@ inline bool load_rank_config_from_json_text(
     std::vector<std::pair<std::string, std::string>> hca_cidrs;
     {
         size_t p = 1;
+        bool closed = false;
+        bool expect_kv = false;
         while (p < subnets_blk.size()) {
-            const size_t k1 = subnets_blk.find('"', p);
-            if (k1 == std::string::npos) break;
-            const size_t k2 = subnets_blk.find('"', k1 + 1);
-            if (k2 == std::string::npos) break;
-            const size_t v1 = subnets_blk.find('"', k2 + 1);
-            if (v1 == std::string::npos) break;
-            const size_t v2 = subnets_blk.find('"', v1 + 1);
-            if (v2 == std::string::npos) break;
-            hca_cidrs.emplace_back(subnets_blk.substr(k1 + 1, k2 - k1 - 1),
-                                   subnets_blk.substr(v1 + 1, v2 - v1 - 1));
-            p = v2 + 1;
+            detail::skip_ws(subnets_blk, p);
+            if (p >= subnets_blk.size()) break;
+            if (subnets_blk[p] == '}') {
+                if (expect_kv) {
+                    err = "DS41_SPARKNET_MAP trailing comma in roce_subnets";
+                    return false;
+                }
+                closed = true;
+                ++p;
+                break;
+            }
+            std::string hname, cidr;
+            if (!detail::parse_json_string(subnets_blk, p, hname) || hname.empty()) {
+                err = "DS41_SPARKNET_MAP malformed HCA key in roce_subnets";
+                return false;
+            }
+            detail::skip_ws(subnets_blk, p);
+            if (p >= subnets_blk.size() || subnets_blk[p] != ':') {
+                err = "DS41_SPARKNET_MAP expected ':' in roce_subnets";
+                return false;
+            }
+            ++p;
+            detail::skip_ws(subnets_blk, p);
+            if (!detail::parse_json_string(subnets_blk, p, cidr)) {
+                err = "DS41_SPARKNET_MAP malformed CIDR string in roce_subnets";
+                return false;
+            }
+            for (const auto& kv : hca_cidrs) {
+                if (kv.first == hname) {
+                    err = "DS41_SPARKNET_MAP duplicate HCA '" + hname + "' in roce_subnets";
+                    return false;
+                }
+            }
+            hca_cidrs.emplace_back(std::move(hname), std::move(cidr));
+            detail::skip_ws(subnets_blk, p);
+            if (p >= subnets_blk.size()) break;
+            if (subnets_blk[p] == ',') {
+                ++p;
+                expect_kv = true;
+            } else if (subnets_blk[p] == '}') {
+                closed = true;
+                ++p;
+                break;
+            } else {
+                err = "DS41_SPARKNET_MAP unexpected token in roce_subnets";
+                return false;
+            }
+        }
+        if (!closed) {
+            err = "DS41_SPARKNET_MAP unterminated roce_subnets object";
+            return false;
         }
     }
     if (hca_cidrs.empty() || hca_cidrs.size() > static_cast<size_t>(kSparknetMaxLocalHcas)) {
@@ -195,49 +397,157 @@ inline bool load_rank_config_from_json_text(
     };
 
     std::array<std::vector<int>, kSparknetWorld> peer_lanes{};
+    std::array<bool, kSparknetWorld> peer_seen{};
     int peer_count = 0;
     int detected_stripes = 0;
     {
         size_t p = 1;
+        bool closed = false;
+        bool expect_kv = false;
         while (p < peer_hcas_blk.size()) {
-            const size_t k1 = peer_hcas_blk.find('"', p);
-            if (k1 == std::string::npos) break;
-            const size_t k2 = peer_hcas_blk.find('"', k1 + 1);
-            if (k2 == std::string::npos) break;
-            const int peer_r = std::atoi(peer_hcas_blk.substr(k1 + 1, k2 - k1 - 1).c_str());
-            const size_t a1 = peer_hcas_blk.find('[', k2 + 1);
-            const size_t a2 = (a1 != std::string::npos) ? peer_hcas_blk.find(']', a1 + 1) : std::string::npos;
-            if (a1 == std::string::npos || a2 == std::string::npos) break;
-            if (peer_r >= 0 && peer_r < kSparknetWorld && peer_r != rank) {
-                ++peer_count;
-                size_t q = a1 + 1;
-                while (q < a2) {
-                    const size_t s1 = peer_hcas_blk.find('"', q);
-                    if (s1 == std::string::npos || s1 >= a2) break;
-                    const size_t s2 = peer_hcas_blk.find('"', s1 + 1);
-                    if (s2 == std::string::npos || s2 > a2) break;
-                    const std::string hname = peer_hcas_blk.substr(s1 + 1, s2 - s1 - 1);
-                    const int hidx = find_hca_idx(hname);
-                    if (hidx < 0) {
-                        err = "HCA '" + hname + "' in roce_peer_hcas missing from roce_subnets";
+            detail::skip_ws(peer_hcas_blk, p);
+            if (p >= peer_hcas_blk.size()) break;
+            if (peer_hcas_blk[p] == '}') {
+                if (expect_kv) {
+                    err = "DS41_SPARKNET_MAP trailing comma in roce_peer_hcas";
+                    return false;
+                }
+                closed = true;
+                ++p;
+                break;
+            }
+            std::string peer_key;
+            if (!detail::parse_json_string(peer_hcas_blk, p, peer_key)) {
+                err = "DS41_SPARKNET_MAP malformed peer key in roce_peer_hcas";
+                return false;
+            }
+            int peer_r = -1;
+            if (!detail::parse_strict_nonneg_int(peer_key, peer_r) ||
+                peer_r < 0 || peer_r >= kSparknetWorld || peer_r == rank) {
+                err = "DS41_SPARKNET_MAP invalid peer rank key '" + peer_key + "' in roce_peer_hcas";
+                return false;
+            }
+            if (peer_seen[static_cast<size_t>(peer_r)]) {
+                err = "DS41_SPARKNET_MAP duplicate peer rank key '" + peer_key + "' in roce_peer_hcas";
+                return false;
+            }
+            peer_seen[static_cast<size_t>(peer_r)] = true;
+            ++peer_count;
+
+            detail::skip_ws(peer_hcas_blk, p);
+            if (p >= peer_hcas_blk.size() || peer_hcas_blk[p] != ':') {
+                err = "DS41_SPARKNET_MAP expected ':' in roce_peer_hcas";
+                return false;
+            }
+            ++p;
+            detail::skip_ws(peer_hcas_blk, p);
+            if (p >= peer_hcas_blk.size() || peer_hcas_blk[p] != '[') {
+                err = "DS41_SPARKNET_MAP expected '[' for peer HCA list";
+                return false;
+            }
+            ++p;
+            bool arr_closed = false;
+            bool expect_hca = false;
+            while (p < peer_hcas_blk.size()) {
+                detail::skip_ws(peer_hcas_blk, p);
+                if (p >= peer_hcas_blk.size()) break;
+                if (peer_hcas_blk[p] == ']') {
+                    if (expect_hca) {
+                        err = "DS41_SPARKNET_MAP trailing comma in peer HCA list";
                         return false;
                     }
-                    peer_lanes[static_cast<size_t>(peer_r)].push_back(hidx);
-                    q = s2 + 1;
+                    arr_closed = true;
+                    ++p;
+                    break;
                 }
-                if (detected_stripes == 0) {
-                    detected_stripes = static_cast<int>(peer_lanes[static_cast<size_t>(peer_r)].size());
+                std::string hname;
+                if (!detail::parse_json_string(peer_hcas_blk, p, hname)) {
+                    err = "DS41_SPARKNET_MAP malformed HCA name in roce_peer_hcas";
+                    return false;
+                }
+                const int hidx = find_hca_idx(hname);
+                if (hidx < 0) {
+                    err = "HCA '" + hname + "' in roce_peer_hcas missing from roce_subnets";
+                    return false;
+                }
+                peer_lanes[static_cast<size_t>(peer_r)].push_back(hidx);
+                detail::skip_ws(peer_hcas_blk, p);
+                if (p >= peer_hcas_blk.size()) break;
+                if (peer_hcas_blk[p] == ',') {
+                    ++p;
+                    expect_hca = true;
+                } else if (peer_hcas_blk[p] == ']') {
+                    arr_closed = true;
+                    ++p;
+                    break;
+                } else {
+                    err = "DS41_SPARKNET_MAP unexpected token in peer HCA list";
+                    return false;
                 }
             }
-            p = a2 + 1;
+            if (!arr_closed) {
+                err = "DS41_SPARKNET_MAP unterminated peer HCA list";
+                return false;
+            }
+            const int this_stripes = static_cast<int>(peer_lanes[static_cast<size_t>(peer_r)].size());
+            if (this_stripes < 1 || this_stripes > kSparknetMaxStripes) {
+                err = "invalid stripe count in roce_peer_hcas for peer " + peer_key;
+                return false;
+            }
+            if (detected_stripes == 0) {
+                detected_stripes = this_stripes;
+            } else if (this_stripes != detected_stripes) {
+                err = "mismatched stripe count in roce_peer_hcas for peer " + peer_key;
+                return false;
+            }
+
+            detail::skip_ws(peer_hcas_blk, p);
+            if (p >= peer_hcas_blk.size()) break;
+            if (peer_hcas_blk[p] == ',') {
+                ++p;
+                expect_kv = true;
+            } else if (peer_hcas_blk[p] == '}') {
+                closed = true;
+                ++p;
+                break;
+            } else {
+                err = "DS41_SPARKNET_MAP unexpected token in roce_peer_hcas";
+                return false;
+            }
+        }
+        if (!closed) {
+            err = "DS41_SPARKNET_MAP unterminated roce_peer_hcas object";
+            return false;
         }
     }
     if (detected_stripes < 1 || detected_stripes > kSparknetMaxStripes) {
         err = "invalid stripe count in roce_peer_hcas";
         return false;
     }
+
+    const int eff_ring4 = (ring4_override >= 0) ? ring4_override : ((peer_count == 2) ? 1 : 0);
+    if (eff_ring4 == 1) {
+        const int next_r = (rank + 1) % kSparknetWorld;
+        const int prev_r = (rank + kSparknetWorld - 1) % kSparknetWorld;
+        const int opp_r  = (rank + 2) % kSparknetWorld;
+        if (peer_count != 2 ||
+            !peer_seen[static_cast<size_t>(next_r)] ||
+            !peer_seen[static_cast<size_t>(prev_r)] ||
+            peer_seen[static_cast<size_t>(opp_r)]) {
+            err = "ring4 topology requires routes strictly to physical neighbors (" +
+                  std::to_string(prev_r) + ", " + std::to_string(next_r) + ")";
+            return false;
+        }
+    } else {
+        if (peer_count != kSparknetWorld - 1) {
+            err = "direct/mesh4 topology requires routes to all 3 peers (found " +
+                  std::to_string(peer_count) + ")";
+            return false;
+        }
+    }
+
     out.n_stripes = detected_stripes;
-    out.ring4 = (ring4_override >= 0) ? ring4_override : ((peer_count == 2) ? 1 : 0);
+    out.ring4 = eff_ring4;
     for (int p = 0; p < kSparknetWorld; ++p) {
         if (static_cast<int>(peer_lanes[static_cast<size_t>(p)].size()) == out.n_stripes) {
             for (int l = 0; l < out.n_stripes; ++l) {

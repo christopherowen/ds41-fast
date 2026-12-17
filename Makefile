@@ -623,6 +623,9 @@ $(ASAN_BUILD)/test_startup_agree_host: tests/test_startup_agree_host.cpp include
 $(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cpp include/ds41_config.h $(PARITY_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_default_flags_parity_host.cpp -o $@
 
+$(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_sparknet_config.hpp | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_sparknet_config_host.cpp -o $@
+
 $(ASAN_BUILD)/test_core: tests/test_core.cpp src/cpu_ref_layer.cpp include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_core.cpp src/cpu_ref_layer.cpp -o $@
 
@@ -635,6 +638,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_spec_fork_exact \
 	$(ASAN_BUILD)/test_startup_agree_host \
 	$(ASAN_BUILD)/test_default_flags_parity_host \
+	$(ASAN_BUILD)/test_sparknet_config_host \
 	$(ASAN_BUILD)/test_core
 
 test-asan: $(ASAN_BINS)
@@ -681,7 +685,8 @@ cuda-check: | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -c vision/ds41_vision_kernels.cu -o $(BUILD)/ds41_vision_kernels.o
 
 # Both CUDA and C++ objects depend on shared headers, including include/ds41_gpu_direct_ring.hpp.
-LIB_CUDA_HDRS := $(wildcard include/*.hpp include/*.cuh include/*.h kernels/* vision/*.hpp)
+LIB_CUDA_HDRS := $(wildcard include/*.hpp include/*.cuh include/*.h kernels/* vision/*.hpp) \
+	include/ds41_sparknet_config.hpp include/ds41_sparknet_transport.cuh
 .PHONY: test-p42f-gpu
 $(BUILD)/test_p42f_shortlist_gpu: tests/test_p42f_shortlist_gpu.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v $< -o $@
@@ -696,8 +701,8 @@ $(BUILD)/test_p33c_dual_mb_w2_gpu: tests/test_p33c_dual_mb_w2_gpu.cu tests/w2_gp
 LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1
 LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
 
-# Optional dgx-spark-networking (sparknet) native C/CUDA transport (switchless tp4-ring & switched).
-SPARKNET_DIR ?= $(if $(wildcard ../dgx-spark-networking/sparknet/oneshot/_roce_proxy.c),../dgx-spark-networking,)
+# Optional dgx-spark-networking (sparknet) native C/CUDA transport (strict opt-in; pass SPARKNET_DIR=/path/to/dgx-spark-networking).
+SPARKNET_DIR ?=
 ifneq ($(strip $(SPARKNET_DIR)),)
   LIB_CUDA_DEFS += -DDS41_HAS_SPARKNET=1 -I$(SPARKNET_DIR)/include
   LIB_CUDA_OBJS += $(BUILD)/sparknet_roce_proxy.o

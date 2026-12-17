@@ -158,6 +158,10 @@ public:
             if (std::strcmp(topo, "ring4") == 0) ring4_override = 1;
             else if (std::strcmp(topo, "direct") == 0 || std::strcmp(topo, "switched") == 0) ring4_override = 0;
             else if (std::strcmp(topo, "mesh4") == 0) ring4_override = 2;
+            else {
+                err_out = std::string("invalid DS41_SPARKNET_TOPOLOGY: ") + topo;
+                return false;
+            }
         }
         if (!load_rank_config_from_json(map_path, rank, ring4_override, cfg_, err_out)) {
             return false;
@@ -180,6 +184,53 @@ public:
         const char* hca_ptrs[SPARKNET_ROCE_MAX_LOCAL_HCAS] = {nullptr};
         for (int h = 0; h < cfg_.n_hca; ++h) {
             hca_ptrs[h] = cfg_.hca_names[static_cast<size_t>(h)].c_str();
+        }
+
+        // 0. Fail-closed cross-rank agreement on Sparknet wire parameters and slab layout.
+        {
+            struct SparknetWireAgreement {
+                uint32_t magic;
+                int32_t  ring4;
+                int32_t  n_stripes;
+                uint32_t single_lane_max_bytes;
+                uint64_t slab_bytes;
+                uint64_t slab_layout_checksum;
+            };
+            static_assert(sizeof(SparknetWireAgreement) == 32u, "SparknetWireAgreement must be 32 bytes");
+            uint64_t layout_ck = 0ull;
+            if (slab_bytes >= sizeof(ds41::comm::GpuDirectRingControl)) {
+                layout_ck = reinterpret_cast<const ds41::comm::GpuDirectRingControl*>(slab_ptr)->layout_checksum;
+            }
+            const SparknetWireAgreement local_wire{
+                0x534E5731u, // "SNW1"
+                static_cast<int32_t>(cfg_.ring4),
+                static_cast<int32_t>(cfg_.n_stripes),
+                single_lane_max_bytes_,
+                static_cast<uint64_t>(slab_bytes),
+                layout_ck,
+            };
+            std::array<SparknetWireAgreement, kWorld> all_wire{};
+            if (!tcp_allgather(&local_wire, all_wire.data(), sizeof(SparknetWireAgreement))) {
+                err_out = "TCP allgather of sparknet wire agreement failed";
+                return false;
+            }
+            for (int r = 0; r < kWorld; ++r) {
+                const auto& w = all_wire[static_cast<size_t>(r)];
+                if (w.magic != local_wire.magic ||
+                    w.ring4 != local_wire.ring4 ||
+                    w.n_stripes != local_wire.n_stripes ||
+                    w.single_lane_max_bytes != local_wire.single_lane_max_bytes ||
+                    w.slab_bytes != local_wire.slab_bytes ||
+                    w.slab_layout_checksum != local_wire.slab_layout_checksum) {
+                    err_out = "sparknet cross-rank wire config mismatch vs rank " + std::to_string(r) +
+                              " (ring4=" + std::to_string(local_wire.ring4) + "/" + std::to_string(w.ring4) +
+                              ", stripes=" + std::to_string(local_wire.n_stripes) + "/" + std::to_string(w.n_stripes) +
+                              ", single_lane=" + std::to_string(local_wire.single_lane_max_bytes) + "/" +
+                              std::to_string(w.single_lane_max_bytes) +
+                              ", slab=" + std::to_string(local_wire.slab_bytes) + "/" + std::to_string(w.slab_bytes) + ")";
+                    return false;
+                }
+            }
         }
 
         // 1. Initialize Direct-MR 4-node RoCE mesh on the caller's GpuDirectRing slab.
@@ -261,12 +312,13 @@ public:
 
         host_seq_ = 0u;
         fault_logged_.store(false, std::memory_order_relaxed);
-        active_ = true;
+        active_.store(true, std::memory_order_release);
         return true;
     }
 
     void shutdown() noexcept {
-        active_ = false;
+        active_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(host_mu_);
         ring_mesh_.reset();
         if (mesh_) {
             roce_mesh_destroy(mesh_);
@@ -282,9 +334,9 @@ public:
         }
     }
 
-    bool active() const noexcept { return active_; }
+    bool active() const noexcept { return active_.load(std::memory_order_acquire); }
     bool healthy() const noexcept {
-        if (!active_ || !mesh_ || !host_ctx_) return false;
+        if (!active_.load(std::memory_order_acquire) || !mesh_ || !host_ctx_) return false;
         if (roce_mesh_failed(mesh_) || roce_failed(host_ctx_)) {
             if (!fault_logged_.exchange(true, std::memory_order_acq_rel)) {
                 std::fprintf(stderr,
@@ -296,7 +348,9 @@ public:
         }
         return true;
     }
-    bool ctrl_ready() const noexcept { return active_ && mesh_ != nullptr && !roce_mesh_failed(mesh_); }
+    bool ctrl_ready() const noexcept {
+        return active_.load(std::memory_order_acquire) && mesh_ != nullptr && !roce_mesh_failed(mesh_);
+    }
     int rank() const noexcept { return cfg_.rank; }
     int ring4() const noexcept { return cfg_.ring4; }
     int n_hca() const noexcept { return cfg_.n_hca; }
@@ -329,8 +383,9 @@ public:
 
     bool host_allgather_bytes(const void* local_in, void* out_all, size_t bytes_per_rank) {
         if (bytes_per_rank == 0u) return true;
-        if (!healthy() || !local_in || !out_all) return false;
+        if (!local_in || !out_all) return false;
         std::lock_guard<std::mutex> lk(host_mu_);
+        if (!healthy()) return false;
         auto* dst = static_cast<uint8_t*>(out_all);
         std::memcpy(dst + static_cast<size_t>(cfg_.rank) * bytes_per_rank, local_in, bytes_per_rank);
 
@@ -378,8 +433,9 @@ public:
 
     bool host_gather_disjoint_bf16(__nv_bfloat16* h_buf, size_t num_elems) {
         if (num_elems == 0u) return true;
-        if (!healthy() || !h_buf) return false;
+        if (!h_buf) return false;
         std::lock_guard<std::mutex> lk(host_mu_);
+        if (!healthy()) return false;
         auto* u16 = reinterpret_cast<uint16_t*>(h_buf);
         const size_t max_elems = (static_cast<size_t>(host_slot_bytes_) / sizeof(uint16_t)) & ~7ull;
         for (size_t off = 0u; off < num_elems; off += max_elems) {
@@ -409,8 +465,9 @@ public:
 
     bool host_reducescatter_disjoint_bf16(__nv_bfloat16* h_buf, size_t total_elems) {
         if (total_elems == 0u) return true;
-        if (!healthy() || !h_buf || (total_elems % 4u) != 0u) return false;
+        if (!h_buf || (total_elems % 4u) != 0u) return false;
         std::lock_guard<std::mutex> lk(host_mu_);
+        if (!healthy()) return false;
         auto* u16 = reinterpret_cast<uint16_t*>(h_buf);
         const size_t q_elems = total_elems / 4u;
         const size_t max_q_elems = ((static_cast<size_t>(host_slot_bytes_) / 4u) / sizeof(uint16_t)) & ~7ull;
@@ -453,9 +510,9 @@ public:
         size_t* out_total_rx_entries
     ) {
         if (out_total_rx_entries) *out_total_rx_entries = 0u;
-        if (!healthy()) return false;
         constexpr size_t kEntryBytes = 268u;
         std::lock_guard<std::mutex> lk(host_mu_);
+        if (!healthy()) return false;
 
         uint64_t all_tx[4][4] = {{0}};
         for (int p = 0; p < kWorld; ++p) {
@@ -515,10 +572,14 @@ public:
                 const size_t valid_tx = (off_e < tx_counts[p])
                     ? static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(chunk_e), tx_counts[p] - off_e))
                     : 0u;
-                if (valid_tx > 0u) {
+                const size_t valid_bytes = valid_tx * kEntryBytes;
+                if (valid_bytes > 0u) {
                     std::memcpy(p_send,
                                 tx_by_dst[static_cast<size_t>(p)].data() + static_cast<size_t>(off_e) * kEntryBytes,
-                                valid_tx * kEntryBytes);
+                                valid_bytes);
+                }
+                if (valid_bytes < wire) {
+                    std::memset(p_send + valid_bytes, 0, wire - valid_bytes);
                 }
             }
             const uint32_t raw = wire | SPARKNET_ROCE_MODE_EXCHANGE |
@@ -549,9 +610,9 @@ public:
         ScatterFn&& scatter_entries
     ) {
         if (total_expected_rows == 0u) return true;
-        if (!healthy()) return false;
         constexpr size_t kEntryBytes = 268u;
         std::lock_guard<std::mutex> lk(host_mu_);
+        if (!healthy()) return false;
 
         uint64_t all_counts[4] = {0, 0, 0, 0};
         all_counts[cfg_.rank] = static_cast<uint64_t>(local_count);
@@ -622,7 +683,7 @@ public:
 
 private:
     SparknetRankConfig cfg_{};
-    bool active_ = false;
+    std::atomic<bool> active_{false};
     mutable std::atomic<bool> fault_logged_{false};
 
     roce_mesh_t* mesh_ = nullptr;

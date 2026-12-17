@@ -428,6 +428,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             if (!eng->tp4_runtime.init(&eng->tp4_weights, fcfg, comm_hooks, engram_prov, &rt_err)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u Ds41Tp4Runtime::init failed: %s\n",
                              cfg->rank, rt_err.c_str());
+                eng->engram_store.close();
                 eng->cluster.shutdown_and_close(cfg->rank == 0);
                 return DS41_ERR_INTERNAL;
             }
@@ -613,9 +614,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // DS41_SHARD_QKV_MAX_M, DS41_SPEC_GCOUPLE, pack, and Engram config match
             // bit-for-bit across all TP4 ranks before admitting any request!
             {
-                const bool ring_dec_ag_def =
-                    (eng->cluster.ring_direct_active() && eng->cluster.ring_decode_ag_enabled()) ||
-                    eng->cluster.sparknet_active();
+                const bool ring_dec_ag_def = comm_hooks.ring_decode_ag_enabled;
                 const bool shard_engram_wkv =
                     ds41::sharded::env_shard_flag("DS41_SHARD_ENGRAM_WKV", ring_dec_ag_def);
                 const bool shard_qkv =
@@ -837,6 +836,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (!eng->cluster.exchange_and_verify_startup_agreement(local_agree, &agree_err)) {
                     std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: %s\n",
                                  cfg->rank, agree_err.c_str());
+                    eng->engram_store.close();
                     eng->cluster.shutdown_and_close(cfg->rank == 0);
                     return DS41_ERR_INTERNAL;
                 }
@@ -930,6 +930,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     !ds41::runtime::prewarm_prefill_resources(eng->tp4_runtime, &prewarm_err)) {
                     std::fprintf(stderr, "[ds41_engine] rank=%u CQSP-64 prewarm failed: %s\n",
                                  cfg->rank, prewarm_err.c_str());
+                    eng->engram_store.close();
                     eng->cluster.shutdown_and_close(cfg->rank == 0);
                     return DS41_ERR_INTERNAL;
                 }
@@ -1043,12 +1044,13 @@ void ds41_engine_destroy(ds41_engine_t* engine) {
         }
         (void)engine->spec_memory.save_atomic(engine->spec_mem_path);
     }
+    // Stop Engram background prefetch threads BEFORE tearing down RoCE / Sparknet transport!
+    engine->engram_store.close();
     // Rank 0 notifies workers with CMD_SHUTDOWN before tearing down RoCE / CUDA state!
     engine->cluster.shutdown_and_close(engine->cfg.rank == 0);
     engine->reqs.clear();
     engine->vision_encoder.release();
     engine->worker_vis_slab.reset();
-    engine->engram_store.close();
     engine->tp4_runtime.destroy();
     engine->tp4_weights.release();
     engine->gpu.destroy();

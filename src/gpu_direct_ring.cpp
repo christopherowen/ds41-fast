@@ -1040,6 +1040,7 @@ bool GpuDirectRingProxy::start(
                         transport_->supports_direct_mr() &&
                         slab_base_ != nullptr &&
                         slab_bytes_ >= sizeof(GpuDirectRingControl);
+    is_ring4_         = transport_->is_ring4();
 
     ctrl_->direct_mr_enabled = direct_mr_active_ ? 1u : 0u;
     ctrl_->rsbal_enabled     = cfg_.rsbal_enabled ? 1u : 0u;
@@ -1397,7 +1398,7 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     //      ranks and consecutive seqs, even under arbitrary pair skew!
     if (!wait_slot_sends_free(slot_idx)) return kRingStatusTransportFailed;
 
-    const bool ring4_sched = transport_->is_ring4();
+    const bool ring4_sched = is_ring4_;
     const int prev_last_pidx = ring4_sched ? 1 : 2;
     const bool check_prev_rx =
         has_prev_pairwise_ &&
@@ -2163,7 +2164,7 @@ uint32_t GpuDirectRingProxy::run_allreduce_1hop(
         const bool dual = use_dual_rail(total_bytes, slot.flags);
         const bool inl  = use_inline_hint(total_bytes, slot.flags);
 
-        const bool ring4 = transport_->is_ring4();
+        const bool ring4 = is_ring4_;
         for (int si = 0; si < 3; ++si) {
             const int step = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
             const int peer = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
@@ -2278,7 +2279,7 @@ uint32_t GpuDirectRingProxy::run_rs_f32_ag_bf16_2round(
             slot_pending_seq_[slot_idx]      = seq;
 
             // Round 1: Staggered FP32 ReduceScatter (on ring4, post 2-hop opposite first)
-            const bool ring4 = transport_->is_ring4();
+            const bool ring4 = is_ring4_;
             for (int si = 0; si < 3; ++si) {
                 const int step = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                 const int peer = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
@@ -2596,7 +2597,7 @@ uint32_t GpuDirectRingProxy::run_allgather_bytes_1hop(
         if (!direct_slab_offset(slot.tx_buf, tx_off)) return kRingStatusTransportFailed;
 
         if (pairwise_pace) {
-            const uint32_t st = (transport_->is_ring4() && dual && chunk_bytes >= 64u)
+            const uint32_t st = (is_ring4_ && dual && chunk_bytes >= 64u)
                 ? run_direct_ring4_allgather(slot, slot_idx, seq, tx_off, chunk_bytes)
                 : run_direct_pairwise_3phase(
                       slot, slot_idx, seq, tx_off, tx_off, tx_off, chunk_bytes, dual, inl);
@@ -3026,7 +3027,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_low_m_waves(
                     highest_wave_seen = w;
                 }
                 const size_t w_off = static_cast<size_t>(w) * wave_bytes;
-                const bool ring4 = transport_->is_ring4();
+                const bool ring4 = is_ring4_;
                 for (int si = 0; si < 3; ++si) {
                     const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                     const int peer        = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
@@ -3191,7 +3192,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
                     } else {
                         highest_gpu_wave = w;
                     }
-                    const bool ring4 = transport_->is_ring4();
+                    const bool ring4 = is_ring4_;
                     for (int si = 0; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                         const int peer        = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
@@ -3245,7 +3246,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
                     ring_host_to_gpu_dma_fence();
                     ring_host_store_release(&slot.local_wave_aux_ready_seq[w].seq, seq);
 
-                    const bool ring4 = transport_->is_ring4();
+                    const bool ring4 = is_ring4_;
                     const size_t aux_w_off = aux_base_off + static_cast<size_t>(w) * subq_bf16_bytes;
                     for (int si = 0; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
@@ -3463,7 +3464,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
                     } else {
                         highest_gpu_wave = w;
                     }
-                    const bool ring4 = transport_->is_ring4();
+                    const bool ring4 = is_ring4_;
                     for (int si = 0; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
                         const int peer        = (cfg_.rank + step) % static_cast<int>(kGpuDirectRingWorldSize);
@@ -3515,7 +3516,7 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
                     ring_host_to_gpu_dma_fence();
                     ring_host_store_release(&slot.local_wave_aux_ready_seq[w].seq, seq);
 
-                    const bool ring4 = transport_->is_ring4();
+                    const bool ring4 = is_ring4_;
                     const size_t aux_w_off = aux_base_off + r2_wave_off_bytes[w];
                     for (int si = 0; si < 3; ++si) {
                         const int step        = ring4 ? (si == 0 ? 2 : (si == 1 ? 1 : 3)) : (si + 1);
