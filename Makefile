@@ -709,12 +709,15 @@ LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pac
 SPARKNET_DIR ?=
 ifneq ($(strip $(SPARKNET_DIR)),)
   LIB_CUDA_DEFS += -DDS41_HAS_SPARKNET=1 -I$(SPARKNET_DIR)/include
-  LIB_CUDA_OBJS += $(BUILD)/sparknet_roce_proxy.o
-  LIB_CUDA_HDRS += $(SPARKNET_DIR)/include/sparknet_roce_proxy.h $(SPARKNET_DIR)/include/sparknet_roce_mesh.h $(SPARKNET_DIR)/include/sparknet_roce_device.cuh
+  LIB_CUDA_OBJS += $(BUILD)/sparknet_roce_proxy.o $(BUILD)/sparknet_roce_config.o
+  LIB_CUDA_HDRS += $(SPARKNET_DIR)/include/sparknet.h $(SPARKNET_DIR)/include/sparknet_version.h $(SPARKNET_DIR)/include/sparknet_config.h $(SPARKNET_DIR)/include/sparknet_roce_proxy.h $(SPARKNET_DIR)/include/sparknet_roce_mesh.h $(SPARKNET_DIR)/include/sparknet_roce_device.cuh
 endif
 
 $(BUILD)/sparknet_roce_proxy.o: $(SPARKNET_DIR)/sparknet/oneshot/_roce_proxy.c | $(BUILD)
-	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -c $< -o $@
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -I$(SPARKNET_DIR)/include -c $< -o $@
+
+$(BUILD)/sparknet_roce_config.o: $(SPARKNET_DIR)/sparknet/oneshot/_roce_config.c | $(BUILD)
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -I$(SPARKNET_DIR)/include -c $< -o $@
 
 $(BUILD)/%.o: src/%.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@
