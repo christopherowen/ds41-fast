@@ -215,23 +215,36 @@ public:
 
         const int base_port = peers[0].port;
 
+        const bool sparknet_requested = []() noexcept -> bool {
+#if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
+            return ds41::sparknet_bridge::SparknetTransport::requested_by_env();
+#else
+            const char* sn_map = std::getenv("DS41_SPARKNET_MAP");
+            const char* tr_env = std::getenv("DS41_TRANSPORT");
+            return (sn_map && sn_map[0] != '\0') ||
+                   (tr_env && std::strcmp(tr_env, "sparknet") == 0);
+#endif
+        }();
+        const uint32_t local_transport_mode = sparknet_requested ? 1u : 0u;
+
         // Step 1: Establish Rank-0 <-> Workers TCP control sockets FIRST (with 180s skew tolerance
-        // so 81 GiB O_DIRECT pack-load skew across 4 Sparks never trips DualRailRoceLink's 5s TCP retry!).
-        if (!connect_control_sockets(rank, world_size, peers, base_port, num_bound_layers)) {
+        // so 81 GiB O_DIRECT pack-load skew across 4 Sparks never trips DualRailRoceLink's 5s TCP retry!)
+        // and verify all ranks agree on transport_mode before entering either backend.
+        if (!connect_control_sockets(rank, world_size, peers, base_port, num_bound_layers, local_transport_mode)) {
             shutdown_and_close(false);
             return false;
         }
 
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
-        if (ds41::sparknet_bridge::SparknetTransport::requested_by_env()) {
+        if (sparknet_requested) {
             if (!ring_direct_enabled_ || !ring_zero_copy_enabled_ ||
-                !ring_prefill_rs_enabled_ || !ring_prefill_ag_enabled_) {
+                (sp_prefill_enabled_ && !ring_prefill_rs_enabled_) || !ring_prefill_ag_enabled_) {
                 std::fprintf(stderr,
                     "[ds41_engine] rank=%d FATAL: sparknet requires DS41_RING_DIRECT=1, Direct-MR "
-                    "(DS41_RING_ZERO_COPY=1), DS41_RING_PREFILL_RS=1, and DS41_RING_PREFILL_AG=1 "
-                    "(got ring_direct=%d zc=%d pf_rs=%d pf_ag=%d)\n",
+                    "(DS41_RING_ZERO_COPY=1), DS41_RING_PREFILL_AG=1, and DS41_RING_PREFILL_RS=1 when SP prefill is on "
+                    "(got ring_direct=%d zc=%d sp_pf=%d pf_rs=%d pf_ag=%d)\n",
                     rank_, ring_direct_enabled_ ? 1 : 0, ring_zero_copy_enabled_ ? 1 : 0,
-                    ring_prefill_rs_enabled_ ? 1 : 0, ring_prefill_ag_enabled_ ? 1 : 0);
+                    sp_prefill_enabled_ ? 1 : 0, ring_prefill_rs_enabled_ ? 1 : 0, ring_prefill_ag_enabled_ ? 1 : 0);
                 shutdown_and_close(false);
                 return false;
             }
@@ -401,9 +414,7 @@ public:
             return true;
         }
 #else
-        if (const char* sn_map = std::getenv("DS41_SPARKNET_MAP");
-            (sn_map && sn_map[0] != '\0') ||
-            (std::getenv("DS41_TRANSPORT") && std::strcmp(std::getenv("DS41_TRANSPORT"), "sparknet") == 0)) {
+        if (sparknet_requested) {
             std::fprintf(stderr,
                 "[ds41_engine] rank=%d FATAL: sparknet transport requested, but libds41_fast.so was built "
                 "without SPARKNET_DIR (rebuild with make -B lib-cuda SPARKNET_DIR=/path/to/dgx-spark-networking)\n",
@@ -1220,7 +1231,7 @@ public:
         if (poisoned_) return false;
         if (!from_bg_thread) {
             if (!drain_legacy_qp_gpu_reads()) return false;
-        } else if (!check_ring_fault()) {
+        } else if (!check_ring_fault(/*from_bg_thread=*/true)) {
             return false;
         }
         auto fail_op = [&]() noexcept -> bool {
@@ -1493,7 +1504,7 @@ public:
         }
         if (!from_bg_thread) {
             if (!drain_legacy_qp_gpu_reads()) return false;
-        } else if (!check_ring_fault()) {
+        } else if (!check_ring_fault(/*from_bg_thread=*/true)) {
             return false;
         }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
@@ -1641,7 +1652,7 @@ public:
         }
         if (!from_bg_thread) {
             if (!drain_legacy_qp_gpu_reads()) return false;
-        } else if (!check_ring_fault()) {
+        } else if (!check_ring_fault(/*from_bg_thread=*/true)) {
             return false;
         }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
@@ -3227,7 +3238,8 @@ private:
         int world_size,
         const std::vector<PeerEndpoint>& peers,
         int base_port,
-        int num_bound_layers
+        int num_bound_layers,
+        uint32_t transport_mode
     ) {
         constexpr int kCtrlTimeoutSec = 180;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(kCtrlTimeoutSec);
@@ -3308,9 +3320,11 @@ private:
             }
             close_listeners();
 
-            // Handshake + pre-RoCE barrier across all workers
+            // Handshake + pre-RoCE barrier across all workers (transport-specific 16B magic avoids mixed-version deadlocks)
+            const uint32_t expected_magic =
+                (transport_mode == 1u) ? kCtrlHandshakeSparknetMagic : kCtrlHandshakeMagic;
             HandshakePacket local_hs{
-                kCtrlHandshakeMagic,
+                expected_magic,
                 static_cast<uint32_t>(rank),
                 static_cast<uint32_t>(world_size),
                 static_cast<uint32_t>(num_bound_layers),
@@ -3319,13 +3333,14 @@ private:
                 int fd = worker_ctrl_fds_[static_cast<size_t>(r)];
                 HandshakePacket rem{};
                 if (!recv_all(fd, &rem, sizeof(rem))) return false;
-                if (rem.magic != kCtrlHandshakeMagic ||
+                if (rem.magic != expected_magic ||
                     rem.rank != static_cast<uint32_t>(r) ||
                     rem.world_size != static_cast<uint32_t>(world_size) ||
                     rem.num_bound_layers != static_cast<uint32_t>(num_bound_layers)) {
                     std::fprintf(stderr,
-                        "[ds41_engine] rank=0 handshake mismatch from worker %d (got world=%u layers=%u, want world=%d layers=%d)\n",
-                        r, rem.world_size, rem.num_bound_layers, world_size, num_bound_layers);
+                        "[ds41_engine] rank=0 handshake mismatch from worker %d (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
+                        r, rem.magic, rem.world_size, rem.num_bound_layers,
+                        expected_magic, world_size, num_bound_layers);
                     return false;
                 }
             }
@@ -3365,8 +3380,10 @@ private:
             return false;
         }
 
+        const uint32_t expected_magic =
+            (transport_mode == 1u) ? kCtrlHandshakeSparknetMagic : kCtrlHandshakeMagic;
         HandshakePacket local_hs{
-            kCtrlHandshakeMagic,
+            expected_magic,
             static_cast<uint32_t>(rank),
             static_cast<uint32_t>(world_size),
             static_cast<uint32_t>(num_bound_layers),
@@ -3376,9 +3393,13 @@ private:
             !recv_all(rank0_ctrl_fd_, &r0_hs, sizeof(r0_hs))) {
             return false;
         }
-        if (r0_hs.magic != kCtrlHandshakeMagic ||
+        if (r0_hs.magic != expected_magic ||
             r0_hs.world_size != static_cast<uint32_t>(world_size) ||
             r0_hs.num_bound_layers != static_cast<uint32_t>(num_bound_layers)) {
+            std::fprintf(stderr,
+                "[ds41_engine] rank=%d handshake mismatch from rank 0 (got magic=0x%08x world=%u layers=%u, want magic=0x%08x world=%d layers=%d)\n",
+                rank, r0_hs.magic, r0_hs.world_size, r0_hs.num_bound_layers,
+                expected_magic, world_size, num_bound_layers);
             return false;
         }
         return true;
@@ -3807,15 +3828,23 @@ private:
         ring_ops_pending_ = false;
     }
 
-    bool check_ring_fault() noexcept {
-        if (poisoned_) {
-            quiesce_and_poison_ring();
+    bool check_ring_fault(bool from_bg_thread = false) noexcept {
+        if (poisoned_.load(std::memory_order_acquire)) {
+            if (!from_bg_thread) quiesce_and_poison_ring();
             return false;
         }
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
             if (!sparknet_.healthy()) {
-                quiesce_and_poison_ring();
+                if (!from_bg_thread) {
+                    quiesce_and_poison_ring();
+                } else {
+                    poisoned_.store(true, std::memory_order_release);
+                    if (ring_alloc_.is_allocated() && ring_alloc_.control_host() != nullptr) {
+                        ds41::comm::ring_host_or_release_u32(
+                            &ring_alloc_.control_host()->fault, ds41::comm::kRingStatusTransportFailed);
+                    }
+                }
                 return false;
             }
             roce_wake_all();
@@ -3825,18 +3854,26 @@ private:
             const uint32_t fault =
                 ds41::comm::ring_host_load_acquire_u32(&ring_alloc_.control_host()->fault);
             if (fault != 0u) {
-                std::fprintf(stderr,
-                    "[ds41_engine] rank=%d FATAL: GPU direct ring fault detected (fault=0x%x); "
-                    "poisoning mesh and quiescing proxy\n",
-                    rank_, fault);
-                quiesce_and_poison_ring();
+                if (!from_bg_thread) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%d FATAL: GPU direct ring fault detected (fault=0x%x); "
+                        "poisoning mesh and quiescing proxy\n",
+                        rank_, fault);
+                    quiesce_and_poison_ring();
+                } else {
+                    poisoned_.store(true, std::memory_order_release);
+                }
                 return false;
             }
         }
         for (int p = 0; p < world_size_; ++p) {
             if (p == rank_) continue;
             if (peer_links_[static_cast<size_t>(p)] && peer_links_[static_cast<size_t>(p)]->is_poisoned()) {
-                quiesce_and_poison_ring();
+                if (!from_bg_thread) {
+                    quiesce_and_poison_ring();
+                } else {
+                    poisoned_.store(true, std::memory_order_release);
+                }
                 return false;
             }
         }
@@ -7335,7 +7372,7 @@ private:
     int rank_ = 0;
     int world_size_ = 1;
     bool connected_ = false;
-    bool poisoned_ = false;
+    std::atomic<bool> poisoned_{false};
     bool worker_shutdown_ = false;
     uint32_t engram_seq_ = 0x70000000u;
     StepProfileStats* prof_ = nullptr;

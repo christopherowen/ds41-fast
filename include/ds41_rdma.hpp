@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -362,7 +363,7 @@ public:
     }
     uint32_t last_wire_seq() const noexcept { return last_wire_seq_; }
     uint32_t last_wire_gen() const noexcept { return last_wire_gen_; }
-    bool     is_poisoned() const noexcept { return poisoned_; }
+    bool     is_poisoned() const noexcept { return poisoned_.load(std::memory_order_acquire); }
     size_t   stripe_threshold_bytes() const noexcept { return stripe_thresh_; }
     void     set_stripe_threshold_bytes(size_t bytes) noexcept { stripe_thresh_ = bytes; }
     bool     uses_dual_rail(size_t nbytes) const noexcept { return nbytes > stripe_thresh_ && nbytes >= 2; }
@@ -380,7 +381,7 @@ private:
     uint32_t last_wire_gen_ = 0;
     uint32_t last_wire_seq_ = 0;
     uint32_t last_rx_slot_ = 0;
-    bool poisoned_ = false;
+    std::atomic<bool> poisoned_{false};
     bool in_flight_ = false;
     bool in_flight_dual_ = false;
     size_t in_flight_nbytes_ = 0;

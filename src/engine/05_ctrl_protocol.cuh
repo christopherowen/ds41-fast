@@ -5,9 +5,10 @@
 // ============================================================================
 // Rank-0 <-> Workers Compact Lockstep Control Protocol + Dual-Rail RoCE Mesh
 // ============================================================================
-constexpr uint32_t kCtrlMagic          = 0x4453434Du; // "DSCM"
-constexpr uint32_t kCtrlHandshakeMagic = 0x44533431u; // "DS41"
-constexpr uint32_t kCtrlMeshReadyMagic = 0x524F4345u; // "ROCE"
+constexpr uint32_t kCtrlMagic                  = 0x4453434Du; // "DSCM"
+constexpr uint32_t kCtrlHandshakeMagic         = 0x44535357u; // "DSSW" (switched RoCE)
+constexpr uint32_t kCtrlHandshakeSparknetMagic = 0x4453534Eu; // "DSSN" (sparknet Direct-MR)
+constexpr uint32_t kCtrlMeshReadyMagic         = 0x524F4345u; // "ROCE"
 
 enum StepCmdOp : uint32_t {
     CMD_NOP                = 0,
@@ -100,6 +101,7 @@ struct HandshakePacket {
     uint32_t world_size;
     uint32_t num_bound_layers;
 };
+static_assert(sizeof(HandshakePacket) == 16u, "HandshakePacket must stay 16 bytes for mixed-version fail-closed checks");
 
 enum class WorkerPollStatus {
     Timeout,

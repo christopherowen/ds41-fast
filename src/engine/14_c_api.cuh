@@ -374,6 +374,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     } else if (explicit_svd_path) {
                         std::fprintf(stderr, "[ds41_engine] rank=%u FATAL: failed to load DS41_DSPARK_SVD_PATH '%s': %s\n",
                                      cfg->rank, svd_path.c_str(), svd_err.c_str());
+                        eng->engram_store.close();
                         eng->cluster.shutdown_and_close(cfg->rank == 0);
                         return DS41_ERR_INTERNAL;
                     } else {
@@ -437,6 +438,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 if (!eng->tp4_runtime.set_glp(eng->glp_file, &glp_rt_err)) {
                     std::fprintf(stderr, "[ds41_engine] rank=%u Ds41Tp4Runtime::set_glp failed: %s\n",
                                  cfg->rank, glp_rt_err.c_str());
+                    eng->engram_store.close();
                     eng->cluster.shutdown_and_close(cfg->rank == 0);
                     return DS41_ERR_INTERNAL;
                 }
@@ -459,6 +461,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     std::fprintf(stderr,
                         "[ds41_engine] rank=%u FATAL: --vision enabled but pack '%s' is missing layers.*.ffn.gate.bias_vl\n",
                         cfg->rank, cfg->pack_path);
+                    eng->engram_store.close();
                     eng->cluster.shutdown_and_close(cfg->rank == 0);
                     return DS41_ERR_INVALID_ARG;
                 }
@@ -511,6 +514,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                             "[ds41_engine] rank=0 FATAL: --vision requested but vision tower init/reserve failed: %s\n",
                             verr.c_str());
                         eng->vision_encoder.release();
+                        eng->engram_store.close();
                         eng->cluster.shutdown_and_close(true);
                         return DS41_ERR_INTERNAL;
                     }

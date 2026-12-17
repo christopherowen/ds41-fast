@@ -626,6 +626,9 @@ $(ASAN_BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_ho
 $(ASAN_BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_sparknet_config.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_sparknet_config_host.cpp -o $@
 
+$(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_gpu_direct_ring_host.cpp src/gpu_direct_ring.cpp -o $@
+
 $(ASAN_BUILD)/test_core: tests/test_core.cpp src/cpu_ref_layer.cpp include/ds41_config.h include/ds41_sampler.hpp include/ds41_kv_state.hpp include/ds41_spec.hpp include/ds41_sched.hpp include/ds41_cpu_ref.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_core.cpp src/cpu_ref_layer.cpp -o $@
 
@@ -639,6 +642,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_startup_agree_host \
 	$(ASAN_BUILD)/test_default_flags_parity_host \
 	$(ASAN_BUILD)/test_sparknet_config_host \
+	$(ASAN_BUILD)/test_gpu_direct_ring_host \
 	$(ASAN_BUILD)/test_core
 
 test-asan: $(ASAN_BINS)
