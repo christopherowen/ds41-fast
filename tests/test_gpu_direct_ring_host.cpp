@@ -1198,7 +1198,8 @@ private:
                         has_due = true;
                         break;
                     }
-                    wire_cv_.wait_until(lk, wire_queue_[best].deliver_tp);
+                    const auto deliver_tp = wire_queue_[best].deliver_tp;
+                    wire_cv_.wait_until(lk, deliver_tp);
                 }
             }
             if (has_due) {
@@ -4146,15 +4147,18 @@ void test_pass15q_unified_wormhole_4wave_roce() {
                     ring_host_wormhole_signal_wave(ctrl, seqs[r], w);
                 }
                 if (check_cut_through && step_w == 0) {
-                    // Wave 0 must arrive on all 4 ranks BEFORE waves 1..3 are even signaled!
+                    // Wave step_w==0 must arrive on all 4 ranks BEFORE subsequent waves are even signaled!
                     const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
                     for (int r = 0; r < 4; ++r) {
-                        auto* ctrl = allocs[r].control_host();
-                        auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
-                        for (int k = 0; k < 3; ++k) {
-                            while (ring_host_load_acquire(&slot.peer_wave_rx_flag[k][0][0].seq) != seqs[r]) {
+                        const int w0 = wave_order[r][0];
+                        for (int dst = 0; dst < 4; ++dst) {
+                            if (dst == r) continue;
+                            auto* dst_ctrl = allocs[dst].control_host();
+                            auto& dst_slot = dst_ctrl->slots[ring_slot_index(seqs[dst], dst_ctrl->initial_seq)];
+                            const int pidx = ring_peer_index(dst, r);
+                            while (ring_host_load_acquire(&dst_slot.peer_wave_rx_flag[pidx][w0][0].seq) != seqs[dst]) {
                                 CHECK(std::chrono::steady_clock::now() < dl,
-                                      "p15q cut-through wave 0 did not arrive before wave 1..3!");
+                                      "p15q cut-through wave %d from rank %d did not arrive before waves 1..3!", w0, r);
                                 std::this_thread::yield();
                             }
                         }
@@ -4280,12 +4284,14 @@ void test_pass15q_unified_wormhole_4wave_roce() {
         };
 
         const int in_order[4][4] = {{0,1,2,3}, {0,1,2,3}, {0,1,2,3}, {0,1,2,3}};
-        const int ooo_order[4][4] = {{3,1,0,2}, {2,0,3,1}, {1,3,2,0}, {0,2,1,3}};
+        // Every rank starts with wave_order[r][0] > 0 so waiting for step_w==0 dispatch
+        // deterministically exercises out-of-order wave observation even on contended CI runners.
+        const int ooo_order[4][4] = {{3,1,0,2}, {2,0,3,1}, {1,3,2,0}, {3,0,2,1}};
 
         // Sweep Low-M (1, 6, 8) & High-M (12, 24, 48, 64) with in-order cut-through + OOO waves!
         for (int M : {1, 6, 8}) {
             run_low_m_step(M, 159000ull + static_cast<uint64_t>(M), in_order, M == 6);
-            run_low_m_step(M, 159100ull + static_cast<uint64_t>(M), ooo_order, false);
+            run_low_m_step(M, 159100ull + static_cast<uint64_t>(M), ooo_order, M == 6);
         }
         for (int M : {12, 24, 48, 64}) {
             run_high_m_step(M, 159200ull + static_cast<uint64_t>(M), in_order, M == 24);
