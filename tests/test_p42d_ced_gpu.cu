@@ -171,6 +171,46 @@ void check(const Weights& w, int m, int rank, bool skew, int width, const std::v
         persist_ms += compare(std::false_type{}, std::true_type{}, true);
         combined_ms += compare(std::true_type{}, std::true_type{}, true);
         if (tail) compare(std::true_type{}, std::false_type{}, false);
+        if (m == 382 && band == 1) {
+            // A prior RX can fail after a valid TX reservation. The producer
+            // still writes the reserved buffer, but it must never be published.
+            const auto idx = comm::ring_slot_index(1);
+            slot.target_seq = 1;
+            slot.slot_idx = idx;
+            Buf<comm::GpuDirectRingControl> ctrl(1);
+            cudaStream_t rx;
+            cudaEvent_t done;
+            CHECK_CUDA(cudaStreamCreateWithFlags(&rx, cudaStreamNonBlocking));
+            CHECK_CUDA(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+            for (bool fail : {false, true}) {
+                ring.put(&state);
+                ctrl.fill();
+                if (fail) {
+                    CHECK_CUDA(cudaEventRecord(done));
+                    CHECK_CUDA(cudaStreamWaitEvent(rx, done, 0));
+                    CHECK_CUDA(cudaMemsetAsync(&ring.p->fault_cached, 1, sizeof(state.fault_cached), rx));
+                    CHECK_CUDA(cudaEventRecord(done, rx));
+                    CHECK_CUDA(cudaStreamWaitEvent(nullptr, done, 0));
+                }
+                compare(std::true_type{}, std::true_type{}, false);
+                comm::ds41_ring_signal_ready_kernel<<<1, 1>>>(ctrl.p,
+                    comm::GpuDirectRingOp::PREFILL_RS_F32_TO_BF16, q, sizeof(float), 0, ring.p, band);
+                CHECK_CUDA(cudaGetLastError());
+                const auto device = ring.get();
+                const auto control = ctrl.get();
+                const uint64_t expected = fail ? 0 : 1;
+                CHECK_TRUE((device[0].fault_cached != 0) == fail && !control[0].fault &&
+                           device[0].gpu_seq_counter == expected &&
+                           control[0].gpu_seq_counter == expected &&
+                           control[0].slots[idx].gpu_ready_seq == expected, "TX publication");
+            }
+            CHECK_CUDA(cudaEventDestroy(done));
+            CHECK_CUDA(cudaStreamDestroy(rx));
+            slot.ok = 0;
+            ring.put(&state);
+            bench(std::true_type{}, std::true_type{}, false);
+            wire.compare(std::vector<float>(wire.n), "invalid reservation");
+        }
     }
     std::printf("M=%d rank=%d skew=%d discard=%d width=%d 0 ULP, ms/5120 cols "
                 "separate+pair %.3f fused %.3f persistent %.3f both %.3f speedup %.3fx\n",
