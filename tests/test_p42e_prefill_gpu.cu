@@ -167,6 +167,9 @@ int main() {
     setenv("DS41_BATCH_INVARIANT_EXACT", "1", 1);
     setenv("DS41_PREFILL_CQSP64_QTILED", "1", 1);
     setenv("DS41_PREFILL_CQSP64_ALL_CHUNKS", "1", 1);
+    // grouped() checks the P24D M96 queue formula. Keep the GRP=1
+    // reference on that builder even when P43A is enabled by default.
+    setenv("DS41_PP_W1W3_P43A", "0", 1);
     setenv("DS41_CQSP64_SWA_BF16_REUSE", "1", 1);
     unsetenv("DS41_P24D_MTILE_REUSE");
     CHECK_CUDA(cudaSetDevice(0));
