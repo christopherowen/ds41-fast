@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #define REQUIRE(cond)                                                                      \
@@ -275,6 +276,16 @@ static void test_hc_fold_oproj_f32_bf16canon_batch_invariance() {
     REQUIRE(std::memcmp(got_raw_ce.data(), got_pre_ce.data(), H * sizeof(float)) == 0);
     REQUIRE(got_raw_ce[0] == 0.75f);
 
+    // A zero projection still canonicalizes FP32 inputs, preserving signed zero.
+    raw_ce[0] = 0.0f;
+    raw_ce[1] = -0.0f;
+    raw_ce[2] = 1.00390625f;
+    CUDA_CHECK(cudaMemcpy(d_raw, raw_ce.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(ds41::cuda::launch_ds41_glp_project_rows_f32_bf16canon(d_raw, d_dir, 1, H, 1.0f));
+    CUDA_CHECK(cudaMemcpy(got_raw_ce.data(), d_raw, H * sizeof(float), cudaMemcpyDeviceToHost));
+    REQUIRE(got_raw_ce[1] == 0.0f && std::signbit(got_raw_ce[1]));
+    REQUIRE(got_raw_ce[2] == 1.0f);
+
     // 2. Full H=5120 multi-row test: unrounded FP32 (M<=8) vs pre-rounded BF16-in-FP32 (M>=9) vs native BF16 (SP).
     auto dir = make_unit_dir(H, 9001u);
     std::vector<float> h_raw(static_cast<size_t>(M_bucket) * H);
@@ -354,9 +365,67 @@ static void test_hc_fold_oproj_f32_bf16canon_batch_invariance() {
     std::printf("[PASS] GPU hc_fold_pre_engram companion o_proj BF16-canonicalized FP32: 0-ULP exact across M<=8 (raw FP32), M>=9 (pre-rounded BF16), and SP (native BF16)!\n");
 }
 
+// Compare the register-resident kernels with the generic GPU implementation.
+// Include a sentinel row outside the launch and the dispatch boundary.
+static void test_cached_glp_parity() {
+    constexpr int H = ds41::glp::kExpectedHiddenSize;
+    const auto dir = make_unit_dir(H, 2001u);
+    float* d_dir = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_dir, H * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_dir, dir.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+    auto compare = [&](auto* dev, int rows, int active, auto reference, auto candidate) {
+        using T = std::remove_pointer_t<decltype(dev)>;
+        std::vector<T> input(static_cast<size_t>(rows) * H);
+        for (size_t j = 0; j < input.size(); ++j)
+            input[j] = static_cast<T>(std::sin(static_cast<float>(j) * 0.031f));
+        const size_t bytes = input.size() * sizeof(T);
+        std::vector<T> result(input.size()), expected(input.size());
+        CUDA_CHECK(cudaMalloc(&dev, bytes));
+        CUDA_CHECK(cudaMemcpy(dev, input.data(), bytes, cudaMemcpyHostToDevice));
+        reference(dev, active);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(expected.data(), dev, bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(dev, input.data(), bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(candidate(dev, d_dir, active, H, 0.75f, nullptr));
+        CUDA_CHECK(cudaMemcpy(result.data(), dev, bytes, cudaMemcpyDeviceToHost));
+        REQUIRE(std::memcmp(result.data(), expected.data(), bytes) == 0);
+        if (active == 7) {
+            cudaStream_t stream = nullptr;
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&stream));
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            CUDA_CHECK(candidate(dev, d_dir, active, H, 0.75f, stream));
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+            for (int i = 0; i < 3; ++i) {
+                CUDA_CHECK(cudaMemcpy(dev, input.data(), bytes, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaGraphLaunch(exec, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaMemcpy(result.data(), dev, bytes, cudaMemcpyDeviceToHost));
+                REQUIRE(std::memcmp(result.data(), expected.data(), bytes) == 0);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            CUDA_CHECK(cudaStreamDestroy(stream));
+        }
+        CUDA_CHECK(cudaFree(dev));
+    };
+    for (int m : {1, 7, 9, 64, 255, 256, 257}) {
+        compare(static_cast<float*>(nullptr), m + 1, m, [&](float* x, int count) {
+            ds41::cuda::ds41_glp_project_rows_f32_bf16canon_kernel<<<count, 256>>>(x, d_dir, count, H, 0.75f);
+        }, ds41::cuda::launch_ds41_glp_project_rows_f32_bf16canon);
+        compare(static_cast<__nv_bfloat16*>(nullptr), 4 * (m + 1), m, [&](__nv_bfloat16* x, int count) {
+            ds41::cuda::ds41_glp_project_mhc4_mean_bf16_kernel<<<count, 256>>>(x, d_dir, count, H, 0.75f);
+        }, ds41::cuda::launch_ds41_glp_project_mhc4_mean_bf16);
+    }
+    CUDA_CHECK(cudaFree(d_dir));
+}
+
 } // namespace
 
 int main() {
+    test_cached_glp_parity();
     test_fp32_rows_and_devm();
     test_bf16_mhc4_and_cuda_graph();
     test_hc_fold_oproj_f32_bf16canon_batch_invariance();
