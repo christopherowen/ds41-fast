@@ -614,7 +614,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // bit-for-bit across all TP4 ranks before admitting any request!
             {
                 const bool ring_dec_ag_def =
-                    eng->cluster.ring_direct_active() && eng->cluster.ring_decode_ag_enabled();
+                    (eng->cluster.ring_direct_active() && eng->cluster.ring_decode_ag_enabled()) ||
+                    eng->cluster.sparknet_active();
                 const bool shard_engram_wkv =
                     ds41::sharded::env_shard_flag("DS41_SHARD_ENGRAM_WKV", ring_dec_ag_def);
                 const bool shard_qkv =

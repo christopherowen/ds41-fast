@@ -1397,6 +1397,8 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
     //      ranks and consecutive seqs, even under arbitrary pair skew!
     if (!wait_slot_sends_free(slot_idx)) return kRingStatusTransportFailed;
 
+    const bool ring4_sched = transport_->is_ring4();
+    const int prev_last_pidx = ring4_sched ? 1 : 2;
     const bool check_prev_rx =
         has_prev_pairwise_ &&
         prev_pairwise_slot_idx_ != slot_idx &&
@@ -1408,9 +1410,9 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
         uint32_t drain_spins = 0u;
         for (;;) {
             const bool prev_rx_ok = !check_prev_rx || (
-                ring_seq_reached(ring_host_load_acquire(&prev_slot->peer_rx_flag[2][0].seq), prev_pairwise_seq_) &&
+                ring_seq_reached(ring_host_load_acquire(&prev_slot->peer_rx_flag[prev_last_pidx][0].seq), prev_pairwise_seq_) &&
                 (!prev_pairwise_dual_ ||
-                 ring_seq_reached(ring_host_load_acquire(&prev_slot->peer_rx_flag[2][1].seq), prev_pairwise_seq_)));
+                 ring_seq_reached(ring_host_load_acquire(&prev_slot->peer_rx_flag[prev_last_pidx][1].seq), prev_pairwise_seq_)));
             if (total_pending_sends_ > 0u && ((drain_spins & 3u) == 0u || prev_rx_ok)) {
                 if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
             }
@@ -1438,6 +1440,151 @@ uint32_t GpuDirectRingProxy::run_direct_pairwise_3phase_var(
 
     slot_posting_complete_[slot_idx] = false;
     slot_pending_seq_[slot_idx]      = seq;
+
+    if (ring4_sched) {
+        // Switchless 4-node ring (0-1-2-3-0) 2-phase conflict-free schedule:
+        //   Phase 0: rank^1 (HCA A) and rank^3 (HCA B) simultaneously (400 Gb/s direct).
+        //   Phase 1: rank^2 split 50/50 across CW & CCW pipelined relay (400 Gb/s aggregate).
+        const int nb_peers[2] = {cfg_.rank ^ 1, cfg_.rank ^ 3};
+        const int nb_pidx[2]  = {ring_peer_index(cfg_.rank, nb_peers[0]),
+                                 ring_peer_index(cfg_.rank, nb_peers[1])};
+        if (!post_direct_phase_ack(slot_idx, nb_peers[0], phase_flag_off[0], seq) ||
+            !post_direct_phase_ack(slot_idx, nb_peers[1], phase_flag_off[2], seq)) {
+            slot_posting_complete_[slot_idx] = true;
+            return kRingStatusTransportFailed;
+        }
+        {
+            const auto p0_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            uint32_t p0_spins = 0u;
+            for (;;) {
+                if (ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[0].seq), seq) &&
+                    ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[2].seq), seq)) {
+                    break;
+                }
+                if ((p0_spins & 3u) == 0u) {
+                    if (peer_rail_pending_[nb_pidx[0]][0] > 0u &&
+                        !reap_peer_send_cqes(nb_pidx[0], /*dual=*/false)) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTransportFailed;
+                    }
+                    if (peer_rail_pending_[nb_pidx[1]][0] > 0u &&
+                        !reap_peer_send_cqes(nb_pidx[1], /*dual=*/false)) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTransportFailed;
+                    }
+                }
+                if (stop_requested_.load(std::memory_order_acquire) ||
+                    ring_host_load_acquire_u32(&ctrl_->fault) != 0u) {
+                    slot_posting_complete_[slot_idx] = true;
+                    return kRingStatusTransportFailed;
+                }
+                if ((++p0_spins & 4095u) == 0u && std::chrono::steady_clock::now() > p0_dl) {
+                    ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                    slot_posting_complete_[slot_idx] = true;
+                    return kRingStatusTransportFailed;
+                }
+                ring_cpu_pause();
+            }
+        }
+        for (int ni = 0; ni < 2; ++ni) {
+            const int peer = nb_peers[ni];
+            const int pidx = nb_pidx[ni];
+            size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
+            if (!direct_slab_offset(slot.rx_buf[pidx], rx_off) ||
+                !direct_slab_offset(&slot.peer_rx_flag[pidx][0].seq, f0_off) ||
+                !direct_slab_offset(&slot.peer_rx_flag[pidx][1].seq, f1_off)) {
+                slot_posting_complete_[slot_idx] = true;
+                return kRingStatusTransportFailed;
+            }
+            const size_t peer_nbytes = nbytes_per_peer[pidx];
+            const bool peer_inl = use_inline_hint(peer_nbytes, slot.flags);
+            if (!post_direct_peer_split(
+                    slot_idx, peer, tx_offs[pidx], rx_off, peer_nbytes, f0_off, f1_off,
+                    seq, dual, peer_inl, /*count_round=*/(ni == 0))) {
+                slot_posting_complete_[slot_idx] = true;
+                return kRingStatusTransportFailed;
+            }
+        }
+        {
+            const int opp_peer = cfg_.rank ^ 2;
+            const auto phase_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+            uint32_t phase_spins = 0u;
+            bool opp_ack_sent = false;
+            for (;;) {
+                bool rx_ok = true;
+                for (int ni = 0; ni < 2; ++ni) {
+                    const int pidx = nb_pidx[ni];
+                    if (!ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[pidx][0].seq), seq) ||
+                        (dual && !ring_seq_reached(ring_host_load_acquire(&slot.peer_rx_flag[pidx][1].seq), seq))) {
+                        rx_ok = false;
+                        break;
+                    }
+                }
+                if (rx_ok && !opp_ack_sent) {
+                    if (!post_direct_phase_ack(slot_idx, opp_peer, phase_flag_off[1], seq)) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTransportFailed;
+                    }
+                    opp_ack_sent = true;
+                }
+                if ((phase_spins & 3u) == 0u || rx_ok) {
+                    for (int ni = 0; ni < 2; ++ni) {
+                        const int pidx = nb_pidx[ni];
+                        if (peer_rail_pending_[pidx][0] > 0u || (dual && peer_rail_pending_[pidx][1] > 0u)) {
+                            if (!reap_peer_send_cqes(pidx, dual)) {
+                                slot_posting_complete_[slot_idx] = true;
+                                return kRingStatusTransportFailed;
+                            }
+                        }
+                    }
+                }
+                const bool tx_ok =
+                    (peer_rail_pending_[nb_pidx[0]][0] == 0u) && (!dual || peer_rail_pending_[nb_pidx[0]][1] == 0u) &&
+                    (peer_rail_pending_[nb_pidx[1]][0] == 0u) && (!dual || peer_rail_pending_[nb_pidx[1]][1] == 0u);
+                const bool peer_ack_ok =
+                    ring_seq_reached(ring_host_load_acquire(&slot.phase_ready_flag[1].seq), seq);
+                if (rx_ok && tx_ok && peer_ack_ok) break;
+                if (stop_requested_.load(std::memory_order_acquire) ||
+                    ring_host_load_acquire_u32(&ctrl_->fault) != 0u) {
+                    slot_posting_complete_[slot_idx] = true;
+                    return kRingStatusTransportFailed;
+                }
+                if ((++phase_spins & 4095u) == 0u && std::chrono::steady_clock::now() > phase_dl) {
+                    ring_host_or_release_u32(&ctrl_->fault, kRingStatusTimeout);
+                    slot_posting_complete_[slot_idx] = true;
+                    return kRingStatusTransportFailed;
+                }
+                ring_cpu_pause();
+            }
+            const int opp_pidx = ring_peer_index(cfg_.rank, opp_peer);
+            size_t rx_off = 0u, f0_off = 0u, f1_off = 0u;
+            if (!direct_slab_offset(slot.rx_buf[opp_pidx], rx_off) ||
+                !direct_slab_offset(&slot.peer_rx_flag[opp_pidx][0].seq, f0_off) ||
+                !direct_slab_offset(&slot.peer_rx_flag[opp_pidx][1].seq, f1_off)) {
+                slot_posting_complete_[slot_idx] = true;
+                return kRingStatusTransportFailed;
+            }
+            const size_t opp_nbytes = nbytes_per_peer[opp_pidx];
+            const bool opp_inl = use_inline_hint(opp_nbytes, slot.flags);
+            if (!post_direct_peer_split(
+                    slot_idx, opp_peer, tx_offs[opp_pidx], rx_off, opp_nbytes, f0_off, f1_off,
+                    seq, dual, opp_inl, /*count_round=*/true)) {
+                slot_posting_complete_[slot_idx] = true;
+                return kRingStatusTransportFailed;
+            }
+        }
+        has_prev_pairwise_      = true;
+        prev_pairwise_slot_idx_ = slot_idx;
+        prev_pairwise_seq_      = seq;
+        prev_pairwise_dual_     = dual;
+        slot.last_wire_rounds   = 2u;
+        slot_posting_complete_[slot_idx] = true;
+        if (!reap_direct_send_cqes()) return kRingStatusTransportFailed;
+        if (slot_pending_sends_[slot_idx] == 0u) {
+            ring_host_store_release(&slot.send_done_seq, seq);
+        }
+        return kRingStatusOk;
+    }
 
     // Pre-Phase-0 8-byte inline ready token with Phase 0 peer (`rank ^ 1`).
     {

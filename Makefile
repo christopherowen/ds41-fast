@@ -434,6 +434,10 @@ $(BUILD)/test_default_flags_parity_host: tests/test_default_flags_parity_host.cp
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
 test-host: $(BUILD)/test_default_flags_parity_host
+$(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_sparknet_config.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_sparknet_config_host
 test-host: $(BUILD)/test_v07_vision_host
 test-host: $(BUILD)/test_p42b_f4_ytree_host
 test-host: $(BUILD)/test_p39f_prewarm_selz2b_host $(BUILD)/test_p40a_engram_exact_host $(BUILD)/test_p39h_pbc_expert_tree_host $(BUILD)/test_p40d_iso_c64_host
@@ -569,6 +573,7 @@ test-host: $(BUILD)/test_core $(BUILD)/test_pack $(BUILD)/test_engram_uring_host
 	./$(BUILD)/test_p42b_f4_ytree_host
 	./$(BUILD)/test_v07_vision_host
 	./$(BUILD)/test_default_flags_parity_host
+	./$(BUILD)/test_sparknet_config_host
 	python3 -B scripts/rebalance_engram_shards.py --self-test
 	bash -n scripts/cluster_4x_start.sh && bash -n scripts/cluster_4x_stop.sh
 	python3 -B scripts/test_cluster_4x.py
@@ -690,6 +695,17 @@ $(BUILD)/test_p33c_dual_mb_w2_gpu: tests/test_p33c_dual_mb_w2_gpu.cu tests/w2_gp
 
 LIB_CUDA_DEFS := -DDS41_CUDA_MALLOC_SLAB=1 -DDS41_USE_CUDART=1
 LIB_CUDA_OBJS := $(BUILD)/ds41_engine.o $(BUILD)/ds41_tp4_runtime.o $(BUILD)/pack_vmm_loader.o $(BUILD)/ds41_glp.o $(BUILD)/rdma_direct4.o $(BUILD)/gpu_direct_ring.o $(BUILD)/ds41_vision_loader.o $(BUILD)/ds41_vision_kernels.o
+
+# Optional dgx-spark-networking (sparknet) native C/CUDA transport (switchless tp4-ring & switched).
+SPARKNET_DIR ?= $(if $(wildcard ../dgx-spark-networking/sparknet/oneshot/_roce_proxy.c),../dgx-spark-networking,)
+ifneq ($(strip $(SPARKNET_DIR)),)
+  LIB_CUDA_DEFS += -DDS41_HAS_SPARKNET=1 -I$(SPARKNET_DIR)/include
+  LIB_CUDA_OBJS += $(BUILD)/sparknet_roce_proxy.o
+  LIB_CUDA_HDRS += $(SPARKNET_DIR)/include/sparknet_roce_proxy.h $(SPARKNET_DIR)/include/sparknet_roce_mesh.h $(SPARKNET_DIR)/include/sparknet_roce_device.cuh
+endif
+
+$(BUILD)/sparknet_roce_proxy.o: $(SPARKNET_DIR)/sparknet/oneshot/_roce_proxy.c | $(BUILD)
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -fPIC -c $< -o $@
 
 $(BUILD)/%.o: src/%.cu $(LIB_CUDA_HDRS) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) -Xcompiler -fPIC -c $< -o $@

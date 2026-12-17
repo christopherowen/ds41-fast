@@ -955,6 +955,9 @@ public:
 
     // Optional Pass 6E Zero-Copy Direct-MR RDMA-Write + inline flag interface.
     virtual bool supports_direct_mr() const noexcept { return false; }
+    // True for 4-node switchless rings (0-1-2-3-0) where rank^1 and rank^3 are
+    // disjoint 1-hop physical neighbors and rank^2 is the 2-hop opposite rank.
+    virtual bool is_ring4() const noexcept { return false; }
     virtual bool post_direct_write_with_flag(
         int peer_rank,
         uint32_t rail,

@@ -36,6 +36,7 @@
 #include "ds41_hybrid_toprace.hpp"
 #include "ds41_wormhole_roce.cuh"
 #include "ds41_rdma.hpp"
+#include "ds41_sparknet_transport.cuh"
 #include "ds41_sampler.hpp"
 #include "ds41_sched.hpp"
 #include "ds41_sharded_embed.hpp"
