@@ -11,7 +11,7 @@
 #include <sparknet_roce_proxy.h>
 
 #if !defined(SPARKNET_ROCE_MESH_RELAY_SLOTS) || SPARKNET_ROCE_MESH_RELAY_SLOTS < 64
-#error "ds41-fast requires dgx-spark-networking v0.7.0 or newer (SPARKNET_ROCE_MESH_RELAY_SLOTS >= 64)"
+#error "ds41-fast requires dgx-spark-networking v0.7.1 or newer (SPARKNET_ROCE_MESH_RELAY_SLOTS >= 64)"
 #endif
 
 #include <algorithm>
