@@ -1,6 +1,7 @@
 #pragma once
 // Shared GB10 test primitives, production P24A kernel and CSR/scale fixtures.
 #include "ds41_config.h"
+#include "ds41_cuda_primitives.cuh"
 #include "ds41_pack.h"
 #include "ds41_gpu_direct_ring.hpp"
 #include "ds41_prefill_discard_stride.cuh"
@@ -62,9 +63,7 @@ __device__ __forceinline__ void dev_cp_async_16b(void* smem_ptr, const void* gme
                  :: "r"(smem_addr), "l"(gmem_ptr) : "memory");
 }
 __device__ __forceinline__ void dev_cp_async_16b_pol(void* smem_ptr, const void* gmem_ptr, uint64_t pol) {
-    // Keep the P24A reference on the GB10-safe 16-byte copy path.
-    (void)pol;
-    dev_cp_async_16b(smem_ptr, gmem_ptr);
+    ds41::prim::cp_async_16b_hint(smem_ptr, gmem_ptr, pol);
 }
 __device__ __forceinline__ float4 dev_ld_f4_cg_pol(const float4* ptr, uint64_t pol) {
     float4 v;
